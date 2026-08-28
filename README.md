@@ -68,7 +68,7 @@ A file literally named `-19` is `./-19` or anything after `--`.
 | `--strip-components N` | drop N leading path components on extract |
 | `--dry-run` | print the resolved plan, write nothing |
 | `--remove` | delete sources after a successful create (`--force` if not a TTY) |
-| `--stats[=MODE]` | wall, user, sys CPU and efficiency `(user+sys)/wall` to stderr (`--stats=phases` future) |
+| `--stats[=MODE]` | wall, user, sys, cpu, logical input & archive bytes, ratio (3 s.f., logical), read/write MiB/s, entries split (files/dirs/links) to stderr (`--stats=phases` future) |
 
 Defaults: **level 3**, **`-T0`** (all cores). gzip is single-threaded (`-T` is
 accepted and ignored; `-v` notes that). `--7z -N` is LZMA2 level, not a stream

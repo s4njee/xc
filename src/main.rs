@@ -8,6 +8,7 @@ mod format;
 mod plan;
 mod progress;
 mod source;
+mod stats;
 
 use clap::Parser;
 use error::Error;
@@ -47,12 +48,20 @@ fn run() -> Result<u8, Error> {
             eprintln!("xc: warning: {w}");
         }
     }
-    match job.mode {
-        plan::Mode::Create => map_outcome(archive::create(&job)?),
-        plan::Mode::Extract => map_outcome(archive::extract(&job)?),
-        plan::Mode::List => map_outcome(archive::list(&job)?),
-        plan::Mode::Test => map_outcome(archive::test_archive(&job)?),
+    // Stats: wall (monotonic Instant) + getrusage(RUSAGE_SELF) for threads.
+    // Zero-cost when flag absent: only capture if requested.
+    let snap = job.stats.is_some().then(stats::Snapshot::capture);
+    let outcome = match job.mode {
+        plan::Mode::Create => archive::create(&job)?,
+        plan::Mode::Extract => archive::extract(&job)?,
+        plan::Mode::List => archive::list(&job)?,
+        plan::Mode::Test => archive::test_archive(&job)?,
+    };
+    if let Some(s) = snap {
+        let st = s.elapsed();
+        stats::print_stats(&st);
     }
+    map_outcome(outcome)
 }
 
 fn map_outcome(outcome: archive::Outcome) -> Result<u8, Error> {

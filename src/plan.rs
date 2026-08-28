@@ -64,6 +64,7 @@ pub struct Job {
     pub strip_components: u32,
     pub dry_run: bool,
     pub remove: bool,
+    pub stats: Option<String>,
     pub warnings: Vec<String>,
     pub entry_count: Option<u64>,
     pub normalized_argv: Vec<OsString>,
@@ -225,6 +226,7 @@ impl Job {
             strip_components: cli.strip_components,
             dry_run: cli.dry_run,
             remove: cli.remove,
+            stats: cli.stats,
             warnings,
             entry_count,
             normalized_argv,
@@ -309,6 +311,9 @@ impl Job {
         }
         if self.remove {
             writeln!(w, "remove:    true")?;
+        }
+        if self.stats.is_some() {
+            writeln!(w, "stats:     true")?;
         }
         write!(w, "argv:      ")?;
         for (i, a) in self.normalized_argv.iter().enumerate() {
@@ -432,6 +437,7 @@ impl Job {
             strip_components: 0,
             dry_run: false,
             remove: false,
+            stats: bench.stats,
             warnings,
             entry_count,
             normalized_argv,

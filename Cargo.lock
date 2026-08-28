@@ -1081,6 +1081,7 @@ dependencies = [
  "flate2",
  "globset",
  "indicatif",
+ "libc",
  "liblzma",
  "predicates",
  "sevenz-rust2",

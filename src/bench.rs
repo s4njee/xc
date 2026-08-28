@@ -1,6 +1,7 @@
 use crate::cli::BenchCli;
 use crate::error::Error;
 use crate::plan::Job;
+use crate::stats;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -28,6 +29,7 @@ fn total_input_bytes(sources: &[PathBuf]) -> u64 {
 pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let json = bench.json;
     let keep = bench.keep;
+    let want_stats = bench.stats.is_some();
     let sources_for_size = bench.sources.clone();
 
     // Create scratch dir. Bench never writes to a user-supplied DEST;
@@ -75,9 +77,11 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     }
 
     let input_bytes = total_input_bytes(&sources_for_size);
+    let snap = want_stats.then(stats::Snapshot::capture);
     let start = Instant::now();
     let outcome = crate::archive::create(&job)?;
     let elapsed = start.elapsed();
+    let bench_stats = snap.map(|s| s.elapsed());
 
     // Map Outcome to exit handling but still report stats
     let skipped_note = match outcome {
@@ -86,15 +90,32 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     };
 
     let archive_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    let wall_ms = elapsed.as_secs_f64() * 1000.0;
-    let wall_ns = elapsed.as_nanos() as u64;
+    // When stats is enabled, use the snapshot's wall for consistency with cpu.
+    let (wall, wall_ms, wall_ns) = if let Some(st) = bench_stats {
+        let w = st.wall;
+        (w, w.as_secs_f64() * 1000.0, w.as_nanos() as u64)
+    } else {
+        (elapsed, elapsed.as_secs_f64() * 1000.0, elapsed.as_nanos() as u64)
+    };
 
     if json {
         // Minimal machine-readable line; workload generators stay in Python (B12).
         // Keep keys stable; B9 will version the schema.
-        println!(
-            r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3}}}"#,
-        );
+        if let Some(st) = bench_stats {
+            let user_ms = st.user.as_secs_f64() * 1000.0;
+            let sys_ms = st.sys.as_secs_f64() * 1000.0;
+            println!(
+                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3}}}"#,
+                st.efficiency
+            );
+        } else {
+            println!(
+                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3}}}"#,
+            );
+        }
+        if let Some(st) = bench_stats {
+            stats::print_stats(&st);
+        }
         if let Some(skipped) = skipped_note {
             eprintln!("xc: bench completed with {skipped} skipped entries");
         }
@@ -109,16 +130,17 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         } else {
             0.0
         };
-        let throughput = if elapsed.as_secs_f64() > 0.0 {
-            mib_in / elapsed.as_secs_f64()
+        let throughput = if wall.as_secs_f64() > 0.0 {
+            mib_in / wall.as_secs_f64()
         } else {
             0.0
         };
         println!(
             "wall={wall_ms:.1} ms  in={input_bytes} ({mib_in:.2} MiB)  out={archive_bytes} ({mib_out:.2} MiB)  ratio={ratio:.2}x  {throughput:.1} MiB/s"
         );
-        // Also emit a machine line to stderr for `bench.py` when not in json mode?
-        // Keep json mode as the contract; non-json is human only.
+        if let Some(st) = bench_stats {
+            stats::print_stats(&st);
+        }
         if let Some(skipped) = skipped_note {
             eprintln!("xc: bench completed with {skipped} skipped entries");
         }

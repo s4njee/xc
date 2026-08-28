@@ -138,6 +138,16 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Show wall, user, sys CPU time and CPU efficiency (B1). Goes to stderr.
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub stats: Option<String>,
+
     /// Create: SOURCE... DEST; extract: ARCHIVE [DIR]; list/test: ARCHIVE
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
@@ -229,6 +239,16 @@ pub struct BenchCli {
     /// File of exclude globs, one per line
     #[arg(long, value_name = "FILE", action = ArgAction::Append)]
     pub exclude_from: Vec<PathBuf>,
+
+    /// Show wall, user, sys CPU time and CPU efficiency (B1)
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub stats: Option<String>,
 }
 
 impl BenchCli {

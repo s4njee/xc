@@ -20,6 +20,7 @@ ctrlc = "3.5.2"
 flate2 = "1.1.10"
 globset = "0.4.20"
 indicatif = "0.18.6"
+libc = "0.2.175"
 liblzma = { version = "0.4.8", features = ["parallel"] }
 sevenz-rust2 = "0.22.2"
 tar = "0.4.46"

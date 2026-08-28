@@ -22,6 +22,14 @@ pub struct SourceEntry {
     pub name: PathBuf,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EntryCounts {
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub total: u64,
+}
+
 #[derive(Debug)]
 pub struct Walked {
     pub entries: Vec<SourceEntry>,
@@ -140,6 +148,35 @@ pub(crate) fn path_excluded(set: &GlobSet, name: &Path) -> bool {
         return false;
     }
     set.is_match(name)
+}
+
+/// Logical input summary for B2: sum of regular file sizes (not on-disk
+/// blocks), and entry counts split by type. Uses `symlink_metadata` so a
+/// symlink itself is counted as a link, not its target, unless `dereference`
+/// is true (then the target is counted).
+pub fn summarize_walked(walked: &Walked) -> (u64, EntryCounts) {
+    let mut logical_bytes = 0u64;
+    let mut counts = EntryCounts::default();
+    for e in &walked.entries {
+        let meta = match fs::symlink_metadata(&e.src) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let ft = meta.file_type();
+        counts.total += 1;
+        if ft.is_symlink() {
+            counts.symlinks += 1;
+        } else if ft.is_dir() {
+            counts.dirs += 1;
+        } else if ft.is_file() {
+            counts.files += 1;
+            logical_bytes += meta.len();
+        } else {
+            // other (fifo, etc.) count as file for total but no bytes
+            counts.files += 1;
+        }
+    }
+    (logical_bytes, counts)
 }
 
 #[cfg(test)]

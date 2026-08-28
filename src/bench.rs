@@ -76,7 +76,24 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     }
 
-    let input_bytes = total_input_bytes(&sources_for_size);
+    // B2: logical input bytes (sum of file sizes) and entry counts split.
+    // Do walk before snapshot so walk time is not included in wall.
+    let (input_bytes, entry_counts) = {
+        // Handle -C already set by Job::for_bench? No, bench's for_bench doesn't
+        // set cwd (job.directory is None), so walk sources directly.
+        let walked = crate::source::walk(
+            &sources_for_size,
+            &crate::source::WalkOptions {
+                dereference: job.dereference,
+                exclude: &job.exclude,
+                exclude_from: &job.exclude_from,
+            },
+        );
+        match walked {
+            Ok(w) => crate::source::summarize_walked(&w),
+            Err(_) => (total_input_bytes(&sources_for_size), crate::source::EntryCounts::default()),
+        }
+    };
     let snap = want_stats.then(stats::Snapshot::capture);
     let start = Instant::now();
     let outcome = crate::archive::create(&job)?;
@@ -97,6 +114,21 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     } else {
         (elapsed, elapsed.as_secs_f64() * 1000.0, elapsed.as_nanos() as u64)
     };
+    let ratio = if archive_bytes > 0 {
+        input_bytes as f64 / archive_bytes as f64
+    } else {
+        0.0
+    };
+    let read_mib_per_s = if wall.as_secs_f64() > 0.0 {
+        input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let write_mib_per_s = if wall.as_secs_f64() > 0.0 {
+        archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
 
     if json {
         // Minimal machine-readable line; workload generators stay in Python (B12).
@@ -105,12 +137,26 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             let user_ms = st.user.as_secs_f64() * 1000.0;
             let sys_ms = st.sys.as_secs_f64() * 1000.0;
             println!(
-                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3}}}"#,
-                st.efficiency
+                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+                st.efficiency,
+                ratio,
+                read_mib_per_s,
+                write_mib_per_s,
+                entry_counts.total,
+                entry_counts.files,
+                entry_counts.dirs,
+                entry_counts.symlinks
             );
         } else {
             println!(
-                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3}}}"#,
+                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+                ratio,
+                read_mib_per_s,
+                write_mib_per_s,
+                entry_counts.total,
+                entry_counts.files,
+                entry_counts.dirs,
+                entry_counts.symlinks
             );
         }
         if let Some(st) = bench_stats {
@@ -125,18 +171,15 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         // `xc bench src | jq` easy. For now, human table row on stdout.
         let mib_in = input_bytes as f64 / (1024.0 * 1024.0);
         let mib_out = archive_bytes as f64 / (1024.0 * 1024.0);
-        let ratio = if archive_bytes > 0 {
-            input_bytes as f64 / archive_bytes as f64
-        } else {
-            0.0
-        };
-        let throughput = if wall.as_secs_f64() > 0.0 {
-            mib_in / wall.as_secs_f64()
-        } else {
-            0.0
-        };
         println!(
-            "wall={wall_ms:.1} ms  in={input_bytes} ({mib_in:.2} MiB)  out={archive_bytes} ({mib_out:.2} MiB)  ratio={ratio:.2}x  {throughput:.1} MiB/s"
+            "wall={wall_ms:.1} ms  in={input_bytes} ({mib_in:.2} MiB) logical  out={archive_bytes} ({mib_out:.2} MiB)  ratio={}  read {:.1} MiB/s  write {:.1} MiB/s  entries {} ({} files, {} dirs, {} links)",
+            stats::fmt_ratio(ratio),
+            read_mib_per_s,
+            write_mib_per_s,
+            entry_counts.total,
+            entry_counts.files,
+            entry_counts.dirs,
+            entry_counts.symlinks
         );
         if let Some(st) = bench_stats {
             stats::print_stats(&st);

@@ -137,6 +137,101 @@ pub fn print_stats(stats: &Stats) {
     );
 }
 
+/// B2: logical input, archive bytes, ratio, throughput and entry counts.
+/// Ratio is logical input / archive bytes (logical, not on-disk blocks; sparse
+/// holes vs zeros differ). Throughput is MiB/s = bytes / wall / MiB.
+#[derive(Debug, Clone)]
+pub struct IoInfo {
+    pub input_bytes: u64,
+    pub archive_bytes: u64,
+    pub ratio: f64,
+    pub read_mib_per_s: f64,
+    pub write_mib_per_s: f64,
+    pub entries: crate::source::EntryCounts,
+}
+
+impl IoInfo {
+    pub fn new(
+        input_bytes: u64,
+        archive_bytes: u64,
+        wall: std::time::Duration,
+        entries: crate::source::EntryCounts,
+    ) -> Self {
+        let ratio = if archive_bytes > 0 {
+            input_bytes as f64 / archive_bytes as f64
+        } else {
+            0.0
+        };
+        let secs = wall.as_secs_f64();
+        let read_mib_per_s = if secs > 0.0 {
+            input_bytes as f64 / secs / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let write_mib_per_s = if secs > 0.0 {
+            archive_bytes as f64 / secs / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        Self {
+            input_bytes,
+            archive_bytes,
+            ratio,
+            read_mib_per_s,
+            write_mib_per_s,
+            entries,
+        }
+    }
+}
+
+pub fn fmt_ratio(r: f64) -> String {
+    // 3 s.f. — approximate with 3 significant digits via `g` style.
+    // Rust's format doesn't support `g`, so emulate: use 3 decimal places for
+    // <10, 2 for <100, 1 for <1000, else no decimals — gives ~3 s.f.
+    if r == 0.0 || !r.is_finite() {
+        return format!("{:.3}", r);
+    }
+    let abs = r.abs();
+    if abs >= 1000.0 {
+        format!("{:.0}", r)
+    } else if abs >= 100.0 {
+        format!("{:.1}", r)
+    } else if abs >= 10.0 {
+        format!("{:.2}", r)
+    } else {
+        format!("{:.3}", r)
+    }
+}
+
+pub fn fmt_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.2} MiB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// Second line for ` --stats ` with B2 fields. Goes to stderr, after the
+/// wall/cpu line. `input_bytes` is logical (sum of file sizes), not on-disk.
+pub fn print_io_stats(io: &IoInfo) {
+    eprintln!(
+        "stats: in {} ({} logical)  out {}  ratio {}  read {:.1} MiB/s  write {:.1} MiB/s  entries {} ({} files, {} dirs, {} links)",
+        fmt_bytes(io.input_bytes),
+        io.input_bytes,
+        fmt_bytes(io.archive_bytes),
+        fmt_ratio(io.ratio),
+        io.read_mib_per_s,
+        io.write_mib_per_s,
+        io.entries.total,
+        io.entries.files,
+        io.entries.dirs,
+        io.entries.symlinks
+    );
+    // Note logical vs on-disk explicitly on first use: the `logical` tag above.
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

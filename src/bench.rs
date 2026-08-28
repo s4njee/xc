@@ -137,7 +137,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             let user_ms = st.user.as_secs_f64() * 1000.0;
             let sys_ms = st.sys.as_secs_f64() * 1000.0;
             println!(
-                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"peak_rss":{}}}"#,
                 st.efficiency,
                 ratio,
                 read_mib_per_s,
@@ -145,7 +145,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 entry_counts.total,
                 entry_counts.files,
                 entry_counts.dirs,
-                entry_counts.symlinks
+                entry_counts.symlinks,
+                st.peak_rss
             );
         } else {
             println!(

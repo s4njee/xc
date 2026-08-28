@@ -48,6 +48,40 @@ fn timeval_to_duration(tv: libc::timeval) -> Duration {
     Duration::new(secs, (usecs * 1000) as u32)
 }
 
+/// Peak RSS in bytes, high-water mark of the whole process.
+/// Documented and correct units: `ru_maxrss` is **bytes on macOS,
+/// kilobytes on Linux** — get this wrong and every memory number is off
+/// by 1024×. This is B3.
+#[cfg(unix)]
+fn peak_rss_bytes() -> u64 {
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        // SAFETY: getrusage with valid pointer; RUSAGE_SELF always valid.
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return 0;
+        }
+        let v = usage.ru_maxrss as i64;
+        if v < 0 {
+            return 0;
+        }
+        let v = v as u64;
+        // macOS reports bytes, Linux (and most others) kilobytes.
+        #[cfg(target_os = "macos")]
+        {
+            v
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            v * 1024
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_bytes() -> u64 {
+    0
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
     pub instant: Instant,
@@ -80,11 +114,15 @@ impl Snapshot {
         } else {
             0.0
         };
+        // Peak RSS is high-water mark of the whole process, not delta.
+        // Capture at elapsed time (final).
+        let peak_rss = peak_rss_bytes();
         Stats {
             wall,
             user,
             sys,
             efficiency,
+            peak_rss,
         }
     }
 }
@@ -95,6 +133,9 @@ pub struct Stats {
     pub user: Duration,
     pub sys: Duration,
     pub efficiency: f64,
+    /// Peak RSS in bytes, high-water mark of the whole process (B3).
+    /// See `peak_rss_bytes` for platform units handling.
+    pub peak_rss: u64,
 }
 
 impl Stats {
@@ -119,21 +160,25 @@ pub fn fmt_duration_secs(d: Duration) -> String {
 }
 
 /// Print stats to stderr. Does not disturb `-l` stdout or archive bytes.
+/// B3: includes peak RSS (high-water, whole process, not codec alone).
 pub fn print_stats(stats: &Stats) {
-    // Example: `stats: wall 1.234s  user 1.100s  sys 0.050s  cpu 0.93 (1.0 cores ~93%)`
+    // Example: `stats: wall 1.234s  user 1.100s  sys 0.050s  cpu 0.93 (user+sys / wall)`
     // For -T0, efficiency approaches core count, so show raw ratio.
-    // Keep single line, to stderr.
+    // Keep single line, to stderr. B3 adds peak RSS.
     let wall = fmt_duration(stats.wall);
     let user = fmt_duration(stats.user);
     let sys = fmt_duration(stats.sys);
     // Show efficiency with 2 decimals, and also as percent of one core for intuition.
     // For >1 core, percent >100% is expected; we show both.
+    // B3: peak RSS is bytes on macOS, kilobytes on Linux — handled in peak_rss_bytes().
+    // Reported as high-water mark of the whole process, not codec alone.
     eprintln!(
-        "stats: wall {}  user {}  sys {}  cpu {:.2} (user+sys / wall)",
+        "stats: wall {}  user {}  sys {}  cpu {:.2} (user+sys / wall)  peak {} (high-water, whole process)",
         wall.trim(),
         user.trim(),
         sys.trim(),
-        stats.efficiency
+        stats.efficiency,
+        fmt_bytes(stats.peak_rss)
     );
 }
 
@@ -267,6 +312,7 @@ mod tests {
             user: Duration::from_millis(10),
             sys: Duration::ZERO,
             efficiency: 0.0,
+            peak_rss: 0,
         };
         assert_eq!(st.efficiency, 0.0);
         // print shouldn't panic

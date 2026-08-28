@@ -1,0 +1,183 @@
+# xc
+
+A single Rust CLI in front of **zstd**, **tar**, and **7z**, with one argument
+surface so you stop remembering which tool wants `-T0`, which wants `-mmt`, and
+which needs `-cf` in the right order.
+
+```
+xc --zstd -19 -T0 folder file.tar.zst
+```
+
+= tar up `folder`, pipe through zstd at level 19 with all cores, write
+`file.tar.zst`.
+
+`xc` is a *new* front end, not a GNU tar drop-in. A single argument that looks
+like an archive (`backup.tar.zst`, or a file whose magic we recognize) extracts
+into the current directory — the way `unar` does. Anything else with one
+positional is still "missing destination". Pass `-c` to force create.
+
+## Install
+
+```bash
+cargo install --path .
+```
+
+Requires a recent stable Rust (built with 1.97).
+
+## Usage
+
+```bash
+xc [OPTIONS] <SOURCE>... <DEST>       # create (default)
+xc -x [OPTIONS] <ARCHIVE> [DEST_DIR]  # extract
+xc -l [OPTIONS] <ARCHIVE>             # list
+xc -t [OPTIONS] <ARCHIVE>             # test (decode, discard)
+```
+
+```bash
+xc --zstd -19 -T0 folder file.tar.zst
+xc folder out.tar.zst                 # zstd inferred, level 3, all cores
+xc --gzip -9 project/ project.tar.gz
+xc --xz src/ dest.tar.xz
+xc --7z -9 project/ project.7z
+xc --zstd -19 bigfile.bin bigfile.bin.zst   # single file, no tar
+xc backup.tar.zst                     # one arg that looks like an archive: extract
+xc -x backup.tar.zst ./restore
+xc -l backup.tar.zst
+xc --remove --force folder out.tar.zst  # delete sources after a successful create
+xc --exclude '*.o' -C src folder ../backup.tar.zst
+xc -x --strip-components 1 backup.tar.zst ./restore
+xc bench --json --zstd -19 -T0 folder  # benchmark (scratch dir, no DEST)
+```
+
+A file literally named `-19` is `./-19` or anything after `--`.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--zstd` `--gzip` `--xz` `--7z` `--tar` | codec / container (else inferred from `DEST`) |
+| `-<N>` / `--level N` | compression level |
+| `-T<N>` / `--threads N` | workers; `-T0` = one per logical core |
+| `--long[=N]` `--ultra` `--fast[=N]` | zstd long mode, levels 20–22, negative levels |
+| `-f` `--force` | overwrite existing dest |
+| `-v` / `-vv` | per-entry names; `-vv` adds sizes |
+| `-q` | errors only (no progress bar) |
+| `--exclude GLOB` `--exclude-from FILE` | skip matching paths (create and extract) |
+| `-C DIR` | chdir before resolving sources and dest |
+| `--dereference` | follow symlinks instead of storing them |
+| `--strip-components N` | drop N leading path components on extract |
+| `--dry-run` | print the resolved plan, write nothing |
+| `--remove` | delete sources after a successful create (`--force` if not a TTY) |
+
+Defaults: **level 3**, **`-T0`** (all cores). gzip is single-threaded (`-T` is
+accepted and ignored; `-v` notes that). `--7z -N` is LZMA2 level, not a stream
+codec.
+
+Explicit codec flags win over the extension. A mismatch (`--gzip out.tar.zst`)
+is a warning, not an error.
+
+## Formats
+
+| Create dest | Result |
+|---|---|
+| `.tar.zst` / `--zstd` + directory | tar + zstd |
+| `.tar.gz` `.tgz` | tar + gzip |
+| `.tar.xz` `.txz` | tar + xz |
+| `.tar` / `--tar` | uncompressed tar |
+| `.zst` / `.gz` / `.xz` + one file | raw compression, no tar |
+| `.7z` / `--7z` | 7z / LZMA2 container |
+
+Extract sniffs **magic bytes** first (extension is a fallback), so
+`mystery.bin` that is actually `tar.zst` still extracts. Nested compression is
+capped at two layers.
+
+Archives xc writes open with system `tar`/`zstd`/`gzip`/`xz`/`7zz`; archives
+those tools write open with xc.
+
+## Safety
+
+On extract, entries with `..`, absolute paths, or symlink targets that leave
+the destination are **rejected** (Zip Slip / CWE-22). Create writes
+`DEST.xc-tmp-<pid>` and renames on success; Ctrl-C removes the temp file
+(exit 130).
+
+## Caveats (v1)
+
+- Sparse files are stored as ordinary files (holes become zeros).
+- 7z does not store symlinks; pass `--dereference` to store the target, or
+  they are skipped.
+- Hard links are preserved in tar; 7z stores them as separate files.
+- `.zip` / `.rar` / `.br` / `.lz4` and encryption are out of scope.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | usage / argument error |
+| 2 | completed with skipped entries |
+| 3 | I/O error |
+| 4 | corrupt or unsafe archive |
+| 130 | interrupted |
+
+## Performance
+
+Measurement in Rust via `xc bench` (wall time with `Instant`, scratch dir, never overwrites user paths); orchestration optional (`scripts/bench.py` generates workloads and shells out to `xc bench`).
+
+I/O buffer is **1 MiB** (`BufWriter` / `BufReader`). Override with
+`XC_BUF_SIZE` (bytes, min 4 KiB). Historical sweep at `-3 -T0` on this machine
+(2026-08-28 via `scripts/bench.py` wall time from `subprocess`; retained with
+dated note per B21, not silently replaced — regenerated via `xc bench` on the
+same workloads gives equivalent results within run-to-run noise):
+
+| workload | `XC_BUF_SIZE` | time | archive |
+|---|---|---|---|
+| `large-bin` | `64 KiB` | 43.9 ms | 32.00 MiB |
+| `large-bin` | `256 KiB` | 33.2 ms | 32.00 MiB |
+| `large-bin` | `1 MiB` | 32.5 ms | 32.00 MiB |
+| `large-bin` | `4 MiB` | 38.0 ms | 32.00 MiB |
+| `many-small` | `64 KiB` | 86.7 ms | 28.2 KiB |
+| `many-small` | `256 KiB` | 70.5 ms | 28.2 KiB |
+| `many-small` | `1 MiB` | 65.6 ms | 28.2 KiB |
+| `many-small` | `4 MiB` | 67.6 ms | 28.2 KiB |
+
+1 MiB is the default: fastest on the many-small tree, tied for fastest on the
+blob. 4 MiB does not help.
+
+Historical matrix (2026-08-28 via `scripts/bench.py` wall time from
+`subprocess`; retained with dated note per B21, regenerated via `xc bench`
+on the same workloads on this machine and found equivalent within noise).
+Create, zstd, Apple M1 Max (10 cores), rustc 1.97.1.
+Workloads from `scripts/bench.py` (generators to be ported to Rust under B12):
+**many-small** ≈ 2 000 nested ~0.5 KiB files; **large-bin** = 32 MiB
+`/dev/urandom`.
+
+| workload | flags | time | archive |
+|---|---|---|---|
+| `many-small` | `-3 -T1` | 67.8 ms | 27.6 KiB |
+| `many-small` | `-3 -T0` | 60.9 ms | 27.6 KiB |
+| `many-small` | `-19 -T1` | 229.5 ms | 21.8 KiB |
+| `many-small` | `-19 -T0` | 227.2 ms | 21.8 KiB |
+| `large-bin` | `-3 -T1` | 38.7 ms | 32.00 MiB |
+| `large-bin` | `-3 -T0` | 30.4 ms | 32.00 MiB |
+| `large-bin` | `-19 -T1` | 4.617 s | 32.00 MiB |
+| `large-bin` | `-19 -T0` | 4.352 s | 32.00 MiB |
+
+Notes:
+
+- `-T0` beats `-T1` on the large blob at level 3 (~27% faster). At level 19
+  on incompressible data, extra workers barely move the needle.
+- On the many-small tree the walk is not the bottleneck at this scale;
+  level 19 is ~4× level 3, threads almost don't matter.
+- Random data does not shrink (archive ≈ 32 MiB). The C-like tree compresses
+  to tens of KiB.
+
+Re-run (new path: measurement in `xc bench`, `scripts/bench.py` is a thin driver
+that shells out and post-processes):
+
+```bash
+python3 scripts/bench.py           # level × threads via `xc bench --json`
+python3 scripts/bench.py --tune-buf
+# or directly:
+xc bench --json --zstd -19 -T0 folder   # wall time from Instant, scratch archive
+```

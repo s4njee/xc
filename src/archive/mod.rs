@@ -1,0 +1,287 @@
+use crate::error::Error;
+use crate::format::{Codec, Container};
+use crate::plan::{Job, Kind};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, Once};
+
+mod extract;
+mod open;
+mod sanitize;
+mod sevenzip;
+mod tar;
+
+pub use extract::{extract, list, test_archive};
+
+/// Default encoder/file buffer. Override with `XC_BUF_SIZE` (bytes, min 4 KiB).
+pub(crate) const DEFAULT_BUF_SIZE: usize = 1 << 20; // 1 MiB; see scripts/bench.py --tune-buf
+
+pub(crate) fn buf_size() -> usize {
+    std::env::var("XC_BUF_SIZE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n >= 4096)
+        .unwrap_or(DEFAULT_BUF_SIZE)
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Success,
+    Partial { skipped: u32 },
+}
+
+static CURRENT_TEMP: Mutex<Option<PathBuf>> = Mutex::new(None);
+static HANDLER: Once = Once::new();
+
+pub fn create(job: &Job) -> Result<Outcome, Error> {
+    let Kind::Create { sources, dest } = &job.kind else {
+        return Err(Error::usage(
+            "internal error: create called without create job",
+        ));
+    };
+
+    if let Some(dir) = &job.directory {
+        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
+    }
+
+    preflight(sources, dest, job.force)?;
+    if job.remove {
+        preflight_remove(sources, dest, job.force)?;
+    }
+
+    let outcome = match job.container {
+        Container::Tar => tar::create(job, sources, dest),
+        Container::Raw => create_raw(job, sources, dest),
+        Container::SevenZ => sevenzip::create(job, sources, dest),
+    }?;
+    if job.remove && matches!(outcome, Outcome::Success) {
+        remove_sources(sources, job)?;
+    }
+    Ok(outcome)
+}
+
+fn preflight(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(), Error> {
+    if dest.is_dir() {
+        return Err(Error::usage(format!(
+            "destination '{}' is a directory",
+            dest.display()
+        )));
+    }
+    if dest.exists() && !force {
+        return Err(Error::usage(format!(
+            "destination '{}' already exists (pass --force to overwrite)",
+            dest.display()
+        )));
+    }
+    for s in sources {
+        fs::symlink_metadata(s).map_err(|e| Error::io_path(s, e))?;
+    }
+    Ok(())
+}
+
+fn preflight_remove(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(), Error> {
+    for s in sources {
+        if s == Path::new(".") || s == Path::new("..") {
+            return Err(Error::usage(
+                "refusing --remove of '.' or '..' (too easy to destroy the working tree)",
+            ));
+        }
+        if dest.starts_with(s) {
+            return Err(Error::usage(format!(
+                "refusing --remove: destination '{}' lives inside source '{}'",
+                dest.display(),
+                s.display()
+            )));
+        }
+    }
+    use std::io::IsTerminal;
+    if !force && !std::io::stdin().is_terminal() {
+        return Err(Error::usage(
+            "--remove requires --force when stdin is not a TTY",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_sources(sources: &[PathBuf], job: &Job) -> Result<(), Error> {
+    if !job.force {
+        eprint!(
+            "xc: delete {} source(s) now that the archive exists? [y/N] ",
+            sources.len()
+        );
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(Error::Io)?;
+        let ans = line.trim();
+        if !ans.eq_ignore_ascii_case("y") && !ans.eq_ignore_ascii_case("yes") {
+            if !job.quiet {
+                eprintln!("xc: sources kept");
+            }
+            return Ok(());
+        }
+    }
+    for s in sources {
+        let meta = fs::symlink_metadata(s).map_err(|e| Error::io_path(s, e))?;
+        if meta.is_dir() {
+            fs::remove_dir_all(s).map_err(|e| Error::io_path(s, e))?;
+        } else {
+            fs::remove_file(s).map_err(|e| Error::io_path(s, e))?;
+        }
+        if job.verbosity() > 0 {
+            eprintln!("removed {}", s.display());
+        }
+    }
+    Ok(())
+}
+
+fn create_raw(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Error> {
+    if sources.len() != 1 {
+        return Err(Error::usage(
+            "raw compression requires exactly one source file",
+        ));
+    }
+    let src = &sources[0];
+    let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
+    if meta.is_dir() {
+        return Err(Error::usage(format!(
+            "'{}' is a directory; use a .tar.zst destination to archive it",
+            src.display()
+        )));
+    }
+    if job.codec == Codec::None {
+        return Err(Error::usage(
+            "raw copy of an uncompressed file is not an archive; pass --zstd, --gzip, or --xz",
+        ));
+    }
+    if job.codec == Codec::Gzip && job.verbosity() > 0 && job.threads_requested != 1 {
+        eprintln!("xc: gzip is single-threaded; -T is accepted and ignored");
+    }
+
+    let (temp_path, guard) = open_temp(dest)?;
+    let input = File::open(src).map_err(|e| Error::io_path(src, e))?;
+    let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
+    let buf = BufWriter::with_capacity(buf_size(), file);
+    let mut enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+        .map_err(|e| Error::io_path(&temp_path, e))?;
+    let mut input = io::BufReader::with_capacity(buf_size(), input);
+    let progress = crate::progress::Progress::bytes(job, meta.len());
+    let mut buf8 = vec![0u8; buf_size()];
+    loop {
+        let n = input.read(&mut buf8).map_err(|e| Error::io_path(src, e))?;
+        if n == 0 {
+            break;
+        }
+        enc.write_all(&buf8[..n])
+            .map_err(|e| Error::io_path(&temp_path, e))?;
+        progress.inc(n as u64);
+    }
+    crate::progress::log_entry(job, src.display(), Some(meta.len()));
+    let mut buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+    buf.flush().map_err(|e| Error::io_path(&temp_path, e))?;
+    let file = buf
+        .into_inner()
+        .map_err(|e| Error::io_path(&temp_path, e.into_error()))?;
+    file.sync_all().map_err(|e| Error::io_path(&temp_path, e))?;
+    drop(file);
+    commit_temp(&temp_path, dest, &guard)?;
+    Ok(Outcome::Success)
+}
+
+pub(crate) fn open_temp(dest: &Path) -> Result<(PathBuf, TempGuard), Error> {
+    install_interrupt_handler();
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(format!(".xc-tmp-{}", std::process::id()));
+    let temp_path = PathBuf::from(os);
+    let guard = TempGuard::new(temp_path.clone());
+    Ok((temp_path, guard))
+}
+
+pub(crate) fn commit_temp(temp: &Path, dest: &Path, guard: &TempGuard) -> Result<(), Error> {
+    #[cfg(windows)]
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|e| Error::io_path(dest, e))?;
+    }
+    fs::rename(temp, dest).map_err(|e| Error::io_path(dest, e))?;
+    guard.commit();
+    Ok(())
+}
+
+pub(crate) struct CountingWriter<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W> CountingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+
+    pub(crate) fn into_inner(self) -> (W, u64) {
+        (self.inner, self.bytes)
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(crate) struct TempGuard {
+    path: PathBuf,
+    persist: std::sync::atomic::AtomicBool,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        if let Ok(mut g) = CURRENT_TEMP.lock() {
+            *g = Some(path.clone());
+        }
+        Self {
+            path,
+            persist: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn commit(&self) {
+        self.persist
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut g) = CURRENT_TEMP.lock() {
+            *g = None;
+        }
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if !self.persist.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = fs::remove_file(&self.path);
+        }
+        if let Ok(mut g) = CURRENT_TEMP.lock()
+            && g.as_ref() == Some(&self.path)
+        {
+            *g = None;
+        }
+    }
+}
+
+fn install_interrupt_handler() {
+    HANDLER.call_once(|| {
+        let _ = ctrlc::set_handler(|| {
+            if let Ok(g) = CURRENT_TEMP.lock()
+                && let Some(path) = g.as_ref()
+            {
+                let _ = fs::remove_file(path);
+            }
+            std::process::exit(130);
+        });
+    });
+}

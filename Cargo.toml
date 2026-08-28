@@ -1,0 +1,34 @@
+[package]
+name = "xc"
+version = "0.1.0"
+edition = "2024"
+description = "A uniform front end for zstd, tar, and 7z"
+
+# Versions resolved at M0 (2026-08-28). Notes:
+# - zstd 0.13.3: `zstdmt` is NOT a default feature; enabled explicitly so -T0
+#   can set nbWorkers. Vendored libzstd via zstd-sys (no pkg-config).
+# - sevenz-rust2 0.22.2: default features include `compress`; LZMA2 write works.
+#   M4 uses the crate directly (no 7zz shell-out). Interop tested against `7zz`.
+# - xz: `liblzma` 0.4.8 rather than `xz2` (more actively maintained fork).
+#   `parallel` enabled at M3 for multithreaded encode via MtStreamBuilder.
+# - ctrlc 3.5.2: SIGINT removes DEST.xc-tmp-<pid> then exits 130.
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.6", features = ["derive"] }
+ctrlc = "3.5.2"
+flate2 = "1.1.10"
+globset = "0.4.20"
+indicatif = "0.18.6"
+liblzma = { version = "0.4.8", features = ["parallel"] }
+sevenz-rust2 = "0.22.2"
+tar = "0.4.46"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+walkdir = "2.5.0"
+zstd = { version = "0.13.3", features = ["zstdmt"] }
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

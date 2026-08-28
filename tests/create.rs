@@ -1,0 +1,203 @@
+use assert_cmd::Command;
+use predicates::str::contains;
+use std::fs;
+use std::process::{Command as StdCommand, Stdio};
+use tempfile::tempdir;
+
+fn xc() -> Command {
+    Command::cargo_bin("xc").unwrap()
+}
+
+fn list_tar_zst(dir: &std::path::Path, archive: &str) -> String {
+    let mut zstd = StdCommand::new("zstd")
+        .args(["-d", "-c", archive])
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn zstd");
+    let tar = StdCommand::new("tar")
+        .args(["tf", "-"])
+        .stdin(zstd.stdout.take().expect("zstd stdout"))
+        .output()
+        .expect("tar tf");
+    let zstd_status = zstd.wait().expect("wait zstd");
+    assert!(zstd_status.success(), "zstd -d failed: {zstd_status}");
+    assert!(
+        tar.status.success(),
+        "tar tf failed: {}",
+        String::from_utf8_lossy(&tar.stderr)
+    );
+    String::from_utf8_lossy(&tar.stdout).into_owned()
+}
+
+fn seed_folder(dir: &std::path::Path) {
+    let folder = dir.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"hello world\n").unwrap();
+    fs::create_dir(folder.join("sub")).unwrap();
+    fs::write(folder.join("sub/nested.txt"), b"nested\n").unwrap();
+}
+
+#[test]
+fn reference_command_readable_by_system_zstd_and_tar() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+
+    xc().current_dir(dir.path())
+        .args(["--zstd", "-19", "-T0", "folder", "file.tar.zst"])
+        .assert()
+        .success()
+        .stdout("");
+
+    let archive = dir.path().join("file.tar.zst");
+    assert!(archive.is_file(), "archive was not created");
+    assert!(
+        archive.metadata().unwrap().len() > 4,
+        "archive is too small"
+    );
+
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("xc-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+
+    let listing = list_tar_zst(dir.path(), "file.tar.zst");
+    assert!(listing.contains("hello.txt"), "{listing}");
+    assert!(listing.contains("nested.txt"), "{listing}");
+}
+
+#[test]
+fn infer_tar_zst_from_extension() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+    let listing = list_tar_zst(dir.path(), "out.tar.zst");
+    assert!(listing.contains("hello.txt"), "{listing}");
+}
+
+#[test]
+fn refuses_to_clobber_without_force() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    fs::write(dir.path().join("file.tar.zst"), b"existing").unwrap();
+    xc().current_dir(dir.path())
+        .args(["--zstd", "-3", "folder", "file.tar.zst"])
+        .assert()
+        .code(1)
+        .stderr(contains("already exists"));
+    assert_eq!(
+        fs::read(dir.path().join("file.tar.zst")).unwrap(),
+        b"existing"
+    );
+}
+
+#[test]
+fn force_overwrites() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    fs::write(dir.path().join("file.tar.zst"), b"existing").unwrap();
+    xc().current_dir(dir.path())
+        .args(["--zstd", "-3", "--force", "folder", "file.tar.zst"])
+        .assert()
+        .success();
+    let listing = list_tar_zst(dir.path(), "file.tar.zst");
+    assert!(listing.contains("hello.txt"), "{listing}");
+}
+
+#[test]
+fn missing_source_is_io_error() {
+    let dir = tempdir().unwrap();
+    xc().current_dir(dir.path())
+        .args(["nope", "out.tar.zst"])
+        .assert()
+        .code(3)
+        .stderr(contains("nope"));
+}
+
+#[test]
+fn dest_directory_refused() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    fs::create_dir(dir.path().join("out.tar.zst")).unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .code(1)
+        .stderr(contains("is a directory"));
+}
+
+#[test]
+fn byte_identical_when_run_twice() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    xc().current_dir(dir.path())
+        .args(["-T1", "folder", "a.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-T1", "folder", "b.tar.zst"])
+        .assert()
+        .success();
+    let a = fs::read(dir.path().join("a.tar.zst")).unwrap();
+    let b = fs::read(dir.path().join("b.tar.zst")).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn raw_zst_single_file() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("bigfile.bin"), b"not a tar, just bytes").unwrap();
+    xc().current_dir(dir.path())
+        .args(["--zstd", "-3", "bigfile.bin", "bigfile.bin.zst"])
+        .assert()
+        .success();
+    let decoded = StdCommand::new("zstd")
+        .args(["-d", "-c", "bigfile.bin.zst"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(decoded.status.success());
+    assert_eq!(decoded.stdout, b"not a tar, just bytes");
+}
+
+#[test]
+#[cfg(unix)]
+fn unreadable_file_skipped_exit_2() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("ok.txt"), b"ok").unwrap();
+    let secret = folder.join("secret.txt");
+    fs::write(&secret, b"nope").unwrap();
+    let mut perms = fs::metadata(&secret).unwrap().permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&secret, perms).unwrap();
+
+    let result = xc()
+        .current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .output()
+        .unwrap();
+
+    // Restore so tempdir can clean up.
+    let mut perms = fs::metadata(&secret).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&secret, perms).unwrap();
+
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let listing = list_tar_zst(dir.path(), "out.tar.zst");
+    assert!(listing.contains("ok.txt"), "{listing}");
+    assert!(!listing.contains("secret.txt"), "{listing}");
+}

@@ -1,0 +1,316 @@
+use assert_cmd::Command;
+use predicates::str::contains;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use tempfile::tempdir;
+
+fn xc() -> Command {
+    Command::cargo_bin("xc").unwrap()
+}
+
+fn seed_tree(root: &Path) {
+    fs::create_dir_all(root.join("sub/empty")).unwrap();
+    fs::write(root.join("hello.txt"), b"hello world\n").unwrap();
+    fs::write(root.join("sub/nested.txt"), b"nested\n").unwrap();
+    fs::write(root.join("zero"), b"").unwrap();
+    fs::write(root.join("café.txt"), "naïve\n").unwrap();
+    fs::write(root.join("exec.sh"), b"#!/bin/sh\n").unwrap();
+    let mut perms = fs::metadata(root.join("exec.sh")).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(root.join("exec.sh"), perms).unwrap();
+    symlink("hello.txt", root.join("link_to_hello")).unwrap();
+}
+
+fn tree_paths(root: &Path) -> Vec<PathBuf> {
+    fn rec(dir: &Path, prefix: &Path, out: &mut Vec<PathBuf>) {
+        let mut ents: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        ents.sort_by_key(|e| e.file_name());
+        for ent in ents {
+            let rel = prefix.join(ent.file_name());
+            out.push(rel.clone());
+            let ft = ent.file_type().unwrap();
+            if ft.is_dir() {
+                rec(&ent.path(), &rel, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    rec(root, Path::new(""), &mut out);
+    out
+}
+
+fn assert_trees_equal(a: &Path, b: &Path) {
+    let pa = tree_paths(a);
+    let pb = tree_paths(b);
+    assert_eq!(pa, pb, "path lists differ\n{a:?}: {pa:?}\n{b:?}: {pb:?}");
+    for rel in &pa {
+        let fa = a.join(rel);
+        let fb = b.join(rel);
+        let ma = fs::symlink_metadata(&fa).unwrap();
+        let mb = fs::symlink_metadata(&fb).unwrap();
+        assert_eq!(
+            ma.file_type(),
+            mb.file_type(),
+            "type mismatch for {}",
+            rel.display()
+        );
+        assert_eq!(
+            ma.mode() & 0o7777,
+            mb.mode() & 0o7777,
+            "mode mismatch for {}",
+            rel.display()
+        );
+        if ma.file_type().is_symlink() {
+            assert_eq!(fs::read_link(&fa).unwrap(), fs::read_link(&fb).unwrap());
+        } else if ma.is_file() {
+            assert_eq!(fs::read(&fa).unwrap(), fs::read(&fb).unwrap());
+        }
+    }
+}
+
+fn ustar_file(name: &str, data: &[u8]) -> Vec<u8> {
+    ustar_entry(name, data, b'0', "")
+}
+
+fn ustar_entry(name: &str, data: &[u8], typeflag: u8, linkname: &str) -> Vec<u8> {
+    let mut hdr = [0u8; 512];
+    let nb = name.as_bytes();
+    hdr[..nb.len()].copy_from_slice(nb);
+    hdr[100..108].copy_from_slice(b"0000644\0");
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let size = format!("{:011o}", data.len());
+    hdr[124..135].copy_from_slice(size.as_bytes());
+    hdr[135] = 0;
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[156] = typeflag;
+    let lb = linkname.as_bytes();
+    hdr[157..157 + lb.len()].copy_from_slice(lb);
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    hdr[148..156].fill(b' ');
+    let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chk.as_bytes());
+    let mut out = hdr.to_vec();
+    out.extend_from_slice(data);
+    let pad = (512 - (data.len() % 512)) % 512;
+    out.extend(std::iter::repeat_n(0u8, pad));
+    out
+}
+
+fn tar_close(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.extend_from_slice(&[0u8; 1024]);
+    bytes
+}
+
+#[test]
+fn round_trip_tar_zst() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+
+    xc().current_dir(dir.path())
+        .args(["-T1", "folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "out.tar.zst", "restore"])
+        .assert()
+        .success();
+
+    assert_trees_equal(&folder, &dir.path().join("restore/folder"));
+}
+
+#[test]
+fn list_goes_to_stdout() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"hi").unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-l", "out.tar.zst"])
+        .assert()
+        .success()
+        .stdout(contains("hello.txt"))
+        .stdout(contains("folder"));
+}
+
+#[test]
+fn test_mode_reads_without_writing() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"hi").unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-t", "out.tar.zst"])
+        .assert()
+        .success();
+    assert!(!dir.path().join("folder/hello.txt.bak").exists());
+}
+
+#[test]
+fn magic_not_extension() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"hi").unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+    fs::copy(
+        dir.path().join("out.tar.zst"),
+        dir.path().join("mystery.bin"),
+    )
+    .unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "mystery.bin", "restore"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.path().join("restore/folder/hello.txt")).unwrap(),
+        b"hi"
+    );
+}
+
+#[test]
+fn zip_slip_dotdot_fails_closed() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let tar = tar_close({
+        let mut t = ustar_file("ok.txt", b"safe\n");
+        t.extend(ustar_file("../../evil", b"pwned\n"));
+        t
+    });
+    fs::write(dir.path().join("evil.tar"), &tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "evil.tar", "dest"])
+        .assert()
+        .code(4)
+        .stderr(contains(".."));
+
+    assert!(!dir.path().join("evil").exists());
+    assert!(!dest.join("evil").exists());
+}
+
+#[test]
+fn zip_slip_absolute_fails_closed() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let escaped = PathBuf::from(format!("/tmp/xc-zipslip-{}", std::process::id()));
+    let _ = fs::remove_file(&escaped);
+    let tar = tar_close(ustar_file(escaped.to_str().unwrap(), b"nope\n"));
+    fs::write(dir.path().join("abs.tar"), &tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "abs.tar", "dest"])
+        .assert()
+        .code(4)
+        .stderr(contains("absolute"));
+
+    assert!(!escaped.exists());
+}
+
+#[test]
+fn zip_slip_symlink_escape_fails_closed() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut tar = ustar_entry("link", b"", b'2', "../..");
+    tar.extend(ustar_file("link/pwned", b"pwned\n"));
+    let tar = tar_close(tar);
+    fs::write(dir.path().join("link.tar"), &tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "link.tar", "dest"])
+        .assert()
+        .code(4);
+
+    assert!(!dir.path().join("pwned").exists());
+    assert!(!dir.path().parent().unwrap().join("pwned").exists());
+}
+
+#[test]
+fn truncated_archive_is_corrupt() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"hi").unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+    let data = fs::read(dir.path().join("out.tar.zst")).unwrap();
+    fs::write(
+        dir.path().join("bad.tar.zst"),
+        &data[..(data.len() / 2).max(8)],
+    )
+    .unwrap();
+    xc().current_dir(dir.path())
+        .args(["-t", "bad.tar.zst"])
+        .assert()
+        .code(4);
+}
+
+#[test]
+fn raw_zst_round_trip() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("blob.bin"), b"raw bytes").unwrap();
+    xc().current_dir(dir.path())
+        .args(["--zstd", "-3", "blob.bin", "blob.bin.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-x", "blob.bin.zst", "out"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.path().join("out/blob.bin")).unwrap(),
+        b"raw bytes"
+    );
+}
+
+#[test]
+fn system_tar_zstd_opens_with_xc() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("hello.txt"), b"from tar\n").unwrap();
+    let status = StdCommand::new("sh")
+        .args(["-c", "tar cf - folder | zstd -q -3 -o sys.tar.zst"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    if !status.success() {
+        return;
+    }
+    xc().current_dir(dir.path())
+        .args(["-l", "sys.tar.zst"])
+        .assert()
+        .success()
+        .stdout(contains("hello.txt"));
+    xc().current_dir(dir.path())
+        .args(["-x", "sys.tar.zst", "fromsys"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.path().join("fromsys/folder/hello.txt")).unwrap(),
+        b"from tar\n"
+    );
+}

@@ -3,13 +3,23 @@ use crate::error::Error;
 use crate::format::Codec;
 use crate::plan::Job;
 use crate::source::{self, SourceEntry, WalkOptions, Walked};
+use crate::stats::Phases;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-pub fn create(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Error> {
+pub fn create(
+    job: &Job,
+    sources: &[PathBuf],
+    dest: &Path,
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+) -> Result<Outcome, Error> {
     note_gzip_threads(job);
+    let phased = phases.is_some();
+    let walk_start = phased.then(Instant::now);
 
     let walked = source::walk(
         sources,
@@ -19,6 +29,14 @@ pub fn create(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Er
             exclude_from: &job.exclude_from,
         },
     )?;
+
+    if let Some(slot) = io_summary {
+        let (logical, counts) = source::summarize_walked(&walked);
+        *slot = Some((logical, counts));
+    }
+
+    let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
+    let encode_start = phased.then(Instant::now);
 
     let (temp_path, guard) = open_temp(dest)?;
     let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
@@ -30,9 +48,21 @@ pub fn create(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Er
     let (counted, skipped) = write_tar(counted, job, &walked, &progress)?;
     let (enc, _bytes) = counted.into_inner();
     let buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+    let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
+    let write_start = phased.then(Instant::now);
     finish_file(buf, &temp_path)?;
 
     commit_temp(&temp_path, dest, &guard)?;
+    let write_dur = write_start.map(|t| t.elapsed()).unwrap_or_default();
+    if let Some(p) = phases {
+        p.walk = walk_dur;
+        // With threaded encoder, read overlaps encode; we report encode as the
+        // pipeline time and set read equal to encode to indicate overlap,
+        // rather than pretending they sum. See print_phases note.
+        p.encode = encode_dur;
+        p.read = encode_dur;
+        p.write = write_dur;
+    }
     if skipped > 0 {
         Ok(Outcome::Partial { skipped })
     } else {

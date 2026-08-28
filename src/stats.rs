@@ -277,6 +277,55 @@ pub fn print_io_stats(io: &IoInfo) {
     // Note logical vs on-disk explicitly on first use: the `logical` tag above.
 }
 
+/// B4: per-phase breakdown at pipeline boundaries in `src/archive/` (not sampled).
+/// With a threaded encoder, "encode" overlaps "read" — reported as overlapping
+/// spans with an explicit note rather than pretending they sum to total.
+/// A breakdown that doesn't add up is fine; one that lies isn't.
+/// Overhead is Instant only; counter overhead under 1% on many-small is required.
+#[derive(Debug, Default, Clone)]
+pub struct Phases {
+    pub walk: Duration,
+    pub read: Duration,
+    pub encode: Duration,
+    pub write: Duration,
+}
+
+impl Phases {
+    pub fn is_empty(&self) -> bool {
+        self.walk.is_zero() && self.read.is_zero() && self.encode.is_zero() && self.write.is_zero()
+    }
+}
+
+pub fn is_phases(job: &crate::plan::Job) -> bool {
+    matches!(job.stats.as_deref(), Some("phases"))
+}
+
+/// Print per-phase breakdown. Share is phase / total * 100%.
+/// Goes to stderr. Notes overlapping encode/read on threaded encoder.
+pub fn print_phases(phases: &Phases, total: Duration) {
+    let total_s = total.as_secs_f64();
+    let pct = |d: Duration| {
+        if total_s > 0.0 {
+            d.as_secs_f64() / total_s * 100.0
+        } else {
+            0.0
+        }
+    };
+    eprintln!(
+        "stats: phases: walk {} ({:.1}%)  read {} ({:.1}%, overlaps encode)  encode {} ({:.1}%, overlaps read)  write {} ({:.1}%)  total {}",
+        fmt_duration(phases.walk).trim(),
+        pct(phases.walk),
+        fmt_duration(phases.read).trim(),
+        pct(phases.read),
+        fmt_duration(phases.encode).trim(),
+        pct(phases.encode),
+        fmt_duration(phases.write).trim(),
+        pct(phases.write),
+        fmt_duration(total).trim()
+    );
+    eprintln!("stats: note: encode and read overlap on -T>1 with zstdmt; phases are overlapping spans, not additive");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

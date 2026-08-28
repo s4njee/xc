@@ -52,45 +52,23 @@ fn run() -> Result<u8, Error> {
     // Zero-cost when flag absent: only capture if requested.
     // B2: for create, also gather logical input bytes (sum of file sizes),
     // archive bytes, ratio (3 s.f.), throughput, entries split.
-    let pre_io = if job.stats.is_some() {
-        match &job.kind {
-            plan::Kind::Create { sources, .. } => {
-                // Honor -C for the walk so stats match what is actually archived.
-                // Do this before snapshot so walk time is not counted in wall.
-                if let Some(dir) = &job.directory {
-                    let _ = std::env::set_current_dir(dir);
-                }
-                match crate::source::walk(
-                    sources,
-                    &crate::source::WalkOptions {
-                        dereference: job.dereference,
-                        exclude: &job.exclude,
-                        exclude_from: &job.exclude_from,
-                    },
-                ) {
-                    Ok(walked) => {
-                        let (logical, counts) = crate::source::summarize_walked(&walked);
-                        Some((logical, counts))
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    // B4: per-phase breakdown is returned from archive::create when
+    // `job.stats == Some("phases")`; overhead is Instant only and <1% on
+    // many-small when flag absent.
     let snap = job.stats.is_some().then(stats::Snapshot::capture);
-    let outcome = match job.mode {
-        plan::Mode::Create => archive::create(&job)?,
-        plan::Mode::Extract => archive::extract(&job)?,
-        plan::Mode::List => archive::list(&job)?,
-        plan::Mode::Test => archive::test_archive(&job)?,
+    let (outcome, phases, io_summary) = match job.mode {
+        plan::Mode::Create => {
+            let (o, p, io) = archive::create(&job)?;
+            (o, p, io)
+        }
+        plan::Mode::Extract => (archive::extract(&job)?, None, None),
+        plan::Mode::List => (archive::list(&job)?, None, None),
+        plan::Mode::Test => (archive::test_archive(&job)?, None, None),
     };
     if let Some(s) = snap {
         let st = s.elapsed();
         stats::print_stats(&st);
-        if let Some((logical, counts)) = pre_io {
+        if let Some((logical, counts)) = io_summary {
             // Archive bytes for create is the dest file size; for other modes
             // we skip B2 io line (B2 throughput is defined for create).
             if let plan::Kind::Create { dest, .. } = &job.kind {
@@ -99,6 +77,12 @@ fn run() -> Result<u8, Error> {
                     let io = stats::IoInfo::new(logical, archive_bytes, st.wall, counts);
                     stats::print_io_stats(&io);
                 }
+            }
+        }
+        // B4: per-phase breakdown at pipeline boundaries, not sampled.
+        if let Some(p) = phases {
+            if !p.is_empty() {
+                stats::print_phases(&p, st.wall);
             }
         }
     }

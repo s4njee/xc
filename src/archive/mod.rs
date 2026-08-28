@@ -1,10 +1,13 @@
 use crate::error::Error;
 use crate::format::{Codec, Container};
 use crate::plan::{Job, Kind};
+use crate::source::EntryCounts;
+use crate::stats::Phases;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
+use std::time::Instant;
 
 mod extract;
 mod open;
@@ -34,7 +37,9 @@ pub enum Outcome {
 static CURRENT_TEMP: Mutex<Option<PathBuf>> = Mutex::new(None);
 static HANDLER: Once = Once::new();
 
-pub fn create(job: &Job) -> Result<Outcome, Error> {
+pub fn create(
+    job: &Job,
+) -> Result<(Outcome, Option<Phases>, Option<(u64, EntryCounts)>), Error> {
     let Kind::Create { sources, dest } = &job.kind else {
         return Err(Error::usage(
             "internal error: create called without create job",
@@ -50,15 +55,42 @@ pub fn create(job: &Job) -> Result<Outcome, Error> {
         preflight_remove(sources, dest, job.force)?;
     }
 
+    let phased = crate::stats::is_phases(job);
+    let need_io = job.stats.is_some();
+    let mut phases = Phases::default();
+    let mut io_summary: Option<(u64, EntryCounts)> = None;
+
     let outcome = match job.container {
-        Container::Tar => tar::create(job, sources, dest),
-        Container::Raw => create_raw(job, sources, dest),
-        Container::SevenZ => sevenzip::create(job, sources, dest),
+        Container::Tar => tar::create(
+            job,
+            sources,
+            dest,
+            phased.then_some(&mut phases),
+            need_io.then_some(&mut io_summary),
+        ),
+        Container::Raw => create_raw(
+            job,
+            sources,
+            dest,
+            phased.then_some(&mut phases),
+            need_io.then_some(&mut io_summary),
+        ),
+        Container::SevenZ => sevenzip::create(
+            job,
+            sources,
+            dest,
+            phased.then_some(&mut phases),
+            need_io.then_some(&mut io_summary),
+        ),
     }?;
     if job.remove && matches!(outcome, Outcome::Success) {
         remove_sources(sources, job)?;
     }
-    Ok(outcome)
+    Ok((
+        outcome,
+        phased.then_some(phases),
+        need_io.then_some(io_summary).flatten(),
+    ))
 }
 
 fn preflight(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(), Error> {
@@ -136,7 +168,13 @@ fn remove_sources(sources: &[PathBuf], job: &Job) -> Result<(), Error> {
     Ok(())
 }
 
-fn create_raw(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Error> {
+fn create_raw(
+    job: &Job,
+    sources: &[PathBuf],
+    dest: &Path,
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, EntryCounts)>>,
+) -> Result<Outcome, Error> {
     if sources.len() != 1 {
         return Err(Error::usage(
             "raw compression requires exactly one source file",
@@ -159,6 +197,21 @@ fn create_raw(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Er
         eprintln!("xc: gzip is single-threaded; -T is accepted and ignored");
     }
 
+    if let Some(slot) = io_summary {
+        let ft = meta.file_type();
+        let mut counts = EntryCounts::default();
+        counts.total = 1;
+        if ft.is_symlink() {
+            counts.symlinks = 1;
+        } else if ft.is_file() {
+            counts.files = 1;
+        } else if ft.is_dir() {
+            counts.dirs = 1;
+        }
+        let logical = if ft.is_file() { meta.len() } else { 0 };
+        *slot = Some((logical, counts));
+    }
+
     let (temp_path, guard) = open_temp(dest)?;
     let input = File::open(src).map_err(|e| Error::io_path(src, e))?;
     let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
@@ -168,16 +221,35 @@ fn create_raw(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Er
     let mut input = io::BufReader::with_capacity(buf_size(), input);
     let progress = crate::progress::Progress::bytes(job, meta.len());
     let mut buf8 = vec![0u8; buf_size()];
+    let mut read_dur = std::time::Duration::ZERO;
+    let mut encode_dur = std::time::Duration::ZERO;
     loop {
+        let t0 = if phases.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let n = input.read(&mut buf8).map_err(|e| Error::io_path(src, e))?;
+        if let Some(t) = t0 {
+            read_dur += t.elapsed();
+        }
         if n == 0 {
             break;
         }
+        let t1 = if phases.is_some() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         enc.write_all(&buf8[..n])
             .map_err(|e| Error::io_path(&temp_path, e))?;
+        if let Some(t) = t1 {
+            encode_dur += t.elapsed();
+        }
         progress.inc(n as u64);
     }
     crate::progress::log_entry(job, src.display(), Some(meta.len()));
+    let write_start = phases.is_some().then(Instant::now);
     let mut buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
     buf.flush().map_err(|e| Error::io_path(&temp_path, e))?;
     let file = buf
@@ -186,6 +258,15 @@ fn create_raw(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Outcome, Er
     file.sync_all().map_err(|e| Error::io_path(&temp_path, e))?;
     drop(file);
     commit_temp(&temp_path, dest, &guard)?;
+    if let Some(ws) = write_start {
+        let write_dur = ws.elapsed();
+        if let Some(p) = phases {
+            p.read = read_dur;
+            p.encode = encode_dur;
+            p.write = write_dur;
+            // walk is 0 for raw
+        }
+    }
     Ok(Outcome::Success)
 }
 

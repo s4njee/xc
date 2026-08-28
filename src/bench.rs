@@ -96,7 +96,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     };
     let snap = want_stats.then(stats::Snapshot::capture);
     let start = Instant::now();
-    let outcome = crate::archive::create(&job)?;
+    let (outcome, bench_phases, _bench_io) = crate::archive::create(&job)?;
     let elapsed = start.elapsed();
     let bench_stats = snap.map(|s| s.elapsed());
 
@@ -163,6 +163,11 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         if let Some(st) = bench_stats {
             stats::print_stats(&st);
         }
+        if let Some(p) = bench_phases.as_ref() {
+            if !p.is_empty() {
+                stats::print_phases(p, wall);
+            }
+        }
         if let Some(skipped) = skipped_note {
             eprintln!("xc: bench completed with {skipped} skipped entries");
         }
@@ -184,6 +189,11 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         );
         if let Some(st) = bench_stats {
             stats::print_stats(&st);
+        }
+        if let Some(p) = bench_phases.as_ref() {
+            if !p.is_empty() {
+                stats::print_phases(p, wall);
+            }
         }
         if let Some(skipped) = skipped_note {
             eprintln!("xc: bench completed with {skipped} skipped entries");

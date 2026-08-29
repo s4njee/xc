@@ -198,6 +198,7 @@ struct RecordContext<'a> {
     direction: &'a str,
     input_bytes: u64,
     status: &'a str,
+    environment_json: &'a str,
 }
 
 fn json_run_record(
@@ -207,7 +208,7 @@ fn json_run_record(
     rep: usize,
 ) -> String {
     format!(
-        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}"}}"#,
+        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}","environment":{}}}"#,
         json_string(context.run_id),
         json_string(context.config),
         codec_label(context.job),
@@ -227,7 +228,8 @@ fn json_run_record(
         sample.ratio,
         sample.read_mib,
         checksum_json(sample.checksum_crc32),
-        context.status
+        context.status,
+        context.environment_json
     )
 }
 
@@ -1075,6 +1077,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     // Create scratch dir. Bench never writes to a user-supplied DEST;
     // everything goes under a temp dir (or --keep leaves it).
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
+    let environment = crate::environment::Environment::capture(tmp.path());
+    let environment_json = environment.to_json();
     let dest: PathBuf = {
         let codec_flag = bench.codec_flag();
         let suffix = match codec_flag {
@@ -1434,9 +1438,10 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             direction: primary_direction,
             input_bytes,
             status,
+            environment_json: &environment_json,
         };
         let mut machine_output = format!(
-            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{}}}"#,
             json_string(&run_id),
             direction_str(direction),
             reps_requested,
@@ -1445,7 +1450,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             entry_counts.total,
             entry_counts.files,
             entry_counts.dirs,
-            entry_counts.symlinks
+            entry_counts.symlinks,
+            environment_json
         );
         machine_output.push('\n');
         for (index, sample) in warmup_samples.iter().enumerate() {
@@ -1530,6 +1536,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         fields.push(r#""schema_version":1"#.to_string());
         fields.push(r#""record_type":"summary""#.to_string());
         fields.push(format!(r#""run_id":{}"#, json_string(&run_id)));
+        fields.push(format!(r#""environment":{environment_json}"#));
         fields.push(format!(r#""direction":"{}""#, direction_str(direction)));
         fields.push(format!(r#""input_bytes":{input_bytes}"#));
         fields.push(format!(r#""archive_bytes":{archive_bytes_median}"#));
@@ -1736,6 +1743,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             direction: primary_direction,
             input_bytes,
             status,
+            environment_json: &environment_json,
         };
         let mut machine_output = String::new();
         if csv_needs_header(output_path.as_deref())? {
@@ -2225,6 +2233,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 
     // Prepare scratch dir and input info (same for all configs)
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
+    let environment = crate::environment::Environment::capture(tmp.path());
+    let environment_json = environment.to_json();
     // Compute input_bytes once
     let (input_bytes, entry_counts) = {
         // Use first config's job dereference/exclude to compute, but they are same across configs
@@ -2592,7 +2602,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             "compress"
         };
         let mut machine_output = format!(
-            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{}}}"#,
             json_string(&run_id),
             direction_str(direction),
             sweep_results.len(),
@@ -2603,7 +2613,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             entry_counts.total,
             entry_counts.files,
             entry_counts.dirs,
-            entry_counts.symlinks
+            entry_counts.symlinks,
+            environment_json
         );
         machine_output.push('\n');
         for result in &sweep_results {
@@ -2619,6 +2630,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 direction: primary_direction,
                 input_bytes,
                 status,
+                environment_json: &environment_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&json_run_record(
@@ -2646,6 +2658,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     direction: "decompress",
                     input_bytes,
                     status,
+                    environment_json: &environment_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&json_run_record(
@@ -2769,7 +2782,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 "null".to_string()
             };
             results_json.push_str(&format!(
-                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json}}}"#,
+                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json},"environment":{environment_json}}}"#,
                 res.config.level.unwrap_or(0),
                 res.config.threads,
                 res.config.buf_size,
@@ -2806,7 +2819,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             s
         };
         let out = format!(
-            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{},"environment":{environment_json}}}"#,
             json_string(&run_id),
             direction_str(direction),
             entry_counts.total,
@@ -2867,6 +2880,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 direction: primary_direction,
                 input_bytes,
                 status,
+                environment_json: &environment_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&csv_run_record(&primary_context, sample, true, index + 1));
@@ -2889,6 +2903,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     direction: "decompress",
                     input_bytes,
                     status,
+                    environment_json: &environment_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&csv_run_record(

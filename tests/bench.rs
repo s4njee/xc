@@ -133,6 +133,73 @@ fn json_sweep_emits_every_config_run_as_its_own_object() {
 }
 
 #[test]
+fn every_json_result_embeds_the_same_complete_environment() {
+    let (_dir, input) = input_file();
+    let (records, _stderr) = run_json_records(&[
+        "bench",
+        "--format",
+        "json",
+        "--levels",
+        "1,3",
+        "--threads",
+        "1",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ]);
+
+    let environment = &records[0]["environment"];
+    for key in [
+        "captured_unix_ms",
+        "cpu_model",
+        "physical_cores",
+        "logical_cores",
+        "ram_bytes",
+        "os_version",
+        "architecture",
+        "filesystem_type",
+        "power_source",
+        "xc_version",
+        "git_sha",
+        "build_profile",
+        "codec_versions",
+    ] {
+        assert!(
+            environment.get(key).is_some(),
+            "missing {key}: {environment}"
+        );
+    }
+    assert!(environment["physical_cores"].as_u64().unwrap() > 0);
+    assert!(environment["logical_cores"].as_u64().unwrap() > 0);
+    assert!(environment["ram_bytes"].as_u64().unwrap() > 0);
+    assert!(!environment["cpu_model"].as_str().unwrap().is_empty());
+    assert!(!environment["os_version"].as_str().unwrap().is_empty());
+    assert!(!environment["filesystem_type"].as_str().unwrap().is_empty());
+    for codec in ["zstd", "xz", "gzip", "seven_z"] {
+        assert!(
+            !environment["codec_versions"][codec]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        records
+            .iter()
+            .all(|record| &record["environment"] == environment)
+    );
+    assert!(
+        records.last().unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|result| &result["environment"] == environment)
+    );
+}
+
+#[test]
 fn csv_has_a_versioned_header_and_one_row_per_run() {
     let (_dir, input) = input_file();
     let output = xc()

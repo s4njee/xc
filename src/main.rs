@@ -3,6 +3,7 @@ mod argv;
 mod bench;
 mod cli;
 mod codec;
+mod environment;
 mod error;
 mod format;
 mod plan;

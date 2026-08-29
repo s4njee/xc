@@ -216,6 +216,12 @@ existing result bytes are not rewritten. Repeated CSV appends retain a single
 column header. Every machine record starts with `schema_version=1` so consumers
 can reject an unsupported schema explicitly.
 
+Every JSON header, run, per-configuration result, and summary embeds the same
+captured `environment`: CPU model and core counts, RAM, OS/architecture,
+scratch-filesystem type, xc version and build Git SHA/profile, plus codec
+implementation versions. Laptop power is recorded as `ac` or `battery` when
+the operating system exposes it; otherwise `power_source` is `null`.
+
 Sweep tables include codec, level, threads, buffer size, sink/source mode,
 compression ratio, compression and decompression MiB/s, peak RSS, and
 round-trip status. Use `--sort ratio`, `--sort speed` (the default), or

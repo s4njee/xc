@@ -10,7 +10,7 @@ Workloads (plan.md M6):
   large-bin   one incompressible blob
 
 Sweeps:
-  --tune-buf  XC_BUF_SIZE in {64k, 256k, 1M, 4M} at -3 -T0
+  --tune-buf  --buf-size / --buf-sizes in {64k, 256k, 1M, 4M} at -3 -T0 (B23)
   default     level 3 vs 19, -T1 vs -T0, both workloads
 
 New path: `xc bench --json` measures wall time inside the process via
@@ -39,27 +39,44 @@ def bench_via_xc(
 ) -> tuple[float, int]:
     """Shell out to `xc bench --json` and parse wall time + archive size.
 
-    Repeats take the best (min) wall time, matching the old script's
-    best-of-N. B5 will replace this with median/warmup inside Rust.
+    B5: repetition inside Rust — median is headline, warmup excluded.
+    This driver no longer does best-of-N; it delegates to `xc bench`
+    (default 3 warmup + 5 reps) and reads the median `wall_ms`.
+    `repeats` is kept for call-site compat but ignored.
     """
-    best_dt: float | None = None
-    best_size = 0
     merged = os.environ.copy()
     if env:
         merged.update(env)
-    for _ in range(repeats):
-        cmd = [str(xc), "bench", "--json", "--zstd", *flags, src]
-        result = subprocess.run(
-            cmd, env=merged, capture_output=True, text=True, check=True
+    # B5: median inside Rust; ignore external repeats, use single call.
+    # Keep `repeats` param for compat but don't loop.
+    cmd = [str(xc), "bench", "--json", "--zstd", *flags, src]
+    result = subprocess.run(
+        cmd, env=merged, capture_output=True, text=True, check=True
+    )
+    # json is on stdout, logs on stderr — take last non-empty json line
+    out = result.stdout.strip().splitlines()
+    # find last line that parses as json (in case of extra stdout)
+    data = None
+    for line in reversed(out):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+            break
+        except json.JSONDecodeError:
+            continue
+    assert data is not None, f"no json from xc bench: {out}"
+    dt = float(data["wall_ms"]) / 1000.0
+    size = int(data["archive_bytes"])
+    # Log spread for visibility if present
+    wall = data.get("wall")
+    if isinstance(wall, dict):
+        print(
+            f"    median {data['wall_ms']:.1f} ms  spread {wall.get('spread_ms', 0):.1f} ms ({wall.get('spread_pct', 0):.1f}%)  reps {data.get('reps_actual', '?')}/{data.get('reps_requested', '?')}",
+            flush=True,
         )
-        data = json.loads(result.stdout.strip().splitlines()[-1])
-        dt = float(data["wall_ms"]) / 1000.0
-        size = int(data["archive_bytes"])
-        if best_dt is None or dt < best_dt:
-            best_dt = dt
-            best_size = size
-    assert best_dt is not None
-    return best_dt, best_size
+    return dt, size
 
 
 def generate_many_small(root: Path, dirs: int = 40, files_per: int = 50) -> None:
@@ -130,8 +147,7 @@ def bench_matrix(xc: Path, work: Path) -> list[tuple[str, str, float, int]]:
     ]
     for wname, src in workloads:
         for label, flags in configs:
-            repeats = 1 if "-19" in flags else 2
-            dt, size = bench_via_xc(xc, src, flags, repeats=repeats)
+            dt, size = bench_via_xc(xc, src, flags)
             rows.append((wname, label, dt, size))
             print(f"  {wname:12} {label:10} {fmt_s(dt)}  {fmt_bytes(size)}", flush=True)
     return rows
@@ -145,19 +161,20 @@ def bench_buf(xc: Path, work: Path) -> list[tuple[str, str, float, int]]:
     generate_many_small(many)
 
     sizes = [
-        ("64 KiB", str(64 * 1024)),
-        ("256 KiB", str(256 * 1024)),
-        ("1 MiB", str(1024 * 1024)),
-        ("4 MiB", str(4 * 1024 * 1024)),
+        ("64 KiB", "64k"),
+        ("256 KiB", "256k"),
+        ("1 MiB", "1M"),
+        ("4 MiB", "4M"),
     ]
     rows: list[tuple[str, str, float, int]] = []
     for wname, src in [
         ("large-bin", str(blob)),
         ("many-small", str(many)),
     ]:
-        for label, nbytes in sizes:
+        for label, bsize in sizes:
+            # B23: use --buf-size flag (flag wins over XC_BUF_SIZE env)
             dt, size = bench_via_xc(
-                xc, src, ["-3", "-T0"], env={"XC_BUF_SIZE": nbytes}, repeats=2
+                xc, src, ["-3", "-T0", "--buf-size", bsize]
             )
             rows.append((wname, label, dt, size))
             print(f"  {wname:12} buf={label:8} {fmt_s(dt)}  {fmt_bytes(size)}", flush=True)
@@ -186,10 +203,10 @@ def main() -> int:
     try:
         print(f"work: {work}", flush=True)
         if args.tune_buf:
-            print("buffer sweep (-3 -T0) via `xc bench`:", flush=True)
+            print("buffer sweep (-3 -T0) via `xc bench --buf-size` (B23):", flush=True)
             rows = bench_buf(xc, work)
             print()
-            print(markdown(rows, "XC_BUF_SIZE"))
+            print(markdown(rows, "buf_size"))
         else:
             print("matrix (zstd, create) via `xc bench`:", flush=True)
             rows = bench_matrix(xc, work)

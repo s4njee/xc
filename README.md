@@ -66,6 +66,7 @@ A file literally named `-19` is `./-19` or anything after `--`.
 | `-C DIR` | chdir before resolving sources and dest |
 | `--dereference` | follow symlinks instead of storing them |
 | `--strip-components N` | drop N leading path components on extract |
+| `--buf-size BYTES` | I/O buffer size (`64k`, `1M`, etc.); overrides `XC_BUF_SIZE` |
 | `--dry-run` | print the resolved plan, write nothing |
 | `--remove` | delete sources after a successful create (`--force` if not a TTY) |
 | `--stats[=MODE]` | wall, user, sys, cpu, peak RSS (high-water, whole process; bytes on macOS, KiB on Linux), logical input & archive bytes, ratio (3 s.f., logical), read/write MiB/s, entries split (files/dirs/links) to stderr; `--stats=phases` adds walk/read/encode/write breakdown (encode overlaps read on -T>1) |
@@ -126,7 +127,9 @@ the destination are **rejected** (Zip Slip / CWE-22). Create writes
 Measurement in Rust via `xc bench` (wall time with `Instant`, scratch dir, never overwrites user paths); orchestration optional (`scripts/bench.py` generates workloads and shells out to `xc bench`).
 
 I/O buffer is **1 MiB** (`BufWriter` / `BufReader`). Override with
-`XC_BUF_SIZE` (bytes, min 4 KiB). Historical sweep at `-3 -T0` on this machine
+`--buf-size BYTES`, or use `XC_BUF_SIZE` as a fallback (minimum 4 KiB; the flag
+wins when both are set). Sweep it with
+`xc bench --buf-sizes 64k,256k,1M,4M …`. Historical sweep at `-3 -T0` on this machine
 (2026-08-28 via `scripts/bench.py` wall time from `subprocess`; retained with
 dated note per B21, not silently replaced — regenerated via `xc bench` on the
 same workloads gives equivalent results within run-to-run noise):
@@ -182,3 +185,19 @@ python3 scripts/bench.py --tune-buf
 # or directly:
 xc bench --json --zstd -19 -T0 folder   # wall time from Instant, scratch archive
 ```
+
+`xc bench` defaults to 3 warmups plus 5 measured repetitions and reports the
+median, min, max, and spread. Sweeps are a cross product and measured reps are
+interleaved across configurations:
+
+```bash
+xc bench --levels 1,3,9,19 --threads 1,2,4,0 --codecs zstd,xz,gzip folder
+xc bench --buf-sizes 64k,256k,1M,4M folder
+xc bench --sink null --source-mode memory folder
+```
+
+`--sink null` discards archive data while retaining its final byte count and a
+CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
+the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.
+`cold` means no deliberate pre-read—it does not evict the operating system page
+cache (explicit cache control is tracked separately in B18).

@@ -138,6 +138,10 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// I/O buffer size (e.g. 64k, 256k, 1M, 4M); overrides XC_BUF_SIZE (B23)
+    #[arg(long, value_name = "BYTES")]
+    pub buf_size: Option<String>,
+
     /// Show wall, user, sys CPU time and CPU efficiency (B1). Goes to stderr.
     #[arg(
         long,
@@ -162,7 +166,7 @@ pub enum Command {
     Bench(BenchCli),
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Parser, Clone)]
 pub struct BenchCli {
     /// Sources to benchmark (file or directory)
     #[arg(required = true, value_name = "PATH")]
@@ -192,9 +196,17 @@ pub struct BenchCli {
     #[arg(long, value_name = "N")]
     pub level: Option<u32>,
 
-    /// Worker threads; 0 = one per logical core
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    pub threads: u32,
+    /// Sweep levels: 1,3,9,19 or 1..19 or 1..19:2 (B6 cross product)
+    #[arg(long, value_name = "LIST")]
+    pub levels: Option<String>,
+
+    /// Worker threads; 0 = one per logical core (single) or list for sweep: 1,2,4,0 (B6)
+    #[arg(long, default_value = "0", value_name = "N|LIST")]
+    pub threads: String,
+
+    /// Sweep codecs: zstd,xz,gzip,7z,tar — full cross product (B6)
+    #[arg(long, value_name = "LIST")]
+    pub codecs: Option<String>,
 
     /// zstd long-distance matching (default window log 27 when bare)
     #[arg(
@@ -239,6 +251,34 @@ pub struct BenchCli {
     /// File of exclude globs, one per line
     #[arg(long, value_name = "FILE", action = ArgAction::Append)]
     pub exclude_from: Vec<PathBuf>,
+
+    /// Number of measured reps (median is headline, B5)
+    #[arg(long, default_value_t = 5)]
+    pub reps: u32,
+
+    /// Warmup runs excluded from statistics and labeled (B5)
+    #[arg(long, default_value_t = 3)]
+    pub warmup: u32,
+
+    /// Time budget like 10s, 500ms, 2m — reduces reps and says so per row (B5)
+    #[arg(long, value_name = "DUR")]
+    pub time_budget: Option<String>,
+
+    /// I/O buffer size (e.g. 64k, 1M); overrides XC_BUF_SIZE (B23)
+    #[arg(long, value_name = "BYTES")]
+    pub buf_size: Option<String>,
+
+    /// Sweep buffer sizes: 64k,256k,1M,4M (B23)
+    #[arg(long, value_name = "LIST")]
+    pub buf_sizes: Option<String>,
+
+    /// Discard output while counting bytes and checksumming the write stream
+    #[arg(long, value_name = "SINK")]
+    pub sink: Option<String>,
+
+    /// Source mode: cold=no pre-read, warm=pre-read outside timing, memory=preload (512 MiB max)
+    #[arg(long, value_name = "MODE", default_value = "warm")]
+    pub source_mode: String,
 
     /// Show wall, user, sys CPU time and CPU efficiency (B1)
     #[arg(

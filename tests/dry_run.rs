@@ -1,5 +1,11 @@
 use assert_cmd::Command;
 use predicates::str::contains;
+use std::fs;
+use tempfile::tempdir;
+
+fn xc() -> Command {
+    Command::cargo_bin("xc").unwrap()
+}
 
 #[test]
 fn reference_command_prints_plan() {
@@ -55,6 +61,57 @@ fn one_arg_archive_is_extract_plan() {
         .success()
         .stderr(contains("mode:      extract"))
         .stderr(contains("archive:   backup.tar.zst"));
+}
+
+#[test]
+fn buf_size_flag_wins_over_environment_fallback() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("in"), b"data").unwrap();
+    let output = xc()
+        .current_dir(dir.path())
+        .env("XC_BUF_SIZE", "64k")
+        .args(["--dry-run", "--buf-size", "256k", "in", "out.zst"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(output).unwrap();
+    assert!(
+        stderr.contains("buf_size:  256.0 KiB (262144 bytes)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn buf_size_uses_environment_when_flag_is_absent() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("in"), b"data").unwrap();
+    let output = xc()
+        .current_dir(dir.path())
+        .env("XC_BUF_SIZE", "64k")
+        .args(["--dry-run", "in", "out.zst"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let stderr = String::from_utf8(output).unwrap();
+    assert!(
+        stderr.contains("buf_size:  64.0 KiB (65536 bytes)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn buf_size_below_minimum_is_rejected() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("in"), b"data").unwrap();
+    xc().current_dir(dir.path())
+        .args(["--dry-run", "--buf-size", "1k", "in", "out.zst"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("minimum is 4096"));
 }
 
 #[test]

@@ -56,14 +56,14 @@ fn run() -> Result<u8, Error> {
     // `job.stats == Some("phases")`; overhead is Instant only and <1% on
     // many-small when flag absent.
     let snap = job.stats.is_some().then(stats::Snapshot::capture);
-    let (outcome, phases, io_summary) = match job.mode {
+    let (outcome, phases, io_summary, _output) = match job.mode {
         plan::Mode::Create => {
-            let (o, p, io) = archive::create(&job)?;
-            (o, p, io)
+            let (o, p, io, ab) = archive::create(&job)?;
+            (o, p, io, ab)
         }
-        plan::Mode::Extract => (archive::extract(&job)?, None, None),
-        plan::Mode::List => (archive::list(&job)?, None, None),
-        plan::Mode::Test => (archive::test_archive(&job)?, None, None),
+        plan::Mode::Extract => (archive::extract(&job)?, None, None, Default::default()),
+        plan::Mode::List => (archive::list(&job)?, None, None, Default::default()),
+        plan::Mode::Test => (archive::test_archive(&job)?, None, None, Default::default()),
     };
     if let Some(s) = snap {
         let st = s.elapsed();
@@ -71,19 +71,19 @@ fn run() -> Result<u8, Error> {
         if let Some((logical, counts)) = io_summary {
             // Archive bytes for create is the dest file size; for other modes
             // we skip B2 io line (B2 throughput is defined for create).
-            if let plan::Kind::Create { dest, .. } = &job.kind {
-                if let Ok(meta) = std::fs::metadata(dest) {
-                    let archive_bytes = meta.len();
-                    let io = stats::IoInfo::new(logical, archive_bytes, st.wall, counts);
-                    stats::print_io_stats(&io);
-                }
+            if let plan::Kind::Create { dest, .. } = &job.kind
+                && let Ok(meta) = std::fs::metadata(dest)
+            {
+                let archive_bytes = meta.len();
+                let io = stats::IoInfo::new(logical, archive_bytes, st.wall, counts);
+                stats::print_io_stats(&io);
             }
         }
         // B4: per-phase breakdown at pipeline boundaries, not sampled.
-        if let Some(p) = phases {
-            if !p.is_empty() {
-                stats::print_phases(&p, st.wall);
-            }
+        if let Some(p) = phases
+            && !p.is_empty()
+        {
+            stats::print_phases(&p, st.wall);
         }
     }
     map_outcome(outcome)

@@ -2,18 +2,19 @@
 
 use super::extract::prepare_output_path;
 use super::sanitize;
-use super::{Outcome, commit_temp, open_temp};
+use super::{NullSink, Outcome, OutputSummary, commit_temp, open_temp};
 use crate::error::Error;
-use crate::plan::Job;
+use crate::plan::{Job, Sink};
 use crate::source::{self, SourceEntry, WalkOptions};
 use crate::stats::Phases;
 use sevenz_rust2::encoder_options::Lzma2Options;
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MT_CHUNK: u64 = 4 * 1024 * 1024;
 
@@ -23,7 +24,7 @@ pub fn create(
     dest: &Path,
     phases: Option<&mut Phases>,
     io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
-) -> Result<Outcome, Error> {
+) -> Result<(Outcome, OutputSummary), Error> {
     let phased = phases.is_some();
     let walk_start = phased.then(Instant::now);
     let walked = source::walk(
@@ -41,50 +42,107 @@ pub fn create(
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
     let encode_start = phased.then(Instant::now);
 
-    let (temp_path, guard) = open_temp(dest)?;
-    let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
-    let mut writer = ArchiveWriter::new(file).map_err(|e| sz_io(&temp_path, e))?;
-    writer.set_encrypt_header(false);
-    writer.set_content_methods(vec![lzma2_method(job).into()]);
+    let memory_cache = job.memory_cache.as_deref();
 
-    let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
-    let mut skipped = walked.skipped;
-    for entry in &walked.entries {
-        match add_entry(&mut writer, job, entry) {
-            Ok(()) => {
-                let size = fs::symlink_metadata(&entry.src)
-                    .ok()
-                    .map(|m| if m.is_file() { m.len() } else { 0 });
-                crate::progress::log_entry(job, entry.name.display(), size);
-                progress.set_message(entry.name.display().to_string());
-                progress.inc(1);
-            }
-            Err(e) => {
-                eprintln!("xc: {}: {e}", entry.src.display());
-                skipped += 1;
-                progress.inc(1);
+    let is_null = job.sink == Sink::Null;
+    let (outcome, output) = if is_null {
+        let null_sink = NullSink::default();
+        let mut writer = ArchiveWriter::new(null_sink).map_err(|e| sz_io(dest, e))?;
+        writer.set_encrypt_header(false);
+        writer.set_content_methods(vec![lzma2_method(job).into()]);
+
+        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
+        let mut skipped = walked.skipped;
+        for entry in &walked.entries {
+            match add_entry(&mut writer, job, entry, memory_cache) {
+                Ok(()) => {
+                    let size = fs::symlink_metadata(&entry.src)
+                        .ok()
+                        .map(|m| if m.is_file() { m.len() } else { 0 });
+                    crate::progress::log_entry(job, entry.name.display(), size);
+                    progress.set_message(entry.name.display().to_string());
+                    progress.inc(1);
+                }
+                Err(e) => {
+                    eprintln!("xc: {}: {e}", entry.src.display());
+                    skipped += 1;
+                    progress.inc(1);
+                }
             }
         }
-    }
 
-    let file = writer.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+        let null_sink = writer.finish().map_err(|e| Error::io_path(dest, e))?;
+        let outcome = if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        };
+        (outcome, null_sink.finish())
+    } else {
+        let (temp_path, guard) = open_temp(dest)?;
+        let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
+        let mut writer = ArchiveWriter::new(file).map_err(|e| sz_io(&temp_path, e))?;
+        writer.set_encrypt_header(false);
+        writer.set_content_methods(vec![lzma2_method(job).into()]);
+
+        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
+        let mut skipped = walked.skipped;
+        for entry in &walked.entries {
+            match add_entry(&mut writer, job, entry, memory_cache) {
+                Ok(()) => {
+                    let size = fs::symlink_metadata(&entry.src)
+                        .ok()
+                        .map(|m| if m.is_file() { m.len() } else { 0 });
+                    crate::progress::log_entry(job, entry.name.display(), size);
+                    progress.set_message(entry.name.display().to_string());
+                    progress.inc(1);
+                }
+                Err(e) => {
+                    eprintln!("xc: {}: {e}", entry.src.display());
+                    skipped += 1;
+                    progress.inc(1);
+                }
+            }
+        }
+
+        let file = writer.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+        let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
+        let write_start = phased.then(Instant::now);
+        file.sync_all().map_err(|e| Error::io_path(&temp_path, e))?;
+        drop(file);
+        commit_temp(&temp_path, dest, &guard)?;
+        let write_dur = write_start.map(|t| t.elapsed()).unwrap_or_default();
+        if let Some(p) = phases {
+            p.walk = walk_dur;
+            p.encode = encode_dur;
+            p.read = encode_dur;
+            p.write = write_dur;
+        }
+        let outcome = if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        };
+        // For null sink we handled phases after; for file we already set, so return early
+        return Ok((
+            outcome,
+            OutputSummary {
+                bytes,
+                checksum_crc32: None,
+            },
+        ));
+    };
+
+    // For null sink, set phases (no file write)
     let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
-    let write_start = phased.then(Instant::now);
-    file.sync_all().map_err(|e| Error::io_path(&temp_path, e))?;
-    drop(file);
-    commit_temp(&temp_path, dest, &guard)?;
-    let write_dur = write_start.map(|t| t.elapsed()).unwrap_or_default();
     if let Some(p) = phases {
         p.walk = walk_dur;
         p.encode = encode_dur;
         p.read = encode_dur;
-        p.write = write_dur;
+        p.write = Duration::default();
     }
-    if skipped > 0 {
-        Ok(Outcome::Partial { skipped })
-    } else {
-        Ok(Outcome::Success)
-    }
+    Ok((outcome, output))
 }
 
 struct ExtractOpts<'a> {
@@ -237,10 +295,11 @@ fn handle_entry(
     Ok(())
 }
 
-fn add_entry(
-    writer: &mut ArchiveWriter<File>,
+fn add_entry<W: Write + Seek>(
+    writer: &mut ArchiveWriter<W>,
     job: &Job,
     entry: &SourceEntry,
+    memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
 ) -> Result<(), Error> {
     let name = sevenz_name(&entry.name)?;
     let meta = fs::symlink_metadata(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
@@ -254,6 +313,18 @@ fn add_entry(
         writer
             .push_archive_entry::<File>(ae, None)
             .map_err(|e| sz_io(&entry.src, e))?;
+    } else if let Some(cache) = memory_cache {
+        if let Some(data) = cache.get(&entry.src) {
+            let cursor = io::Cursor::new(data.as_slice());
+            writer
+                .push_archive_entry(ae, Some(cursor))
+                .map_err(|e| sz_io(&entry.src, e))?;
+        } else {
+            let file = File::open(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+            writer
+                .push_archive_entry(ae, Some(file))
+                .map_err(|e| sz_io(&entry.src, e))?;
+        }
     } else {
         let file = File::open(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
         writer

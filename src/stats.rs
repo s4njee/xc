@@ -14,12 +14,6 @@ pub struct CpuTimes {
     pub sys: Duration,
 }
 
-impl CpuTimes {
-    pub fn total(&self) -> Duration {
-        self.user + self.sys
-    }
-}
-
 #[cfg(unix)]
 fn cpu_times() -> CpuTimes {
     unsafe {
@@ -138,12 +132,6 @@ pub struct Stats {
     pub peak_rss: u64,
 }
 
-impl Stats {
-    pub fn cpu_total(&self) -> Duration {
-        self.user + self.sys
-    }
-}
-
 /// Format a Duration like `fmt_s` in scripts/bench.py but for stats output.
 /// Keep consistent and human-readable.
 pub fn fmt_duration(d: Duration) -> String {
@@ -153,10 +141,6 @@ pub fn fmt_duration(d: Duration) -> String {
     } else {
         format!("{:.3} s", secs)
     }
-}
-
-pub fn fmt_duration_secs(d: Duration) -> String {
-    format!("{:.3}s", d.as_secs_f64())
 }
 
 /// Print stats to stderr. Does not disturb `-l` stdout or archive bytes.
@@ -323,7 +307,158 @@ pub fn print_phases(phases: &Phases, total: Duration) {
         pct(phases.write),
         fmt_duration(total).trim()
     );
-    eprintln!("stats: note: encode and read overlap on -T>1 with zstdmt; phases are overlapping spans, not additive");
+    eprintln!(
+        "stats: note: encode and read overlap on -T>1 with zstdmt; phases are overlapping spans, not additive"
+    );
+}
+
+/// B5: summary statistics — median, min, max, spread per metric.
+/// Median is headline replacing best-of-N; spread = max - min, spread_pct = spread / median * 100%.
+#[derive(Debug, Clone, Copy)]
+pub struct SummaryDuration {
+    pub median: Duration,
+    pub min: Duration,
+    pub max: Duration,
+    pub spread: Duration,
+    pub spread_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SummaryF64 {
+    pub median: f64,
+    pub min: f64,
+    pub max: f64,
+    pub spread: f64,
+    pub spread_pct: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SummaryU64 {
+    pub median: u64,
+    pub min: u64,
+    pub max: u64,
+    pub spread: u64,
+    pub spread_pct: f64,
+}
+
+pub fn summary_duration(values: &[Duration]) -> Option<SummaryDuration> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort();
+    let n = sorted.len();
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        // average, avoid overflow via nanos
+        Duration::from_nanos((a.as_nanos() + b.as_nanos()) as u64 / 2)
+    };
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let spread = max.checked_sub(min).unwrap_or(Duration::ZERO);
+    let spread_pct = if median.as_secs_f64() > 0.0 {
+        spread.as_secs_f64() / median.as_secs_f64() * 100.0
+    } else {
+        0.0
+    };
+    Some(SummaryDuration {
+        median,
+        min,
+        max,
+        spread,
+        spread_pct,
+    })
+}
+
+pub fn summary_f64(values: &[f64]) -> Option<SummaryF64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = sorted.len();
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    };
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let spread = max - min;
+    let spread_pct = if median != 0.0 && median.is_finite() {
+        spread / median.abs() * 100.0
+    } else {
+        0.0
+    };
+    Some(SummaryF64 {
+        median,
+        min,
+        max,
+        spread,
+        spread_pct,
+    })
+}
+
+pub fn summary_u64(values: &[u64]) -> Option<SummaryU64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort();
+    let n = sorted.len();
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+    };
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let spread = max - min;
+    let spread_pct = if median != 0 {
+        spread as f64 / median as f64 * 100.0
+    } else {
+        0.0
+    };
+    Some(SummaryU64 {
+        median,
+        min,
+        max,
+        spread,
+        spread_pct,
+    })
+}
+
+/// Parse a duration string like "10s", "500ms", "2m", "1h" for --time-budget (B5).
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Try plain number as seconds
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(Duration::from_secs_f64(v));
+    }
+    let (num_part, unit) = if let Some(stripped) = s.strip_suffix("ms") {
+        (stripped, "ms")
+    } else if let Some(stripped) = s.strip_suffix('s') {
+        (stripped, "s")
+    } else if let Some(stripped) = s.strip_suffix('m') {
+        (stripped, "m")
+    } else {
+        (s.strip_suffix('h')?, "h")
+    };
+    let v: f64 = num_part.parse().ok()?;
+    let secs = match unit {
+        "ms" => v / 1000.0,
+        "s" => v,
+        "m" => v * 60.0,
+        "h" => v * 3600.0,
+        _ => return None,
+    };
+    Some(Duration::from_secs_f64(secs))
 }
 
 #[cfg(test)]
@@ -373,5 +508,30 @@ mod tests {
         assert_eq!(fmt_duration(Duration::from_millis(50)), "50.0 ms");
         assert_eq!(fmt_duration(Duration::from_millis(999)), "999.0 ms");
         assert_eq!(fmt_duration(Duration::from_secs_f64(1.5)), "1.500 s");
+    }
+
+    #[test]
+    fn duration_summary_uses_true_median_and_spread() {
+        let values = [
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+            Duration::from_millis(20),
+        ];
+        let summary = summary_duration(&values).unwrap();
+        assert_eq!(summary.median, Duration::from_millis(25));
+        assert_eq!(summary.min, Duration::from_millis(10));
+        assert_eq!(summary.max, Duration::from_millis(40));
+        assert_eq!(summary.spread, Duration::from_millis(30));
+        assert!((summary.spread_pct - 120.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn time_budget_duration_parser_accepts_documented_units() {
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(parse_duration("10s"), Some(Duration::from_secs(10)));
+        assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_duration("bogus"), None);
     }
 }

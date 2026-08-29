@@ -3,8 +3,9 @@ use crate::error::Error;
 use crate::plan::Job;
 use crate::stats;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn total_input_bytes(sources: &[PathBuf]) -> u64 {
     let mut total = 0u64;
@@ -14,10 +15,10 @@ fn total_input_bytes(sources: &[PathBuf]) -> u64 {
                 total += meta.len();
             } else if meta.is_dir() {
                 for ent in walkdir::WalkDir::new(s).into_iter().filter_map(|e| e.ok()) {
-                    if let Ok(m) = ent.metadata() {
-                        if m.is_file() {
-                            total += m.len();
-                        }
+                    if let Ok(m) = ent.metadata()
+                        && m.is_file()
+                    {
+                        total += m.len();
                     }
                 }
             }
@@ -26,18 +27,288 @@ fn total_input_bytes(sources: &[PathBuf]) -> u64 {
     total
 }
 
+fn checksum_json(checksum: Option<u32>) -> String {
+    checksum
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+/// Put file contents in the OS page cache before a `warm` run. This happens
+/// outside the measured interval. `cold` deliberately does no pre-read;
+/// explicit cache eviction belongs to B18. `memory` uses Job's preloaded map.
+fn prepare_source(job: &Job) -> Result<(), Error> {
+    if job.source_mode != crate::plan::SourceMode::Warm {
+        return Ok(());
+    }
+    let crate::plan::Kind::Create { sources, .. } = &job.kind else {
+        return Ok(());
+    };
+    let walked = crate::source::walk(
+        sources,
+        &crate::source::WalkOptions {
+            dereference: job.dereference,
+            exclude: &job.exclude,
+            exclude_from: &job.exclude_from,
+        },
+    )?;
+    let mut buf = vec![0u8; job.buf_size];
+    for entry in walked.entries {
+        if entry.src.is_file() {
+            let mut file =
+                std::fs::File::open(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| Error::io_path(&entry.src, e))?;
+                if n == 0 {
+                    break;
+                }
+                std::hint::black_box(&buf[..n]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct Sample {
+    wall: Duration,
+    user: Duration,
+    sys: Duration,
+    cpu: f64,
+    peak_rss: u64,
+    archive_bytes: u64,
+    checksum_crc32: Option<u32>,
+    ratio: f64,
+    read_mib: f64,
+    write_mib: f64,
+    phases: Option<stats::Phases>,
+    skipped: Option<u32>,
+}
+
+fn parse_levels(s: &str) -> Result<Vec<u32>, Error> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p.contains("..") {
+            // range like 1..19 or 1..19:2
+            let (range, step_str) = if let Some((r, st)) = p.split_once(':') {
+                (r, Some(st))
+            } else {
+                (p, None)
+            };
+            let (start_s, end_s) = range
+                .split_once("..")
+                .ok_or_else(|| Error::usage(format!("--levels '{p}' invalid range")))?;
+            let start: u32 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| Error::usage(format!("--levels '{p}' invalid start")))?;
+            let end: u32 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| Error::usage(format!("--levels '{p}' invalid end")))?;
+            let step: u32 = if let Some(st) = step_str {
+                st.trim()
+                    .parse()
+                    .map_err(|_| Error::usage(format!("--levels '{p}' invalid step")))?
+            } else {
+                1
+            };
+            if step == 0 {
+                return Err(Error::usage("--levels step cannot be 0"));
+            }
+            if start <= end {
+                let mut v = start;
+                while v <= end {
+                    out.push(v);
+                    if v > end - step {
+                        break;
+                    }
+                    v += step;
+                }
+            } else {
+                // descending not needed but handle
+                let mut v = start;
+                while v >= end {
+                    out.push(v);
+                    if v < end + step {
+                        break;
+                    }
+                    v -= step;
+                }
+            }
+        } else {
+            let v: u32 = p
+                .parse()
+                .map_err(|_| Error::usage(format!("--levels '{p}' invalid")))?;
+            out.push(v);
+        }
+    }
+    if out.is_empty() {
+        return Err(Error::usage("--levels requires at least one value"));
+    }
+    Ok(out)
+}
+
+fn parse_threads_list(s: &str) -> Result<Vec<u32>, Error> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v: u32 = p
+            .parse()
+            .map_err(|_| Error::usage(format!("--threads '{p}' invalid integer")))?;
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err(Error::usage("--threads requires at least one value"));
+    }
+    Ok(out)
+}
+
+fn parse_codecs(s: &str) -> Result<Vec<crate::cli::CodecFlag>, Error> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        let flag = match p.as_str() {
+            "zstd" => crate::cli::CodecFlag::Zstd,
+            "gzip" => crate::cli::CodecFlag::Gzip,
+            "xz" => crate::cli::CodecFlag::Xz,
+            "7z" | "7zz" | "sevenz" => crate::cli::CodecFlag::SevenZ,
+            "tar" => crate::cli::CodecFlag::Tar,
+            _ => {
+                return Err(Error::usage(format!(
+                    "--codecs '{part}' unknown codec; use zstd,xz,gzip,7z,tar"
+                )));
+            }
+        };
+        out.push(flag);
+    }
+    if out.is_empty() {
+        return Err(Error::usage("--codecs requires at least one value"));
+    }
+    Ok(out)
+}
+
+fn parse_buf_sizes(s: &str) -> Result<Vec<usize>, Error> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v = crate::plan::parse_human_bytes(p)
+            .ok_or_else(|| Error::usage(format!("--buf-sizes '{p}' invalid; use like 64k, 1M")))?;
+        if v < 4096 {
+            return Err(Error::usage(format!(
+                "--buf-sizes '{p}' too small; minimum 4k"
+            )));
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err(Error::usage("--buf-sizes requires at least one value"));
+    }
+    Ok(out)
+}
+
+fn invalid_sweep_config(
+    bench: &BenchCli,
+    codec: crate::cli::CodecFlag,
+    level: u32,
+    threads: u32,
+) -> Option<String> {
+    use crate::cli::CodecFlag;
+
+    if codec != CodecFlag::Zstd {
+        if bench.fast.is_some() {
+            return Some("--fast is only valid with zstd".to_string());
+        }
+        if bench.ultra {
+            return Some("--ultra is only valid with zstd".to_string());
+        }
+        if bench.long.is_some() {
+            return Some("--long is only valid with zstd".to_string());
+        }
+    }
+
+    match codec {
+        CodecFlag::Zstd => {
+            if level == 0 {
+                return Some("zstd level 0 aliases level 3; use 3 explicitly in a sweep".into());
+            }
+            if (20..=22).contains(&level) && !bench.ultra {
+                return Some(format!("level {level} requires --ultra"));
+            }
+            let max = if bench.ultra { 22 } else { 19 };
+            if !(1..=max).contains(&level) {
+                return Some(format!("zstd level {level} is outside 1..={max}"));
+            }
+        }
+        CodecFlag::Gzip => {
+            if !(1..=9).contains(&level) {
+                return Some(format!("gzip level {level} is outside 1..=9"));
+            }
+            if threads != 1 {
+                return Some(format!(
+                    "gzip is single-threaded; -T{threads} is invalid in a sweep"
+                ));
+            }
+        }
+        CodecFlag::Xz | CodecFlag::SevenZ => {
+            if level > 9 {
+                let name = if codec == CodecFlag::Xz { "xz" } else { "7z" };
+                return Some(format!("{name} level {level} is outside 0..=9"));
+            }
+        }
+        CodecFlag::Tar => {}
+    }
+
+    None
+}
+
 pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+    // B6/B23: if any sweep flag present, run sweep path
+    let is_sweep = bench.levels.is_some()
+        || bench.codecs.is_some()
+        || bench.threads.contains(',')
+        || bench.buf_sizes.is_some();
+    if is_sweep {
+        return run_sweep(bench, normalized);
+    }
     let json = bench.json;
     let keep = bench.keep;
     let want_stats = bench.stats.is_some();
+    let want_phases = bench.stats.as_deref() == Some("phases");
     let sources_for_size = bench.sources.clone();
+    let reps_requested = bench.reps;
+    let warmup_requested = bench.warmup;
+    let time_budget = bench
+        .time_budget
+        .as_deref()
+        .map(|s| {
+            stats::parse_duration(s).ok_or_else(|| {
+                Error::usage(format!(
+                    "--time-budget '{s}' invalid; use like 10s, 500ms, 2m, 1h"
+                ))
+            })
+        })
+        .transpose()?;
+    let time_budget_label = bench.time_budget.clone();
 
     // Create scratch dir. Bench never writes to a user-supplied DEST;
     // everything goes under a temp dir (or --keep leaves it).
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
     let dest: PathBuf = {
-        // Use a suffix that matches the codec for sanity, but content is
-        // determined by Job's codec/container, not the filename.
         let codec_flag = bench.codec_flag();
         let suffix = match codec_flag {
             Some(crate::cli::CodecFlag::Gzip) => "bench.tar.gz",
@@ -45,7 +316,6 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             Some(crate::cli::CodecFlag::SevenZ) => "bench.7z",
             Some(crate::cli::CodecFlag::Tar) => "bench.tar",
             _ => {
-                // zstd or default — infer Raw vs Tar from source shape
                 if bench.sources.len() == 1
                     && bench.sources[0].is_file()
                     && !bench.tar
@@ -54,7 +324,6 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                         Some(crate::cli::CodecFlag::SevenZ) | Some(crate::cli::CodecFlag::Tar)
                     )
                 {
-                    // stream codec on single file => raw
                     match codec_flag {
                         Some(crate::cli::CodecFlag::Gzip) => "bench.gz",
                         Some(crate::cli::CodecFlag::Xz) => "bench.xz",
@@ -76,11 +345,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     }
 
-    // B2: logical input bytes (sum of file sizes) and entry counts split.
-    // Do walk before snapshot so walk time is not included in wall.
     let (input_bytes, entry_counts) = {
-        // Handle -C already set by Job::for_bench? No, bench's for_bench doesn't
-        // set cwd (job.directory is None), so walk sources directly.
         let walked = crate::source::walk(
             &sources_for_size,
             &crate::source::WalkOptions {
@@ -91,125 +356,1327 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         );
         match walked {
             Ok(w) => crate::source::summarize_walked(&w),
-            Err(_) => (total_input_bytes(&sources_for_size), crate::source::EntryCounts::default()),
+            Err(_) => (
+                total_input_bytes(&sources_for_size),
+                crate::source::EntryCounts::default(),
+            ),
         }
     };
-    let snap = want_stats.then(stats::Snapshot::capture);
-    let start = Instant::now();
-    let (outcome, bench_phases, _bench_io) = crate::archive::create(&job)?;
-    let elapsed = start.elapsed();
-    let bench_stats = snap.map(|s| s.elapsed());
 
-    // Map Outcome to exit handling but still report stats
-    let skipped_note = match outcome {
-        crate::archive::Outcome::Success => None,
-        crate::archive::Outcome::Partial { skipped } => Some(skipped),
+    // B5: repetition with warmup, median/min/max/spread, time budget, Ctrl-C
+    crate::archive::bench_set_active(true);
+    crate::archive::clear_interrupted();
+    let bench_start = Instant::now();
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut warmup_samples: Vec<Sample> = Vec::new();
+    let mut budget_truncated = false;
+    let mut budget_truncated_note: Option<String> = None;
+    let mut interrupted = false;
+
+    // helper to run one iteration and collect Sample (B7: sink null returns bytes directly)
+    let run_one = || -> Result<Sample, Error> {
+        prepare_source(&job)?;
+        let snap = want_stats.then(stats::Snapshot::capture);
+        let start = Instant::now();
+        let (outcome, phases, _io, output) = crate::archive::create(&job)?;
+        let elapsed = start.elapsed();
+        let st = snap.map(|s| s.elapsed());
+        let archive_bytes = output.bytes;
+        let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
+            (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
+        } else {
+            (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
+        };
+        let ratio = if archive_bytes > 0 {
+            input_bytes as f64 / archive_bytes as f64
+        } else {
+            0.0
+        };
+        let read_mib = if wall.as_secs_f64() > 0.0 {
+            input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let write_mib = if wall.as_secs_f64() > 0.0 {
+            archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let skipped = match outcome {
+            crate::archive::Outcome::Success => None,
+            crate::archive::Outcome::Partial { skipped } => Some(skipped),
+        };
+        let phases = if want_phases { phases } else { None };
+        let phases = phases.filter(|p| !p.is_empty());
+        Ok(Sample {
+            wall,
+            user,
+            sys,
+            cpu,
+            peak_rss,
+            archive_bytes,
+            checksum_crc32: output.checksum_crc32,
+            ratio,
+            read_mib,
+            write_mib,
+            phases,
+            skipped,
+        })
     };
 
-    let archive_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    // When stats is enabled, use the snapshot's wall for consistency with cpu.
-    let (wall, wall_ms, wall_ns) = if let Some(st) = bench_stats {
-        let w = st.wall;
-        (w, w.as_secs_f64() * 1000.0, w.as_nanos() as u64)
-    } else {
-        (elapsed, elapsed.as_secs_f64() * 1000.0, elapsed.as_nanos() as u64)
+    // Warmup runs — excluded from statistics and labeled
+    for i in 0..warmup_requested {
+        if crate::archive::was_interrupted() {
+            interrupted = true;
+            eprintln!(
+                "xc: bench interrupted during warmup {}/{}",
+                i, warmup_requested
+            );
+            break;
+        }
+        if let Some(budget) = time_budget
+            && bench_start.elapsed() >= budget
+        {
+            budget_truncated = true;
+            budget_truncated_note = Some(format!(
+                "budget {}: time exceeded during warmup, stopped before reps",
+                time_budget_label.as_deref().unwrap_or("?")
+            ));
+            break;
+        }
+        match run_one() {
+            Ok(s) => {
+                eprintln!(
+                    "warmup {}/{}: wall {}  cpu {:.2}  ratio {}  {}",
+                    i + 1,
+                    warmup_requested,
+                    stats::fmt_duration(s.wall).trim(),
+                    s.cpu,
+                    stats::fmt_ratio(s.ratio),
+                    if let Some(skipped) = s.skipped {
+                        format!("skipped {skipped}")
+                    } else {
+                        String::new()
+                    }
+                );
+                warmup_samples.push(s);
+            }
+            Err(e) => {
+                crate::archive::bench_set_active(false);
+                return Err(e);
+            }
+        }
+    }
+
+    // Measured reps
+    let mut reps_actual = 0u32;
+    for i in 0..reps_requested {
+        if crate::archive::was_interrupted() {
+            interrupted = true;
+            eprintln!("xc: bench interrupted at rep {}/{}", i, reps_requested);
+            break;
+        }
+        if let Some(budget) = time_budget
+            && bench_start.elapsed() >= budget
+        {
+            budget_truncated = true;
+            budget_truncated_note = Some(format!(
+                "budget {}: truncated reps from {} to {}",
+                time_budget_label.as_deref().unwrap_or("?"),
+                reps_requested,
+                reps_actual
+            ));
+            break;
+        }
+        match run_one() {
+            Ok(s) => {
+                // Immediate per-rep feedback
+                if !json {
+                    eprintln!(
+                        "rep {}/{}: wall {}  cpu {:.2}  ratio {}  read {:.1} MiB/s",
+                        i + 1,
+                        reps_requested,
+                        stats::fmt_duration(s.wall).trim(),
+                        s.cpu,
+                        stats::fmt_ratio(s.ratio),
+                        s.read_mib
+                    );
+                } else {
+                    eprintln!(
+                        "rep {}/{}: wall {}",
+                        i + 1,
+                        reps_requested,
+                        stats::fmt_duration(s.wall).trim()
+                    );
+                }
+                samples.push(s);
+                reps_actual += 1;
+            }
+            Err(e) => {
+                crate::archive::bench_set_active(false);
+                return Err(e);
+            }
+        }
+        // Check after each rep if next would exceed budget using elapsed + estimate
+        if let Some(budget) = time_budget {
+            if reps_actual > 0 && bench_start.elapsed() >= budget {
+                if reps_actual < reps_requested {
+                    budget_truncated = true;
+                    budget_truncated_note = Some(format!(
+                        "budget {}: truncated reps from {} to {}",
+                        time_budget_label.as_deref().unwrap_or("?"),
+                        reps_requested,
+                        reps_actual
+                    ));
+                }
+                break;
+            }
+            // estimate next rep as median so far
+            if reps_actual > 0 {
+                let walls: Vec<Duration> = samples.iter().map(|s| s.wall).collect();
+                if let Some(sum) = stats::summary_duration(&walls) {
+                    let est_total = bench_start.elapsed() + sum.median;
+                    if est_total > budget && reps_actual < reps_requested {
+                        budget_truncated = true;
+                        budget_truncated_note = Some(format!(
+                            "budget {}: truncated reps from {} to {} (est next rep {:.1} ms would exceed)",
+                            time_budget_label.as_deref().unwrap_or("?"),
+                            reps_requested,
+                            reps_actual,
+                            sum.median.as_secs_f64() * 1000.0
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if samples.is_empty() && !warmup_samples.is_empty() && !interrupted && !budget_truncated {
+        // No measured reps because reps_requested was 0
+        eprintln!("xc: bench: no measured reps (reps=0)");
+    }
+
+    crate::archive::bench_set_active(false);
+    let was_interrupted_final = crate::archive::was_interrupted() || interrupted;
+    if was_interrupted_final {
+        eprintln!("xc: bench interrupted — printing results collected so far");
+    }
+    if let Some(note) = &budget_truncated_note {
+        eprintln!("xc: bench {note}");
+    }
+
+    // Compute summaries — median is headline, also min/max/spread
+    let walls: Vec<Duration> = samples.iter().map(|s| s.wall).collect();
+    let cpus: Vec<f64> = samples.iter().map(|s| s.cpu).collect();
+    let ratios: Vec<f64> = samples.iter().map(|s| s.ratio).collect();
+    let read_mibs: Vec<f64> = samples.iter().map(|s| s.read_mib).collect();
+    let write_mibs: Vec<f64> = samples.iter().map(|s| s.write_mib).collect();
+    let rss: Vec<u64> = samples.iter().map(|s| s.peak_rss).collect();
+
+    let wall_sum = stats::summary_duration(&walls);
+    let cpu_sum = stats::summary_f64(&cpus);
+    let ratio_sum = stats::summary_f64(&ratios);
+    let read_sum = stats::summary_f64(&read_mibs);
+    let write_sum = stats::summary_f64(&write_mibs);
+    let rss_sum = stats::summary_u64(&rss);
+
+    // Determine headline archive_bytes as median (stable) and input_bytes unchanged
+    let archive_bytes_median = {
+        let mut v: Vec<u64> = samples.iter().map(|s| s.archive_bytes).collect();
+        v.sort();
+        if v.is_empty() {
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)
+        } else if v.len() % 2 == 1 {
+            v[v.len() / 2]
+        } else {
+            (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+        }
     };
-    let ratio = if archive_bytes > 0 {
-        input_bytes as f64 / archive_bytes as f64
-    } else {
-        0.0
-    };
-    let read_mib_per_s = if wall.as_secs_f64() > 0.0 {
-        input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-    } else {
-        0.0
-    };
-    let write_mib_per_s = if wall.as_secs_f64() > 0.0 {
-        archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-    } else {
-        0.0
-    };
+    let ratio_median = ratio_sum.map(|s| s.median).unwrap_or(0.0);
+    let wall_median = wall_sum.map(|s| s.median).unwrap_or(Duration::ZERO);
+    let wall_ms = wall_median.as_secs_f64() * 1000.0;
+    let wall_ns = wall_median.as_nanos() as u64;
+
+    let has_any_success = !samples.is_empty();
+    let skipped_any = samples.iter().any(|s| s.skipped.is_some());
 
     if json {
-        // Minimal machine-readable line; workload generators stay in Python (B12).
-        // Keep keys stable; B9 will version the schema.
-        if let Some(st) = bench_stats {
-            let user_ms = st.user.as_secs_f64() * 1000.0;
-            let sys_ms = st.sys.as_secs_f64() * 1000.0;
-            println!(
-                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"user_ms":{user_ms:.3},"sys_ms":{sys_ms:.3},"cpu":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"peak_rss":{}}}"#,
-                st.efficiency,
-                ratio,
-                read_mib_per_s,
-                write_mib_per_s,
-                entry_counts.total,
-                entry_counts.files,
-                entry_counts.dirs,
-                entry_counts.symlinks,
-                st.peak_rss
-            );
+        // JSON on stdout, logs on stderr. Include warmup labeled, budget/interrupted notes.
+        // Keep top-level wall_ms/archive_bytes as median for backward compat with bench.py
+        let wall_summary = wall_sum.map(|s| {
+            format!(
+                r#""wall":{{"median_ns":{},"median_ms":{:.3},"min_ms":{:.3},"max_ms":{:.3},"spread_ms":{:.3},"spread_pct":{:.1}}}"#,
+                s.median.as_nanos(),
+                s.median.as_secs_f64() * 1000.0,
+                s.min.as_secs_f64() * 1000.0,
+                s.max.as_secs_f64() * 1000.0,
+                s.spread.as_secs_f64() * 1000.0,
+                s.spread_pct
+            )
+        });
+        let cpu_summary = cpu_sum.map(|s| {
+            format!(
+                r#""cpu":{{"median":{:.3},"min":{:.3},"max":{:.3},"spread":{:.3},"spread_pct":{:.1}}}"#,
+                s.median, s.min, s.max, s.spread, s.spread_pct
+            )
+        });
+        let ratio_summary = ratio_sum.map(|s| {
+            format!(
+                r#""ratio_stats":{{"median":{:.3},"min":{:.3},"max":{:.3},"spread":{:.3}}}"#,
+                s.median, s.min, s.max, s.spread
+            )
+        });
+        let rss_summary = rss_sum.map(|s| {
+            format!(
+                r#""peak_rss_stats":{{"median":{},"min":{},"max":{},"spread":{},"spread_pct":{:.1}}}"#,
+                s.median, s.min, s.max, s.spread, s.spread_pct
+            )
+        });
+        // Build samples array for json
+        let mut samples_json = String::from("[");
+        for (idx, s) in samples.iter().enumerate() {
+            if idx > 0 {
+                samples_json.push(',');
+            }
+            samples_json.push_str(&format!(
+                r#"{{"rep":{},"wall_ns":{},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"warmup":false}}"#,
+                idx + 1,
+                s.wall.as_nanos(),
+                s.wall.as_secs_f64() * 1000.0,
+                s.user.as_secs_f64() * 1000.0,
+                s.sys.as_secs_f64() * 1000.0,
+                s.cpu,
+                s.peak_rss,
+                s.archive_bytes,
+                checksum_json(s.checksum_crc32),
+                s.ratio,
+                s.read_mib,
+                s.write_mib
+            ));
+        }
+        for (idx, s) in warmup_samples.iter().enumerate() {
+            if !samples_json.ends_with('[') {
+                samples_json.push(',');
+            }
+            samples_json.push_str(&format!(
+                r#"{{"rep":{},"wall_ns":{},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"warmup":true}}"#,
+                idx + 1,
+                s.wall.as_nanos(),
+                s.wall.as_secs_f64() * 1000.0,
+                s.user.as_secs_f64() * 1000.0,
+                s.sys.as_secs_f64() * 1000.0,
+                s.cpu,
+                s.peak_rss,
+                s.archive_bytes,
+                checksum_json(s.checksum_crc32),
+                s.ratio,
+                s.read_mib,
+                s.write_mib
+            ));
+        }
+        samples_json.push(']');
+
+        let budget_json = if let Some(b) = &time_budget_label {
+            format!(r#""time_budget":"{b}""#)
         } else {
+            r#""time_budget":null"#.to_string()
+        };
+        let budget_trunc_json = if budget_truncated { "true" } else { "false" };
+        let interrupted_json = if was_interrupted_final {
+            "true"
+        } else {
+            "false"
+        };
+
+        // Compose final json object — keep schema_version for B9
+        let mut fields = Vec::new();
+        fields.push(r#""schema_version":1"#.to_string());
+        fields.push(format!(r#""input_bytes":{input_bytes}"#));
+        fields.push(format!(r#""archive_bytes":{archive_bytes_median}"#));
+        fields.push(format!(
+            r#""output_checksum_crc32":{}"#,
+            checksum_json(samples.first().and_then(|sample| sample.checksum_crc32))
+        ));
+        // backward compat top-level wall_ms etc (median)
+        fields.push(format!(r#""wall_ns":{wall_ns}"#));
+        fields.push(format!(r#""wall_ms":{wall_ms:.3}"#));
+        // also expose samples and summaries
+        if let Some(w) = wall_summary {
+            fields.push(w);
+        }
+        if let Some(c) = cpu_summary {
+            fields.push(c);
+        }
+        if let Some(ra) = ratio_summary {
+            fields.push(ra);
+        }
+        if let Some(rs) = rss_summary {
+            fields.push(rs);
+        }
+        fields.push(format!(r#""ratio":{ratio_median:.3}"#));
+        if let Some(rs) = read_sum {
+            fields.push(format!(
+                r#""read_mib_per_s":{{"median":{:.1},"min":{:.1},"max":{:.1},"spread":{:.1}}}"#,
+                rs.median, rs.min, rs.max, rs.spread
+            ));
+        }
+        if let Some(ws) = write_sum {
+            fields.push(format!(
+                r#""write_mib_per_s":{{"median":{:.1},"min":{:.1},"max":{:.1},"spread":{:.1}}}"#,
+                ws.median, ws.min, ws.max, ws.spread
+            ));
+        }
+        fields.push(format!(
+            r#""entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}"#,
+            entry_counts.total, entry_counts.files, entry_counts.dirs, entry_counts.symlinks
+        ));
+        fields.push(format!(r#""buf_size":{}"#, job.buf_size));
+        fields.push(format!(
+            r#""buf_size_human":"{}""#,
+            crate::stats::fmt_bytes(job.buf_size as u64)
+        ));
+        fields.push(format!(r#""sink":"{}""#, job.sink.as_str()));
+        fields.push(format!(r#""source_mode":"{}""#, job.source_mode.as_str()));
+        fields.push(format!(r#""reps_requested":{reps_requested}"#));
+        fields.push(format!(r#""reps_actual":{}"#, samples.len()));
+        fields.push(format!(r#""warmup":{warmup_requested}"#));
+        fields.push(budget_json);
+        fields.push(format!(r#""budget_truncated":{budget_trunc_json}"#));
+        fields.push(format!(r#""interrupted":{interrupted_json}"#));
+        fields.push(format!(r#""samples":{samples_json}"#));
+        // plain peak_rss for simple parsers (median)
+        if let Some(rss_s) = rss_sum {
+            fields.push(format!(r#""peak_rss":{}"#, rss_s.median));
+        } else {
+            fields.push(r#""peak_rss":0"#.to_string());
+        }
+        println!("{{{}}}", fields.join(","));
+
+        // Also print human-readable summaries to stderr for visibility
+        if let Some(ws) = wall_sum {
+            eprintln!(
+                "summary: wall median {}  min {}  max {}  spread {} ({:.1}%)  reps {}/{}",
+                stats::fmt_duration(ws.median).trim(),
+                stats::fmt_duration(ws.min).trim(),
+                stats::fmt_duration(ws.max).trim(),
+                stats::fmt_duration(ws.spread).trim(),
+                ws.spread_pct,
+                samples.len(),
+                reps_requested
+            );
+        }
+        if let Some(cs) = cpu_sum {
+            eprintln!(
+                "summary: cpu median {:.2}  min {:.2}  max {:.2}  spread {:.2} ({:.1}%)",
+                cs.median, cs.min, cs.max, cs.spread, cs.spread_pct
+            );
+        }
+        if let Some(rs) = ratio_sum {
+            eprintln!(
+                "summary: ratio median {}  min {}  max {}  spread {}",
+                stats::fmt_ratio(rs.median),
+                stats::fmt_ratio(rs.min),
+                stats::fmt_ratio(rs.max),
+                stats::fmt_ratio(rs.spread)
+            );
+        }
+        if budget_truncated && let Some(note) = budget_truncated_note {
+            eprintln!("note: {note}");
+        }
+        if was_interrupted_final {
+            eprintln!("note: interrupted — partial results shown");
+        }
+        // phases median if requested
+        if want_phases && !samples.is_empty() {
+            let walk_vals: Vec<Duration> = samples
+                .iter()
+                .filter_map(|s| s.phases.as_ref().map(|p| p.walk))
+                .collect();
+            let read_vals: Vec<Duration> = samples
+                .iter()
+                .filter_map(|s| s.phases.as_ref().map(|p| p.read))
+                .collect();
+            let enc_vals: Vec<Duration> = samples
+                .iter()
+                .filter_map(|s| s.phases.as_ref().map(|p| p.encode))
+                .collect();
+            let write_vals: Vec<Duration> = samples
+                .iter()
+                .filter_map(|s| s.phases.as_ref().map(|p| p.write))
+                .collect();
+            if let (Some(wk), Some(rd), Some(ec), Some(wr)) = (
+                stats::summary_duration(&walk_vals),
+                stats::summary_duration(&read_vals),
+                stats::summary_duration(&enc_vals),
+                stats::summary_duration(&write_vals),
+            ) {
+                eprintln!(
+                    "summary: phases median walk {}  read {}  encode {}  write {}",
+                    stats::fmt_duration(wk.median).trim(),
+                    stats::fmt_duration(rd.median).trim(),
+                    stats::fmt_duration(ec.median).trim(),
+                    stats::fmt_duration(wr.median).trim()
+                );
+            }
+        }
+        if skipped_any {
+            eprintln!("xc: bench completed with skipped entries (see samples)");
+        }
+    } else {
+        // Human-readable to stdout
+        let mib_in = input_bytes as f64 / (1024.0 * 1024.0);
+        let mib_out = archive_bytes_median as f64 / (1024.0 * 1024.0);
+        if has_any_success {
+            if let Some(ws) = wall_sum {
+                println!(
+                    "wall median {}  min {}  max {}  spread {} ({:.1}%)  reps {}/{} warmup {}",
+                    stats::fmt_duration(ws.median).trim(),
+                    stats::fmt_duration(ws.min).trim(),
+                    stats::fmt_duration(ws.max).trim(),
+                    stats::fmt_duration(ws.spread).trim(),
+                    ws.spread_pct,
+                    samples.len(),
+                    reps_requested,
+                    warmup_requested
+                );
+            }
             println!(
-                r#"{{"input_bytes":{input_bytes},"archive_bytes":{archive_bytes},"wall_ns":{wall_ns},"wall_ms":{wall_ms:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
-                ratio,
-                read_mib_per_s,
-                write_mib_per_s,
+                "in={input_bytes} ({mib_in:.2} MiB) logical  out={archive_bytes_median} ({mib_out:.2} MiB)  ratio={}  entries {} ({} files, {} dirs, {} links)",
+                stats::fmt_ratio(ratio_median),
                 entry_counts.total,
                 entry_counts.files,
                 entry_counts.dirs,
                 entry_counts.symlinks
             );
-        }
-        if let Some(st) = bench_stats {
-            stats::print_stats(&st);
-        }
-        if let Some(p) = bench_phases.as_ref() {
-            if !p.is_empty() {
-                stats::print_phases(p, wall);
+            if let Some(cs) = cpu_sum {
+                println!(
+                    "cpu median {:.2}  min {:.2}  max {:.2}  spread {:.2} ({:.1}%)",
+                    cs.median, cs.min, cs.max, cs.spread, cs.spread_pct
+                );
+            }
+            if let Some(rs) = read_sum {
+                println!(
+                    "read median {:.1} MiB/s  min {:.1}  max {:.1}  spread {:.1}",
+                    rs.median, rs.min, rs.max, rs.spread
+                );
+            }
+            if let Some(ws) = write_sum {
+                println!(
+                    "write median {:.1} MiB/s  min {:.1}  max {:.1}  spread {:.1}",
+                    ws.median, ws.min, ws.max, ws.spread
+                );
+            }
+            if let Some(rss_s) = rss_sum {
+                println!(
+                    "peak RSS median {}  min {}  max {}  spread {}",
+                    stats::fmt_bytes(rss_s.median),
+                    stats::fmt_bytes(rss_s.min),
+                    stats::fmt_bytes(rss_s.max),
+                    stats::fmt_bytes(rss_s.spread)
+                );
+            }
+            println!("buf_size {}", crate::stats::fmt_bytes(job.buf_size as u64));
+            println!(
+                "sink {} source_mode {}",
+                job.sink.as_str(),
+                job.source_mode.as_str()
+            );
+            if budget_truncated && let Some(note) = &budget_truncated_note {
+                println!("note: {note}");
+                eprintln!("xc: bench {note}");
+            }
+            if was_interrupted_final {
+                println!("note: interrupted — partial results shown");
+                eprintln!("xc: bench interrupted — partial results shown");
+            }
+            if want_phases && !samples.is_empty() {
+                // median phases
+                let walk_vals: Vec<Duration> = samples
+                    .iter()
+                    .filter_map(|s| s.phases.as_ref().map(|p| p.walk))
+                    .collect();
+                let read_vals: Vec<Duration> = samples
+                    .iter()
+                    .filter_map(|s| s.phases.as_ref().map(|p| p.read))
+                    .collect();
+                let enc_vals: Vec<Duration> = samples
+                    .iter()
+                    .filter_map(|s| s.phases.as_ref().map(|p| p.encode))
+                    .collect();
+                let write_vals: Vec<Duration> = samples
+                    .iter()
+                    .filter_map(|s| s.phases.as_ref().map(|p| p.write))
+                    .collect();
+                if let (Some(wk), Some(rd), Some(ec), Some(wr)) = (
+                    stats::summary_duration(&walk_vals),
+                    stats::summary_duration(&read_vals),
+                    stats::summary_duration(&enc_vals),
+                    stats::summary_duration(&write_vals),
+                ) {
+                    println!(
+                        "phases median walk {}  read {} (overlaps)  encode {} (overlaps)  write {}",
+                        stats::fmt_duration(wk.median).trim(),
+                        stats::fmt_duration(rd.median).trim(),
+                        stats::fmt_duration(ec.median).trim(),
+                        stats::fmt_duration(wr.median).trim()
+                    );
+                    eprintln!(
+                        "stats: note: encode and read overlap on -T>1; phases are overlapping spans, not additive"
+                    );
+                }
+            }
+        } else {
+            println!("no measured samples");
+            if let Some(note) = &budget_truncated_note {
+                println!("note: {note}");
+            }
+            if was_interrupted_final {
+                println!("note: interrupted — no samples collected");
             }
         }
-        if let Some(skipped) = skipped_note {
-            eprintln!("xc: bench completed with {skipped} skipped entries");
+        // Detailed per-rep stats to stderr for completeness when --stats
+        if want_stats && !samples.is_empty() {
+            // Show median cpu etc already; also show last sample's detailed stats
+            // is less useful than summary, so rely on summary above.
         }
-    } else {
-        // Human-readable to stdout plus a parseable line is noisy; keep human
-        // on stdout for direct use and also emit the machine line to make
-        // `xc bench src | jq` easy. For now, human table row on stdout.
-        let mib_in = input_bytes as f64 / (1024.0 * 1024.0);
-        let mib_out = archive_bytes as f64 / (1024.0 * 1024.0);
-        println!(
-            "wall={wall_ms:.1} ms  in={input_bytes} ({mib_in:.2} MiB) logical  out={archive_bytes} ({mib_out:.2} MiB)  ratio={}  read {:.1} MiB/s  write {:.1} MiB/s  entries {} ({} files, {} dirs, {} links)",
-            stats::fmt_ratio(ratio),
-            read_mib_per_s,
-            write_mib_per_s,
-            entry_counts.total,
-            entry_counts.files,
-            entry_counts.dirs,
-            entry_counts.symlinks
-        );
-        if let Some(st) = bench_stats {
-            stats::print_stats(&st);
-        }
-        if let Some(p) = bench_phases.as_ref() {
-            if !p.is_empty() {
-                stats::print_phases(p, wall);
-            }
-        }
-        if let Some(skipped) = skipped_note {
-            eprintln!("xc: bench completed with {skipped} skipped entries");
+        if skipped_any {
+            eprintln!("xc: bench completed with skipped entries");
         }
     }
 
     if keep {
         let kept = tmp.path().to_path_buf();
-        // Persist temp dir by forgetting it; tell user where it is.
         let _ = tmp.keep();
         eprintln!("xc: bench archive kept at {}", kept.display());
     }
-    // tmp auto-deleted here if not kept
 
-    match skipped_note {
-        None => Ok(0),
-        Some(_) => Ok(2),
+    // Clear interrupt flag for next run in same process (tests)
+    crate::archive::clear_interrupted();
+
+    let exit = if skipped_any { 2 } else { 0 };
+    // If interrupted, still return 130? Backlog says Ctrl-C prints results so far rather than discarding,
+    // not specifying exit code. Return 130 to signal interruption but after printing.
+    if was_interrupted_final {
+        Ok(130)
+    } else {
+        Ok(exit)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SweepConfig {
+    codec: crate::cli::CodecFlag,
+    level: Option<u32>,
+    threads: u32,
+    buf_size: usize,
+    label: String,
+}
+
+#[derive(Debug)]
+struct SweepSkipped {
+    codec: String,
+    level: Option<u32>,
+    threads: u32,
+    reason: String,
+}
+
+#[derive(Debug)]
+struct SweepResult {
+    config: SweepConfig,
+    job: Job,
+    samples: Vec<Sample>,
+    warmup_samples: Vec<Sample>,
+    budget_truncated: bool,
+    budget_note: Option<String>,
+}
+
+fn make_job_for_config(
+    base: &BenchCli,
+    dest: PathBuf,
+    normalized: Vec<OsString>,
+    codec: crate::cli::CodecFlag,
+    level: Option<u32>,
+    threads: u32,
+    buf_size: usize,
+) -> Result<Job, String> {
+    let mut b = base.clone();
+    // clear sweep flags
+    b.levels = None;
+    b.codecs = None;
+    b.buf_sizes = None;
+    b.threads = threads.to_string();
+    b.level = level;
+    b.buf_size = Some(format!("{buf_size}"));
+    // set codec flags
+    b.zstd = false;
+    b.gzip = false;
+    b.xz = false;
+    b.seven_z = false;
+    b.tar = false;
+    match codec {
+        crate::cli::CodecFlag::Zstd => b.zstd = true,
+        crate::cli::CodecFlag::Gzip => b.gzip = true,
+        crate::cli::CodecFlag::Xz => b.xz = true,
+        crate::cli::CodecFlag::SevenZ => b.seven_z = true,
+        crate::cli::CodecFlag::Tar => b.tar = true,
+    }
+    Job::for_bench(b, dest, normalized).map_err(|e| e.to_string())
+}
+
+fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+    let json = bench.json;
+    let keep = bench.keep;
+    let want_stats = bench.stats.is_some();
+    let want_phases = bench.stats.as_deref() == Some("phases");
+    let sources_for_size = bench.sources.clone();
+    let reps_requested = bench.reps;
+    let warmup_requested = bench.warmup;
+    let time_budget = bench
+        .time_budget
+        .as_deref()
+        .map(|s| {
+            stats::parse_duration(s).ok_or_else(|| {
+                Error::usage(format!(
+                    "--time-budget '{s}' invalid; use like 10s, 500ms, 2m, 1h"
+                ))
+            })
+        })
+        .transpose()?;
+    let time_budget_label = bench.time_budget.clone();
+
+    // Parse sweep dimensions
+    let levels_vec: Vec<u32> = if let Some(ref s) = bench.levels {
+        parse_levels(s)?
+    } else if let Some(l) = bench.level {
+        vec![l]
+    } else {
+        vec![3]
+    };
+    let threads_vec: Vec<u32> = parse_threads_list(&bench.threads)?;
+    let codecs_vec: Vec<crate::cli::CodecFlag> = if let Some(ref s) = bench.codecs {
+        parse_codecs(s)?
+    } else if let Some(f) = bench.codec_flag() {
+        vec![f]
+    } else {
+        vec![crate::cli::CodecFlag::Zstd]
+    };
+    let buf_sizes_vec: Vec<usize> = if let Some(ref s) = bench.buf_sizes {
+        parse_buf_sizes(s)?
+    } else if let Some(ref s) = bench.buf_size {
+        vec![
+            crate::plan::parse_human_bytes(s)
+                .ok_or_else(|| Error::usage(format!("--buf-size '{s}' invalid")))?,
+        ]
+    } else {
+        vec![crate::plan::resolve_buf_size(None)?]
+    };
+
+    // Build cross product and filter invalid
+    let mut configs: Vec<SweepConfig> = Vec::new();
+    let mut skipped: Vec<SweepSkipped> = Vec::new();
+    for &codec in &codecs_vec {
+        for &level in &levels_vec {
+            for &threads in &threads_vec {
+                for &buf_size in &buf_sizes_vec {
+                    let codec_str = match codec {
+                        crate::cli::CodecFlag::Zstd => "zstd",
+                        crate::cli::CodecFlag::Gzip => "gzip",
+                        crate::cli::CodecFlag::Xz => "xz",
+                        crate::cli::CodecFlag::SevenZ => "7z",
+                        crate::cli::CodecFlag::Tar => "tar",
+                    };
+                    if let Some(reason) = invalid_sweep_config(&bench, codec, level, threads) {
+                        skipped.push(SweepSkipped {
+                            codec: codec_str.to_string(),
+                            level: Some(level),
+                            threads,
+                            reason,
+                        });
+                        continue;
+                    }
+                    let buf_label = crate::stats::fmt_bytes(buf_size as u64);
+                    let label = if buf_sizes_vec.len() > 1 {
+                        format!("{codec_str} -{level} -T{threads} buf {buf_label}")
+                    } else {
+                        format!("{codec_str} -{level} -T{threads}")
+                    };
+                    configs.push(SweepConfig {
+                        codec,
+                        level: Some(level),
+                        threads,
+                        buf_size,
+                        label,
+                    });
+                }
+            }
+        }
+    }
+
+    if configs.is_empty() && skipped.is_empty() {
+        return Err(Error::usage("sweep produced no configs"));
+    }
+
+    // Print run count and estimated duration BEFORE starting (B6)
+    let total_configs = configs.len();
+    let total_runs = total_configs * (warmup_requested as usize + reps_requested as usize);
+    let skipped_count = skipped.len();
+    if buf_sizes_vec.len() > 1 {
+        eprintln!(
+            "sweep: {} levels × {} threads × {} codecs × {} buf_sizes = {} configs ({} skipped), {} reps + {} warmup = {} runs",
+            levels_vec.len(),
+            threads_vec.len(),
+            codecs_vec.len(),
+            buf_sizes_vec.len(),
+            total_configs,
+            skipped_count,
+            reps_requested,
+            warmup_requested,
+            total_runs
+        );
+    } else {
+        eprintln!(
+            "sweep: {} levels × {} threads × {} codecs = {} configs ({} skipped), {} reps + {} warmup = {} runs",
+            levels_vec.len(),
+            threads_vec.len(),
+            codecs_vec.len(),
+            total_configs,
+            skipped_count,
+            reps_requested,
+            warmup_requested,
+            total_runs
+        );
+    }
+    if !skipped.is_empty() {
+        for s in &skipped {
+            let lvl = s.level.map(|v| format!("-{v}")).unwrap_or_default();
+            eprintln!("skip: {} {} -T{}: {}", s.codec, lvl, s.threads, s.reason);
+        }
+    }
+    // Estimated duration: unknown per-run time, so just report count; could estimate 0.1s per run
+    let est_per_run = Duration::from_millis(100);
+    let est_total = est_per_run * total_runs as u32;
+    eprintln!(
+        "sweep: estimated duration ~{} ({} ms per run est)",
+        stats::fmt_duration(est_total).trim(),
+        est_per_run.as_millis()
+    );
+
+    // Prepare scratch dir and input info (same for all configs)
+    let tmp = tempfile::tempdir().map_err(Error::Io)?;
+    // For sweep, dest is same path reused sequentially; suffix based on first config's codec for simplicity
+    let first_codec = configs
+        .first()
+        .map(|c| c.codec)
+        .unwrap_or(crate::cli::CodecFlag::Zstd);
+    let suffix = match first_codec {
+        crate::cli::CodecFlag::Gzip => "bench.tar.gz",
+        crate::cli::CodecFlag::Xz => "bench.tar.xz",
+        crate::cli::CodecFlag::SevenZ => "bench.7z",
+        crate::cli::CodecFlag::Tar => "bench.tar",
+        _ => "bench.tar.zst",
+    };
+    let dest: PathBuf = tmp.path().join(suffix);
+
+    // Compute input_bytes once
+    let (input_bytes, entry_counts) = {
+        // Use first config's job dereference/exclude to compute, but they are same across configs
+        let walked = crate::source::walk(
+            &sources_for_size,
+            &crate::source::WalkOptions {
+                dereference: bench.dereference,
+                exclude: &bench.exclude,
+                exclude_from: &bench.exclude_from,
+            },
+        );
+        match walked {
+            Ok(w) => crate::source::summarize_walked(&w),
+            Err(_) => (
+                total_input_bytes(&sources_for_size),
+                crate::source::EntryCounts::default(),
+            ),
+        }
+    };
+
+    // Build jobs per config
+    let mut sweep_results: Vec<SweepResult> = Vec::new();
+    for cfg in &configs {
+        let job = match make_job_for_config(
+            &bench,
+            dest.clone(),
+            normalized.clone(),
+            cfg.codec,
+            cfg.level,
+            cfg.threads,
+            cfg.buf_size,
+        ) {
+            Ok(j) => j,
+            Err(reason) => {
+                // Should have been filtered earlier, but handle
+                skipped.push(SweepSkipped {
+                    codec: format!("{:?}", cfg.codec),
+                    level: cfg.level,
+                    threads: cfg.threads,
+                    reason,
+                });
+                continue;
+            }
+        };
+        sweep_results.push(SweepResult {
+            config: cfg.clone(),
+            job,
+            samples: Vec::new(),
+            warmup_samples: Vec::new(),
+            budget_truncated: false,
+            budget_note: None,
+        });
+    }
+
+    if sweep_results.is_empty() {
+        eprintln!("sweep: no valid configs after filtering");
+        return Ok(1);
+    }
+
+    // Interleaved execution: warmup first (per config sequential), then reps interleaved
+    crate::archive::bench_set_active(true);
+    crate::archive::clear_interrupted();
+    let sweep_start = Instant::now();
+    let mut global_interrupted = false;
+
+    // Warmup: per config sequential (could also interleave, but sequential is fine)
+    for res in &mut sweep_results {
+        if crate::archive::was_interrupted() {
+            global_interrupted = true;
+            break;
+        }
+        for wi in 0..warmup_requested {
+            if crate::archive::was_interrupted() {
+                global_interrupted = true;
+                break;
+            }
+            if let Some(budget) = time_budget
+                && sweep_start.elapsed() >= budget
+            {
+                res.budget_truncated = true;
+                res.budget_note = Some(format!(
+                    "budget {}: time exceeded during warmup",
+                    time_budget_label.as_deref().unwrap_or("?")
+                ));
+                break;
+            }
+            prepare_source(&res.job)?;
+            let snap = want_stats.then(stats::Snapshot::capture);
+            let start = Instant::now();
+            let (outcome, phases, _io, output) = crate::archive::create(&res.job)?;
+            let elapsed = start.elapsed();
+            let st = snap.map(|s| s.elapsed());
+            let archive_bytes = output.bytes;
+            let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
+                (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
+            } else {
+                (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
+            };
+            let ratio = if archive_bytes > 0 {
+                input_bytes as f64 / archive_bytes as f64
+            } else {
+                0.0
+            };
+            let read_mib = if wall.as_secs_f64() > 0.0 {
+                input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            let write_mib = if wall.as_secs_f64() > 0.0 {
+                archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            let skipped = match outcome {
+                crate::archive::Outcome::Success => None,
+                crate::archive::Outcome::Partial { skipped } => Some(skipped),
+            };
+            let phases = if want_phases { phases } else { None }.filter(|p| !p.is_empty());
+            let sample = Sample {
+                wall,
+                user,
+                sys,
+                cpu,
+                peak_rss,
+                archive_bytes,
+                checksum_crc32: output.checksum_crc32,
+                ratio,
+                read_mib,
+                write_mib,
+                phases,
+                skipped,
+            };
+            eprintln!(
+                "warmup {}/{} {}: wall {}",
+                wi + 1,
+                warmup_requested,
+                res.config.label,
+                stats::fmt_duration(wall).trim()
+            );
+            res.warmup_samples.push(sample);
+        }
+        if global_interrupted {
+            break;
+        }
+    }
+
+    // Interleaved reps: for rep_idx in 0..reps, for each config
+    for rep_idx in 0..reps_requested {
+        for res in &mut sweep_results {
+            if global_interrupted || crate::archive::was_interrupted() {
+                global_interrupted = true;
+                break;
+            }
+            if res.budget_truncated {
+                continue;
+            }
+            if (res.samples.len() as u32) >= reps_requested {
+                continue;
+            }
+            if let Some(budget) = time_budget {
+                if sweep_start.elapsed() >= budget {
+                    res.budget_truncated = true;
+                    res.budget_note = Some(format!(
+                        "budget {}: truncated reps from {} to {}",
+                        time_budget_label.as_deref().unwrap_or("?"),
+                        reps_requested,
+                        res.samples.len()
+                    ));
+                    continue;
+                }
+                // est next rep
+                if !res.samples.is_empty() {
+                    let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
+                    if let Some(sum) = stats::summary_duration(&walls)
+                        && sweep_start.elapsed() + sum.median > budget
+                    {
+                        res.budget_truncated = true;
+                        res.budget_note = Some(format!(
+                            "budget {}: truncated reps from {} to {} (est next {:.1} ms would exceed)",
+                            time_budget_label.as_deref().unwrap_or("?"),
+                            reps_requested,
+                            res.samples.len(),
+                            sum.median.as_secs_f64() * 1000.0
+                        ));
+                        continue;
+                    }
+                }
+            }
+            prepare_source(&res.job)?;
+            let snap = want_stats.then(stats::Snapshot::capture);
+            let start = Instant::now();
+            let (outcome, phases, _io, output) = crate::archive::create(&res.job)?;
+            let elapsed = start.elapsed();
+            let st = snap.map(|s| s.elapsed());
+            let archive_bytes = output.bytes;
+            let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
+                (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
+            } else {
+                (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
+            };
+            let ratio = if archive_bytes > 0 {
+                input_bytes as f64 / archive_bytes as f64
+            } else {
+                0.0
+            };
+            let read_mib = if wall.as_secs_f64() > 0.0 {
+                input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            let write_mib = if wall.as_secs_f64() > 0.0 {
+                archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            let skipped = match outcome {
+                crate::archive::Outcome::Success => None,
+                crate::archive::Outcome::Partial { skipped } => Some(skipped),
+            };
+            let phases = if want_phases { phases } else { None }.filter(|p| !p.is_empty());
+            let sample = Sample {
+                wall,
+                user,
+                sys,
+                cpu,
+                peak_rss,
+                archive_bytes,
+                checksum_crc32: output.checksum_crc32,
+                ratio,
+                read_mib,
+                write_mib,
+                phases,
+                skipped,
+            };
+            // per-rep feedback interleaved
+            eprintln!(
+                "rep {}/{} {}: wall {}",
+                rep_idx + 1,
+                reps_requested,
+                res.config.label,
+                stats::fmt_duration(wall).trim()
+            );
+            res.samples.push(sample);
+        }
+        if global_interrupted {
+            break;
+        }
+    }
+
+    crate::archive::bench_set_active(false);
+    let was_interrupted = crate::archive::was_interrupted() || global_interrupted;
+    if was_interrupted {
+        eprintln!("xc: bench sweep interrupted — printing results collected so far");
+    }
+
+    // Prepare output per config summaries
+    // Compute per-config summaries for human table
+    struct Row {
+        codec: String,
+        level: u32,
+        threads: u32,
+        buf_size: usize,
+        sink: String,
+        source_mode: String,
+        wall_median: Duration,
+        wall_min: Duration,
+        wall_max: Duration,
+        wall_spread: Duration,
+        ratio_median: f64,
+        read_median: f64,
+        write_median: f64,
+        rss_median: u64,
+        budget_note: Option<String>,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for res in &sweep_results {
+        let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
+        let ratios: Vec<f64> = res.samples.iter().map(|s| s.ratio).collect();
+        let reads: Vec<f64> = res.samples.iter().map(|s| s.read_mib).collect();
+        let writes: Vec<f64> = res.samples.iter().map(|s| s.write_mib).collect();
+        let rsss: Vec<u64> = res.samples.iter().map(|s| s.peak_rss).collect();
+        let wall_sum = stats::summary_duration(&walls);
+        let ratio_sum = stats::summary_f64(&ratios);
+        let read_sum = stats::summary_f64(&reads);
+        let write_sum = stats::summary_f64(&writes);
+        let rss_sum = stats::summary_u64(&rsss);
+        let codec_str = match res.config.codec {
+            crate::cli::CodecFlag::Zstd => "zstd",
+            crate::cli::CodecFlag::Gzip => "gzip",
+            crate::cli::CodecFlag::Xz => "xz",
+            crate::cli::CodecFlag::SevenZ => "7z",
+            crate::cli::CodecFlag::Tar => "tar",
+        };
+        rows.push(Row {
+            codec: codec_str.to_string(),
+            level: res.config.level.unwrap_or(3),
+            threads: res.config.threads,
+            buf_size: res.config.buf_size,
+            sink: res.job.sink.as_str().to_string(),
+            source_mode: res.job.source_mode.as_str().to_string(),
+            wall_median: wall_sum.map(|s| s.median).unwrap_or(Duration::ZERO),
+            wall_min: wall_sum.map(|s| s.min).unwrap_or(Duration::ZERO),
+            wall_max: wall_sum.map(|s| s.max).unwrap_or(Duration::ZERO),
+            wall_spread: wall_sum.map(|s| s.spread).unwrap_or(Duration::ZERO),
+            ratio_median: ratio_sum.map(|s| s.median).unwrap_or(0.0),
+            read_median: read_sum.map(|s| s.median).unwrap_or(0.0),
+            write_median: write_sum.map(|s| s.median).unwrap_or(0.0),
+            rss_median: rss_sum.map(|s| s.median).unwrap_or(0),
+            budget_note: res.budget_note.clone(),
+        });
+    }
+
+    if json {
+        // JSON sweep: one object with results array
+        let mut results_json = String::from("[");
+        for (idx, res) in sweep_results.iter().enumerate() {
+            if idx > 0 {
+                results_json.push(',');
+            }
+            let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
+            let wall_sum = stats::summary_duration(&walls);
+            let wall_median_ms = wall_sum
+                .map(|s| s.median.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let archive_bytes_median = {
+                let mut v: Vec<u64> = res.samples.iter().map(|s| s.archive_bytes).collect();
+                v.sort();
+                if v.is_empty() {
+                    0
+                } else if v.len() % 2 == 1 {
+                    v[v.len() / 2]
+                } else {
+                    (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+                }
+            };
+            let ratio_median = {
+                let ratios: Vec<f64> = res.samples.iter().map(|s| s.ratio).collect();
+                stats::summary_f64(&ratios).map(|s| s.median).unwrap_or(0.0)
+            };
+            // Build per-config json
+            let cfg_label = &res.config.label;
+            let codec_str = match res.config.codec {
+                crate::cli::CodecFlag::Zstd => "zstd",
+                crate::cli::CodecFlag::Gzip => "gzip",
+                crate::cli::CodecFlag::Xz => "xz",
+                crate::cli::CodecFlag::SevenZ => "7z",
+                crate::cli::CodecFlag::Tar => "tar",
+            };
+            let wall_obj = if let Some(ws) = wall_sum {
+                format!(
+                    r#""wall":{{"median_ms":{:.3},"min_ms":{:.3},"max_ms":{:.3},"spread_ms":{:.3}}}"#,
+                    ws.median.as_secs_f64() * 1000.0,
+                    ws.min.as_secs_f64() * 1000.0,
+                    ws.max.as_secs_f64() * 1000.0,
+                    ws.spread.as_secs_f64() * 1000.0
+                )
+            } else {
+                r#""wall":null"#.to_string()
+            };
+            let samples_json = {
+                let mut s = String::from("[");
+                for (i, sam) in res.samples.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&format!(
+                        r#"{{"wall_ms":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"output_checksum_crc32":{}}}"#,
+                        sam.wall.as_secs_f64() * 1000.0,
+                        sam.ratio,
+                        sam.read_mib,
+                        checksum_json(sam.checksum_crc32)
+                    ));
+                }
+                s.push(']');
+                s
+            };
+            results_json.push_str(&format!(
+                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json}}}"#,
+                res.config.level.unwrap_or(0),
+                res.config.threads,
+                res.config.buf_size,
+                crate::stats::fmt_bytes(res.config.buf_size as u64),
+                res.job.sink.as_str(),
+                res.job.source_mode.as_str(),
+                res.samples.len(),
+                wall_median_ms,
+                archive_bytes_median,
+                checksum_json(res.samples.first().and_then(|sample| sample.checksum_crc32)),
+                ratio_median
+            ));
+            // add budget/interrupted if needed
+        }
+        results_json.push(']');
+        let skipped_json = {
+            let mut s = String::from("[");
+            for (i, sk) in skipped.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    r#"{{"codec":"{}","level":{},"threads":{},"reason":"{}"}}"#,
+                    sk.codec,
+                    sk.level
+                        .map(|v| v.to_string())
+                        .unwrap_or("null".to_string()),
+                    sk.threads,
+                    sk.reason.replace('"', "'")
+                ));
+            }
+            s.push(']');
+            s
+        };
+        let out = format!(
+            r#"{{"schema_version":1,"sweep":true,"input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            entry_counts.total,
+            entry_counts.files,
+            entry_counts.dirs,
+            entry_counts.symlinks,
+            reps_requested,
+            warmup_requested,
+            time_budget_label
+                .as_ref()
+                .map(|s| format!("\"{s}\""))
+                .unwrap_or("null".to_string()),
+            was_interrupted
+        );
+        println!("{}", out);
+        // also human summaries to stderr
+        for res in &sweep_results {
+            let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
+            if let Some(ws) = stats::summary_duration(&walls) {
+                eprintln!(
+                    "summary {}: wall median {} min {} max {} spread {}",
+                    res.config.label,
+                    stats::fmt_duration(ws.median).trim(),
+                    stats::fmt_duration(ws.min).trim(),
+                    stats::fmt_duration(ws.max).trim(),
+                    stats::fmt_duration(ws.spread).trim()
+                );
+            }
+            if let Some(note) = &res.budget_note {
+                eprintln!("note {}: {note}", res.config.label);
+            }
+        }
+    } else {
+        // Human table (B23: buf_size recorded in every row)
+        println!("sweep results (interleaved, median headline):");
+        println!(
+            "| codec | level | threads | buf_size | sink | source_mode | wall_median | wall_min | wall_max | spread | ratio | read MiB/s | write MiB/s | rss |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        for r in &rows {
+            println!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.1} | {} |",
+                r.codec,
+                r.level,
+                r.threads,
+                crate::stats::fmt_bytes(r.buf_size as u64),
+                r.sink,
+                r.source_mode,
+                stats::fmt_duration(r.wall_median).trim(),
+                stats::fmt_duration(r.wall_min).trim(),
+                stats::fmt_duration(r.wall_max).trim(),
+                stats::fmt_duration(r.wall_spread).trim(),
+                stats::fmt_ratio(r.ratio_median),
+                r.read_median,
+                r.write_median,
+                stats::fmt_bytes(r.rss_median)
+            );
+            if let Some(note) = &r.budget_note {
+                println!("| | | | | | | | | | | | | | note: {note} |");
+            }
+        }
+        if !skipped.is_empty() {
+            println!("\nskipped {} configs:", skipped.len());
+            for s in &skipped {
+                let lvl = s.level.map(|v| format!("-{v}")).unwrap_or_default();
+                println!("  {} {} -T{}: {}", s.codec, lvl, s.threads, s.reason);
+            }
+        }
+        if was_interrupted {
+            println!("\nnote: interrupted — partial results shown");
+        }
+    }
+
+    if keep {
+        let kept = tmp.path().to_path_buf();
+        let _ = tmp.keep();
+        eprintln!("xc: bench archive kept at {}", kept.display());
+    }
+    crate::archive::clear_interrupted();
+    let any_skipped = sweep_results
+        .iter()
+        .any(|r| r.samples.iter().any(|s| s.skipped.is_some()));
+    if was_interrupted {
+        Ok(130)
+    } else if any_skipped {
+        Ok(2)
+    } else {
+        Ok(0)
     }
 }

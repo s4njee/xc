@@ -1,0 +1,315 @@
+use assert_cmd::Command;
+use serde_json::Value;
+use std::fs;
+use tempfile::tempdir;
+
+fn xc() -> Command {
+    Command::cargo_bin("xc").unwrap()
+}
+
+fn input_file() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("input.txt");
+    fs::write(&input, b"repeatable benchmark input\n".repeat(256)).unwrap();
+    (dir, input)
+}
+
+fn input_tree() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("a.txt"), b"alpha alpha alpha\n".repeat(512)).unwrap();
+    fs::write(tree.join("sub/b.txt"), b"beta beta beta\n".repeat(384)).unwrap();
+    (dir, tree)
+}
+
+fn run_json(args: &[&str]) -> (Value, String) {
+    let output = xc().args(args).assert().success().get_output().clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("bench stdout was not one JSON object: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+    });
+    (value, stderr)
+}
+
+#[test]
+fn repetitions_use_median_and_label_warmups() {
+    let (_dir, input) = input_file();
+    let input = input.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench", "--json", "--stats", "--reps", "3", "--warmup", "2", input,
+    ]);
+
+    assert_eq!(json["reps_requested"], 3);
+    assert_eq!(json["reps_actual"], 3);
+    assert_eq!(json["warmup"], 2);
+
+    let samples = json["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    assert_eq!(
+        samples
+            .iter()
+            .filter(|sample| sample["warmup"] == false)
+            .count(),
+        3
+    );
+    assert_eq!(
+        samples
+            .iter()
+            .filter(|sample| sample["warmup"] == true)
+            .count(),
+        2
+    );
+
+    let wall = &json["wall"];
+    let min = wall["min_ms"].as_f64().unwrap();
+    let median = wall["median_ms"].as_f64().unwrap();
+    let max = wall["max_ms"].as_f64().unwrap();
+    let spread = wall["spread_ms"].as_f64().unwrap();
+    assert!(min <= median && median <= max, "{wall}");
+    assert!((spread - (max - min)).abs() < 0.002, "{wall}");
+    assert_eq!(json["wall_ms"], wall["median_ms"]);
+
+    assert!(stderr.contains("warmup 1/2:"), "{stderr}");
+    assert!(stderr.contains("summary: wall median"), "{stderr}");
+    assert!(stderr.contains("reps 3/3"), "{stderr}");
+}
+
+#[test]
+fn time_budget_truncation_is_machine_and_human_visible() {
+    let (_dir, input) = input_file();
+    let input = input.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--reps",
+        "9",
+        "--warmup",
+        "0",
+        "--time-budget",
+        "0ms",
+        input,
+    ]);
+
+    assert_eq!(json["reps_requested"], 9);
+    assert_eq!(json["reps_actual"], 0);
+    assert_eq!(json["time_budget"], "0ms");
+    assert_eq!(json["budget_truncated"], true);
+    assert!(json["samples"].as_array().unwrap().is_empty());
+    assert!(stderr.contains("budget 0ms"), "{stderr}");
+    assert!(stderr.contains("truncated reps from 9 to 0"), "{stderr}");
+}
+
+#[test]
+fn sweep_builds_the_cross_product_and_interleaves_reps() {
+    let (_dir, input) = input_file();
+    let input = input.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--levels",
+        "1..3:2",
+        "--threads",
+        "1,0",
+        "--codecs",
+        "zstd,xz",
+        "--reps",
+        "2",
+        "--warmup",
+        "0",
+        input,
+    ]);
+
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 8);
+    assert!(json["skipped"].as_array().unwrap().is_empty());
+    let configs: Vec<_> = results
+        .iter()
+        .map(|result| result["config"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        configs,
+        [
+            "zstd -1 -T1",
+            "zstd -1 -T0",
+            "zstd -3 -T1",
+            "zstd -3 -T0",
+            "xz -1 -T1",
+            "xz -1 -T0",
+            "xz -3 -T1",
+            "xz -3 -T0",
+        ]
+    );
+    assert!(results.iter().all(|result| result["reps_actual"] == 2));
+
+    let last_first_rep = stderr.rfind("rep 1/2 ").unwrap();
+    let first_second_rep = stderr.find("rep 2/2 ").unwrap();
+    assert!(last_first_rep < first_second_rep, "{stderr}");
+    assert!(stderr.contains("= 8 configs (0 skipped)"), "{stderr}");
+    assert!(stderr.contains("= 16 runs"), "{stderr}");
+    assert!(stderr.contains("estimated duration"), "{stderr}");
+}
+
+#[test]
+fn sweep_reports_invalid_combinations_instead_of_clamping_them() {
+    let (_dir, input) = input_file();
+    let input = input.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--levels",
+        "3,20",
+        "--threads",
+        "1,2",
+        "--codecs",
+        "zstd,gzip",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input,
+    ]);
+
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{json}");
+    assert!(results.iter().all(|result| result["level"] == 3));
+
+    let skipped = json["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 5, "{json}");
+    let reasons: Vec<_> = skipped
+        .iter()
+        .map(|entry| entry["reason"].as_str().unwrap())
+        .collect();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("requires --ultra")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("single-threaded")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("outside 1..=9")),
+        "{reasons:?}"
+    );
+    assert!(stderr.contains("= 3 configs (5 skipped)"), "{stderr}");
+    assert!(stderr.find("skip:").unwrap() < stderr.find("rep 1/1").unwrap());
+}
+
+#[test]
+fn buffer_sizes_are_swept_and_recorded_per_result() {
+    let (_dir, input) = input_file();
+    let input = input.to_str().unwrap();
+    let (json, _stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--buf-sizes",
+        "64k,256k,1M",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input,
+    ]);
+
+    let results = json["results"].as_array().unwrap();
+    let sizes: Vec<_> = results
+        .iter()
+        .map(|result| result["buf_size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes, [65_536, 262_144, 1_048_576]);
+    assert!(
+        results
+            .iter()
+            .all(|result| result["config"].as_str().unwrap().contains("buf"))
+    );
+}
+
+#[test]
+fn null_sink_matches_file_size_and_records_a_checksum() {
+    let (_dir, tree) = input_tree();
+    let tree = tree.to_str().unwrap();
+
+    for codec in ["--zstd", "--gzip", "--xz", "--7z", "--tar"] {
+        let (file, _) = run_json(&[
+            "bench", "--json", "--reps", "1", "--warmup", "0", codec, tree,
+        ]);
+        let (null, _) = run_json(&[
+            "bench", "--json", "--reps", "1", "--warmup", "0", "--sink", "null", codec, tree,
+        ]);
+
+        assert_eq!(file["archive_bytes"], null["archive_bytes"], "{codec}");
+        assert_eq!(null["sink"], "null");
+        assert!(null["output_checksum_crc32"].as_u64().is_some(), "{null}");
+        assert!(
+            null["samples"][0]["output_checksum_crc32"]
+                .as_u64()
+                .is_some(),
+            "{null}"
+        );
+    }
+}
+
+#[test]
+fn source_modes_encode_the_same_corpus_bytes() {
+    let (_dir, tree) = input_tree();
+    let tree = tree.to_str().unwrap();
+    let mut observed = Vec::new();
+
+    for mode in ["cold", "warm", "memory"] {
+        let (json, _) = run_json(&[
+            "bench",
+            "--json",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+            "--sink",
+            "null",
+            "--source-mode",
+            mode,
+            tree,
+        ]);
+        assert_eq!(json["source_mode"], mode);
+        observed.push((
+            json["archive_bytes"].as_u64().unwrap(),
+            json["output_checksum_crc32"].as_u64().unwrap(),
+        ));
+    }
+
+    assert!(
+        observed.windows(2).all(|pair| pair[0] == pair[1]),
+        "{observed:?}"
+    );
+}
+
+#[test]
+fn memory_source_refuses_a_corpus_above_the_limit() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("too-large.bin");
+    let file = fs::File::create(&input).unwrap();
+    file.set_len(513 * 1024 * 1024).unwrap();
+
+    xc().args([
+        "bench",
+        "--json",
+        "--source-mode",
+        "memory",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicates::str::contains("exceeds limit"))
+    .stderr(predicates::str::contains("refusing to preload into RAM"));
+}

@@ -1,10 +1,12 @@
 use crate::cli::{Cli, CodecFlag};
 use crate::error::Error;
 use crate::format::{Codec, Container, Format};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -43,6 +45,38 @@ pub enum Kind {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sink {
+    File,
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMode {
+    Cold,
+    Warm,
+    Memory,
+}
+
+impl Sink {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Sink::File => "file",
+            Sink::Null => "null",
+        }
+    }
+}
+
+impl SourceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceMode::Cold => "cold",
+            SourceMode::Warm => "warm",
+            SourceMode::Memory => "memory",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub mode: Mode,
@@ -68,6 +102,10 @@ pub struct Job {
     pub warnings: Vec<String>,
     pub entry_count: Option<u64>,
     pub normalized_argv: Vec<OsString>,
+    pub buf_size: usize,
+    pub sink: Sink,
+    pub source_mode: SourceMode,
+    pub memory_cache: Option<Arc<HashMap<PathBuf, Vec<u8>>>>,
 }
 
 impl Job {
@@ -184,6 +222,7 @@ impl Job {
 
         let threads_requested = cli.threads;
         let threads = resolve_threads(threads_requested);
+        let buf_size = resolve_buf_size(cli.buf_size.as_ref())?;
 
         if cli.dry_run
             && let Kind::Create { dest, .. } = &kind
@@ -230,6 +269,10 @@ impl Job {
             warnings,
             entry_count,
             normalized_argv,
+            buf_size,
+            sink: Sink::File,
+            source_mode: SourceMode::Warm,
+            memory_cache: None,
         })
     }
 
@@ -255,6 +298,12 @@ impl Job {
         if self.ultra {
             writeln!(w, "ultra:     true")?;
         }
+        writeln!(
+            w,
+            "buf_size:  {} ({} bytes)",
+            crate::stats::fmt_bytes(self.buf_size as u64),
+            self.buf_size
+        )?;
         match &self.kind {
             Kind::Create { sources, dest } => {
                 write!(w, "sources:   ")?;
@@ -414,8 +463,60 @@ impl Job {
                 return Err(Error::usage("--long is only valid with zstd"));
             }
         }
-        let threads_requested = bench.threads;
+        let threads_requested = bench
+            .threads
+            .parse::<u32>()
+            .map_err(|_| Error::usage(format!("--threads '{}' invalid", bench.threads)))?;
         let threads = resolve_threads(threads_requested);
+        let buf_size = resolve_buf_size(bench.buf_size.as_ref())?;
+        let sink = match bench.sink.as_deref() {
+            None => Sink::File,
+            Some(s) if s.eq_ignore_ascii_case("null") => Sink::Null,
+            Some(s) => return Err(Error::usage(format!("--sink '{s}' invalid; use null"))),
+        };
+        let source_mode = match bench.source_mode.to_ascii_lowercase().as_str() {
+            "cold" => SourceMode::Cold,
+            "warm" => SourceMode::Warm,
+            "memory" => SourceMode::Memory,
+            other => {
+                return Err(Error::usage(format!(
+                    "--source-mode '{other}' invalid; use cold,warm,memory"
+                )));
+            }
+        };
+        // Preload before any benchmark timer starts. Arc keeps sweep configs
+        // cheap to clone while preserving one immutable corpus image.
+        let memory_cache = if source_mode == SourceMode::Memory {
+            const MEMORY_LIMIT: u64 = 512 * 1024 * 1024; // 512 MiB
+            let walked = crate::source::walk(
+                &sources,
+                &crate::source::WalkOptions {
+                    dereference: bench.dereference,
+                    exclude: &bench.exclude,
+                    exclude_from: &bench.exclude_from,
+                },
+            )?;
+            let (total, _) = crate::source::summarize_walked(&walked);
+            if total > MEMORY_LIMIT {
+                return Err(Error::usage(format!(
+                    "--source-mode memory: corpus {} exceeds limit {} ({}); refusing to preload into RAM",
+                    crate::stats::fmt_bytes(total),
+                    crate::stats::fmt_bytes(MEMORY_LIMIT),
+                    total
+                )));
+            }
+            let mut cache = HashMap::new();
+            for entry in walked.entries {
+                if entry.src.is_file() {
+                    let data =
+                        std::fs::read(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+                    cache.insert(entry.src, data);
+                }
+            }
+            Some(Arc::new(cache))
+        } else {
+            None
+        };
         let entry_count = count_entries(&sources);
         Ok(Self {
             mode: Mode::Create,
@@ -441,6 +542,10 @@ impl Job {
             warnings,
             entry_count,
             normalized_argv,
+            buf_size,
+            sink,
+            source_mode,
+            memory_cache,
         })
     }
 }
@@ -511,7 +616,11 @@ pub(crate) fn resolve_format(
     }
 }
 
-pub(crate) fn infer_container(kind: &Kind, inferred: Option<Format>, stream_codec: bool) -> Container {
+pub(crate) fn infer_container(
+    kind: &Kind,
+    inferred: Option<Format>,
+    stream_codec: bool,
+) -> Container {
     if let Some(fmt) = inferred {
         match fmt.container {
             Container::Tar => return Container::Tar,
@@ -601,6 +710,69 @@ pub(crate) fn resolve_threads(requested: u32) -> u32 {
     } else {
         requested
     }
+}
+
+pub(crate) fn parse_human_bytes(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // handle plain number
+    // check suffix
+    let lower = s.to_ascii_lowercase();
+    // strip trailing 'b' if present (e.g. "64k" vs "64kb" vs "64kib")
+    let (num_part, mult) = if lower.ends_with("kib") {
+        (&s[..s.len() - 3], 1024)
+    } else if lower.ends_with("mib") {
+        (&s[..s.len() - 3], 1024 * 1024)
+    } else if lower.ends_with("gib") {
+        (&s[..s.len() - 3], 1024 * 1024 * 1024)
+    } else if lower.ends_with("kb") {
+        (&s[..s.len() - 2], 1000)
+    } else if lower.ends_with("mb") {
+        (&s[..s.len() - 2], 1000 * 1000)
+    } else if lower.ends_with("gb") {
+        (&s[..s.len() - 2], 1000 * 1000 * 1000)
+    } else if lower.ends_with('k') {
+        (&s[..s.len() - 1], 1024)
+    } else if lower.ends_with('m') {
+        (&s[..s.len() - 1], 1024 * 1024)
+    } else if lower.ends_with('g') {
+        (&s[..s.len() - 1], 1024 * 1024 * 1024)
+    } else if lower.ends_with('b') {
+        (&s[..s.len() - 1], 1)
+    } else {
+        (s, 1)
+    };
+    let n: f64 = num_part.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 || n > usize::MAX as f64 / mult as f64 {
+        return None;
+    }
+    let bytes = (n * mult as f64) as usize;
+    Some(bytes)
+}
+
+pub(crate) fn resolve_buf_size(opt: Option<&String>) -> Result<usize, Error> {
+    const DEFAULT: usize = 1 << 20;
+    const MIN: usize = 4096;
+    if let Some(s) = opt {
+        let v = parse_human_bytes(s).ok_or_else(|| {
+            Error::usage(format!("--buf-size '{s}' invalid; use like 64k, 1M, 4M"))
+        })?;
+        if v < MIN {
+            return Err(Error::usage(format!(
+                "--buf-size {v} too small; minimum is {MIN}"
+            )));
+        }
+        return Ok(v);
+    }
+    if let Ok(env) = std::env::var("XC_BUF_SIZE")
+        && let Some(v) = parse_human_bytes(&env).or_else(|| env.parse::<usize>().ok())
+        && v >= MIN
+    {
+        return Ok(v);
+    }
+    Ok(DEFAULT)
 }
 
 pub(crate) fn dest_lives_inside_source(dest: &Path, source: &Path) -> bool {

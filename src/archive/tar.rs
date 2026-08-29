@@ -1,14 +1,14 @@
-use super::{CountingWriter, Outcome, buf_size, commit_temp, open_temp};
+use super::{NullSink, Outcome, OutputSummary, commit_temp, open_temp};
 use crate::error::Error;
 use crate::format::Codec;
-use crate::plan::Job;
+use crate::plan::{Job, Sink};
 use crate::source::{self, SourceEntry, WalkOptions, Walked};
 use crate::stats::Phases;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn create(
     job: &Job,
@@ -16,7 +16,7 @@ pub fn create(
     dest: &Path,
     phases: Option<&mut Phases>,
     io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
-) -> Result<Outcome, Error> {
+) -> Result<(Outcome, OutputSummary), Error> {
     note_gzip_threads(job);
     let phased = phases.is_some();
     let walk_start = phased.then(Instant::now);
@@ -38,36 +38,79 @@ pub fn create(
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
     let encode_start = phased.then(Instant::now);
 
-    let (temp_path, guard) = open_temp(dest)?;
-    let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
-    let buf = BufWriter::with_capacity(buf_size(), file);
-    let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
-        .map_err(|e| Error::io_path(&temp_path, e))?;
-    let counted = CountingWriter::new(enc);
-    let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
-    let (counted, skipped) = write_tar(counted, job, &walked, &progress)?;
-    let (enc, _bytes) = counted.into_inner();
-    let buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
-    let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
-    let write_start = phased.then(Instant::now);
-    finish_file(buf, &temp_path)?;
+    let memory_cache = job.memory_cache.as_deref();
 
-    commit_temp(&temp_path, dest, &guard)?;
-    let write_dur = write_start.map(|t| t.elapsed()).unwrap_or_default();
+    // B7: null sink discards output while still counting bytes and checksumming
+    let is_null = job.sink == Sink::Null;
+    let (outcome, output) = if is_null {
+        let null_sink = NullSink::default();
+        let buf = BufWriter::with_capacity(job.buf_size, null_sink);
+        let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+            .map_err(|e| Error::io_path(dest, e))?;
+        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
+        let (enc, skipped) = write_tar(enc, job, &walked, &progress, memory_cache)?;
+        let mut buf = enc.finish().map_err(|e| Error::io_path(dest, e))?;
+        buf.flush().map_err(|e| Error::io_path(dest, e))?;
+        let null_sink = buf
+            .into_inner()
+            .map_err(|e| Error::io_path(dest, e.into_error()))?;
+        // No file sync or rename for null sink
+        let outcome = if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        };
+        (outcome, null_sink.finish())
+    } else {
+        let (temp_path, guard) = open_temp(dest)?;
+        let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
+        let buf = BufWriter::with_capacity(job.buf_size, file);
+        let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+            .map_err(|e| Error::io_path(&temp_path, e))?;
+        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
+        let (enc, skipped) = write_tar(enc, job, &walked, &progress, memory_cache)?;
+        let buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+        let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
+        let write_start = phased.then(Instant::now);
+        finish_file(buf, &temp_path)?;
+        commit_temp(&temp_path, dest, &guard)?;
+        let write_dur = write_start.map(|t| t.elapsed()).unwrap_or_default();
+        if let Some(p) = phases {
+            p.walk = walk_dur;
+            p.encode = encode_dur;
+            p.read = encode_dur;
+            p.write = write_dur;
+        }
+        let outcome = if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        };
+        // For null sink we already handled; for file sink we need to handle phases for null case separately
+        // For file sink, phases already set above; for null sink we need to set phases here
+        if is_null {
+            // This branch not reached (is_null false), but keep for completeness
+        }
+        let bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        return Ok((
+            outcome,
+            OutputSummary {
+                bytes,
+                checksum_crc32: None,
+            },
+        ));
+    };
+
+    // For null sink, need to set phases (walk/encode/write)
+    let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
+    let write_dur = Duration::default(); // no file write for null
     if let Some(p) = phases {
         p.walk = walk_dur;
-        // With threaded encoder, read overlaps encode; we report encode as the
-        // pipeline time and set read equal to encode to indicate overlap,
-        // rather than pretending they sum. See print_phases note.
         p.encode = encode_dur;
         p.read = encode_dur;
         p.write = write_dur;
     }
-    if skipped > 0 {
-        Ok(Outcome::Partial { skipped })
-    } else {
-        Ok(Outcome::Success)
-    }
+    Ok((outcome, output))
 }
 
 fn finish_file(mut buf: BufWriter<File>, temp_path: &Path) -> Result<(), Error> {
@@ -84,6 +127,7 @@ fn write_tar<W: Write>(
     job: &Job,
     walked: &Walked,
     progress: &crate::progress::Progress,
+    memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
 ) -> Result<(W, u32), Error> {
     let mut builder = ::tar::Builder::new(writer);
     builder.follow_symlinks(job.dereference);
@@ -93,7 +137,7 @@ fn write_tar<W: Write>(
     let mut seen_inos: HashMap<(u64, u64), PathBuf> = HashMap::new();
 
     for entry in &walked.entries {
-        match append_entry(&mut builder, job, entry, &mut seen_inos) {
+        match append_entry(&mut builder, job, entry, &mut seen_inos, memory_cache) {
             Ok(()) => {
                 let size = fs::symlink_metadata(&entry.src)
                     .ok()
@@ -120,6 +164,7 @@ fn append_entry<W: Write>(
     job: &Job,
     entry: &SourceEntry,
     seen_inos: &mut HashMap<(u64, u64), PathBuf>,
+    memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
 ) -> io::Result<()> {
     let meta = fs::symlink_metadata(&entry.src)?;
 
@@ -144,6 +189,17 @@ fn append_entry<W: Write>(
     }
     #[cfg(not(unix))]
     let _ = (job, seen_inos, &meta);
+
+    // B7: if memory cache is present, use it for file data
+    if let Some(cache) = memory_cache
+        && meta.is_file()
+        && let Some(data) = cache.get(&entry.src)
+    {
+        let mut header = ::tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        builder.append_data(&mut header, &entry.name, data.as_slice())?;
+        return Ok(());
+    }
 
     builder.append_path_with_name(&entry.src, &entry.name)
 }

@@ -23,14 +23,235 @@ fn input_tree() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, tree)
 }
 
-fn run_json(args: &[&str]) -> (Value, String) {
+fn run_json_records(args: &[&str]) -> (Vec<Value>, String) {
     let output = xc().args(args).assert().success().get_output().clone();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    let value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!("bench stdout was not one JSON object: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
-    });
-    (value, stderr)
+    let records = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|error| {
+                panic!(
+                    "bench stdout contained invalid NDJSON: {error}\nline:\n{line}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                )
+            })
+        })
+        .collect();
+    (records, stderr)
+}
+
+fn run_json(args: &[&str]) -> (Value, String) {
+    let (records, stderr) = run_json_records(args);
+    let summary = records
+        .last()
+        .unwrap_or_else(|| panic!("bench emitted no JSON records\nstderr:\n{stderr}"))
+        .clone();
+    (summary, stderr)
+}
+
+#[test]
+fn json_is_versioned_ndjson_with_a_header_and_one_object_per_run() {
+    let (_dir, input) = input_file();
+    let (records, stderr) = run_json_records(&[
+        "bench",
+        "--format",
+        "json",
+        "--reps",
+        "2",
+        "--warmup",
+        "1",
+        input.to_str().unwrap(),
+    ]);
+
+    assert_eq!(records.len(), 5, "{records:#?}");
+    assert_eq!(records[0]["schema_version"], 1);
+    assert_eq!(records[0]["record_type"], "header");
+    assert_eq!(records[0]["reps_requested"], 2);
+    assert_eq!(records[0]["warmup_requested"], 1);
+
+    let runs = &records[1..4];
+    assert!(runs.iter().all(|record| {
+        record["schema_version"] == 1
+            && record["record_type"] == "run"
+            && record["run_id"] == records[0]["run_id"]
+    }));
+    assert_eq!(
+        runs.iter()
+            .filter(|record| record["warmup"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        runs.iter()
+            .filter(|record| record["warmup"] == false)
+            .count(),
+        2
+    );
+    assert_eq!(records[4]["record_type"], "summary");
+    assert_eq!(records[4]["run_id"], records[0]["run_id"]);
+    assert!(stderr.contains("rep 2/2"), "{stderr}");
+}
+
+#[test]
+fn json_sweep_emits_every_config_run_as_its_own_object() {
+    let (_dir, input) = input_file();
+    let (records, _stderr) = run_json_records(&[
+        "bench",
+        "--format",
+        "json",
+        "--levels",
+        "1,3",
+        "--threads",
+        "1",
+        "--reps",
+        "2",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ]);
+
+    assert_eq!(records[0]["record_type"], "header");
+    assert_eq!(records[0]["configs"], 2);
+    let runs: Vec<_> = records
+        .iter()
+        .filter(|record| record["record_type"] == "run")
+        .collect();
+    assert_eq!(runs.len(), 4, "{records:#?}");
+    assert_eq!(
+        runs.iter()
+            .filter(|record| record["config"] == "zstd -1 -T1")
+            .count(),
+        2
+    );
+    assert_eq!(
+        runs.iter()
+            .filter(|record| record["config"] == "zstd -3 -T1")
+            .count(),
+        2
+    );
+    assert_eq!(records.last().unwrap()["record_type"], "summary");
+}
+
+#[test]
+fn csv_has_a_versioned_header_and_one_row_per_run() {
+    let (_dir, input) = input_file();
+    let output = xc()
+        .args([
+            "bench",
+            "--format",
+            "csv",
+            "--reps",
+            "2",
+            "--warmup",
+            "1",
+            input.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert!(lines[0].starts_with("schema_version,record_type,run_id,"));
+    assert!(lines[1..].iter().all(|line| line.starts_with("1,run,")));
+    assert_eq!(
+        lines[1..]
+            .iter()
+            .filter(|line| line.split(',').nth(11) == Some("true"))
+            .count(),
+        1
+    );
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|line| { line.split(',').count() == lines[0].split(',').count() })
+    );
+}
+
+#[test]
+fn output_appends_json_without_rewriting_existing_bytes() {
+    let (_dir, input) = input_file();
+    let output_dir = tempdir().unwrap();
+    let path = output_dir.path().join("results.ndjson");
+    let args = [
+        "bench",
+        "--format",
+        "json",
+        "--output",
+        path.to_str().unwrap(),
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ];
+
+    let first_output = xc().args(args).assert().success().get_output().clone();
+    assert!(first_output.stdout.is_empty());
+    let first = fs::read(&path).unwrap();
+
+    let second_output = xc().args(args).assert().success().get_output().clone();
+    assert!(second_output.stdout.is_empty());
+    let second = fs::read(&path).unwrap();
+    assert!(second.starts_with(&first));
+
+    let text = String::from_utf8(second).unwrap();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["record_type"] == "header")
+            .count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["record_type"] == "run")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn csv_append_writes_its_column_header_only_once() {
+    let (_dir, input) = input_file();
+    let output_dir = tempdir().unwrap();
+    let path = output_dir.path().join("results.csv");
+    let args = [
+        "bench",
+        "--format",
+        "csv",
+        "--output",
+        path.to_str().unwrap(),
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ];
+
+    xc().args(args).assert().success();
+    xc().args(args).assert().success();
+
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("schema_version,record_type,"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("1,run,"))
+            .count(),
+        2
+    );
 }
 
 #[test]

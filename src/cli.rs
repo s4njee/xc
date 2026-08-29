@@ -232,9 +232,17 @@ pub struct BenchCli {
     )]
     pub fast: Option<u32>,
 
-    /// Output JSON for machine parsing
-    #[arg(long)]
+    /// Compatibility alias for --format json
+    #[arg(long, conflicts_with = "format")]
     pub json: bool,
+
+    /// Result format
+    #[arg(long, value_enum, default_value_t = BenchFormat::Table)]
+    pub format: BenchFormat,
+
+    /// Append results to a file instead of writing them to stdout
+    #[arg(long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
 
     /// Keep scratch archive (do not delete temp dir)
     #[arg(long)]
@@ -300,6 +308,13 @@ pub enum BenchDirection {
     Compress,
     Decompress,
     Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BenchFormat {
+    Table,
+    Json,
+    Csv,
 }
 
 impl BenchCli {

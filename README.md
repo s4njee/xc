@@ -197,6 +197,24 @@ xc bench --sink null --source-mode memory folder
 xc bench --direction both --levels 3,9,19 folder
 ```
 
+Choose `--format table` (the default), `--format json`, or `--format csv`.
+`--json` remains an alias for `--format json`. JSON output is newline-delimited:
+each invocation writes a versioned `header` record, one `run` record for every
+warmup and measured repetition, then a backward-compatible aggregate `summary`.
+CSV writes one versioned row per run with a column header. Progress and summaries
+stay on stderr, so stdout can be redirected safely:
+
+```bash
+xc bench --format json --levels 1,3,9 folder > results.ndjson
+xc bench --format csv --reps 10 folder > results.csv
+xc bench --format json --output results.ndjson folder
+```
+
+`--output FILE` is available with JSON and CSV and opens the file in append mode;
+existing result bytes are not rewritten. Repeated CSV appends retain a single
+column header. Every machine record starts with `schema_version=1` so consumers
+can reject an unsupported schema explicitly.
+
 `--sink null` discards archive data while retaining its final byte count and a
 CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
 the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.

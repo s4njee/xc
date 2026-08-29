@@ -1,13 +1,13 @@
-use crate::cli::{BenchCli, BenchDirection};
+use crate::cli::{BenchCli, BenchDirection, BenchFormat};
 use crate::error::Error;
 use crate::plan::{Job, Kind, Mode, Sink, SourceMode};
 use crate::stats;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn total_input_bytes(sources: &[PathBuf]) -> u64 {
     let mut total = 0u64;
@@ -52,6 +52,82 @@ fn json_string(value: &str) -> String {
             .replace('\n', "\\n")
             .replace('\r', "\\r")
     )
+}
+
+fn effective_format(bench: &BenchCli) -> Result<BenchFormat, Error> {
+    let format = if bench.json {
+        BenchFormat::Json
+    } else {
+        bench.format
+    };
+    if bench.output.is_some() && format == BenchFormat::Table {
+        return Err(Error::usage(
+            "--output requires --format json or --format csv",
+        ));
+    }
+    Ok(format)
+}
+
+fn append_output(path: Option<&Path>, text: &str) -> Result<(), Error> {
+    if let Some(path) = path {
+        let needs_separator = match fs::metadata(path) {
+            Ok(metadata) if metadata.len() > 0 => {
+                let mut existing =
+                    fs::File::open(path).map_err(|error| Error::io_path(path, error))?;
+                existing
+                    .seek(SeekFrom::End(-1))
+                    .map_err(|error| Error::io_path(path, error))?;
+                let mut last = [0u8; 1];
+                existing
+                    .read_exact(&mut last)
+                    .map_err(|error| Error::io_path(path, error))?;
+                last[0] != b'\n'
+            }
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(Error::io_path(path, error)),
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| Error::io_path(path, error))?;
+        if needs_separator {
+            file.write_all(b"\n")
+                .map_err(|error| Error::io_path(path, error))?;
+        }
+        file.write_all(text.as_bytes())
+            .map_err(|error| Error::io_path(path, error))?;
+        if !text.ends_with('\n') {
+            file.write_all(b"\n")
+                .map_err(|error| Error::io_path(path, error))?;
+        }
+    } else {
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn csv_needs_header(path: Option<&Path>) -> Result<bool, Error> {
+    let Some(path) = path else {
+        return Ok(true);
+    };
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len() == 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(Error::io_path(path, error)),
+    }
+}
+
+fn new_run_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{nanos}-{}", std::process::id())
 }
 
 /// Put file contents in the OS page cache before a `warm` run. This happens
@@ -105,6 +181,98 @@ struct Sample {
     write_mib: f64,
     phases: Option<stats::Phases>,
     skipped: Option<u32>,
+}
+
+fn codec_label(job: &Job) -> &'static str {
+    match job.container {
+        crate::format::Container::SevenZ => "7z",
+        crate::format::Container::Tar if job.codec == crate::format::Codec::None => "tar",
+        _ => job.codec.as_str(),
+    }
+}
+
+struct RecordContext<'a> {
+    run_id: &'a str,
+    config: &'a str,
+    job: &'a Job,
+    direction: &'a str,
+    input_bytes: u64,
+    status: &'a str,
+}
+
+fn json_run_record(
+    context: &RecordContext<'_>,
+    sample: &Sample,
+    warmup: bool,
+    rep: usize,
+) -> String {
+    format!(
+        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}"}}"#,
+        json_string(context.run_id),
+        json_string(context.config),
+        codec_label(context.job),
+        context.job.level,
+        context.job.threads_requested,
+        context.job.buf_size,
+        context.job.sink.as_str(),
+        context.job.source_mode.as_str(),
+        context.direction,
+        sample.wall.as_secs_f64() * 1000.0,
+        sample.user.as_secs_f64() * 1000.0,
+        sample.sys.as_secs_f64() * 1000.0,
+        sample.cpu,
+        sample.peak_rss,
+        context.input_bytes,
+        sample.archive_bytes,
+        sample.ratio,
+        sample.read_mib,
+        checksum_json(sample.checksum_crc32),
+        context.status
+    )
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+const CSV_HEADER: &str = "schema_version,record_type,run_id,config,codec,level,threads,buf_size,sink,source_mode,direction,warmup,rep,wall_ms,user_ms,sys_ms,cpu,peak_rss,input_bytes,archive_bytes,ratio,mib_per_s,output_checksum_crc32,status";
+
+fn csv_run_record(
+    context: &RecordContext<'_>,
+    sample: &Sample,
+    warmup: bool,
+    rep: usize,
+) -> String {
+    format!(
+        "1,run,{},{},{},{},{},{},{},{},{},{warmup},{rep},{:.3},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.1},{},{}",
+        csv_escape(context.run_id),
+        csv_escape(context.config),
+        codec_label(context.job),
+        context.job.level,
+        context.job.threads_requested,
+        context.job.buf_size,
+        context.job.sink.as_str(),
+        context.job.source_mode.as_str(),
+        context.direction,
+        sample.wall.as_secs_f64() * 1000.0,
+        sample.user.as_secs_f64() * 1000.0,
+        sample.sys.as_secs_f64() * 1000.0,
+        sample.cpu,
+        sample.peak_rss,
+        context.input_bytes,
+        sample.archive_bytes,
+        sample.ratio,
+        sample.read_mib,
+        sample
+            .checksum_crc32
+            .map(|checksum| checksum.to_string())
+            .unwrap_or_default(),
+        context.status
+    )
 }
 
 fn sample_array_json(samples: &[Sample], warmups: &[Sample]) -> String {
@@ -603,13 +771,17 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     if is_sweep {
         return run_sweep(bench, normalized);
     }
+    let format = effective_format(&bench)?;
+    let json = format == BenchFormat::Json;
+    let csv = format == BenchFormat::Csv;
+    let output_path = bench.output.clone();
+    let run_id = new_run_id();
     let direction = bench.direction;
     if direction != BenchDirection::Compress && bench.sink.as_deref() == Some("null") {
         return Err(Error::usage(
             "--sink null is only valid with --direction compress; decompression needs a reusable artifact",
         ));
     }
-    let json = bench.json;
     let keep = bench.keep;
     let want_stats = bench.stats.is_some();
     let want_phases = bench.stats.as_deref() == Some("phases");
@@ -975,6 +1147,68 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             .any(|sample| sample.skipped.is_some());
 
     if json {
+        let status = verification
+            .as_ref()
+            .map(Verification::status)
+            .unwrap_or("UNVERIFIED");
+        let primary_direction = if direction == BenchDirection::Decompress {
+            "decompress"
+        } else {
+            "compress"
+        };
+        let primary_context = RecordContext {
+            run_id: &run_id,
+            config: "default",
+            job: &job,
+            direction: primary_direction,
+            input_bytes,
+            status,
+        };
+        let mut machine_output = format!(
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+            json_string(&run_id),
+            direction_str(direction),
+            reps_requested,
+            warmup_requested,
+            input_bytes,
+            entry_counts.total,
+            entry_counts.files,
+            entry_counts.dirs,
+            entry_counts.symlinks
+        );
+        machine_output.push('\n');
+        for (index, sample) in warmup_samples.iter().enumerate() {
+            machine_output.push_str(&json_run_record(&primary_context, sample, true, index + 1));
+            machine_output.push('\n');
+        }
+        for (index, sample) in samples.iter().enumerate() {
+            machine_output.push_str(&json_run_record(&primary_context, sample, false, index + 1));
+            machine_output.push('\n');
+        }
+        if direction == BenchDirection::Both {
+            let decompression_context = RecordContext {
+                direction: "decompress",
+                ..primary_context
+            };
+            for (index, sample) in decompression_warmups.iter().enumerate() {
+                machine_output.push_str(&json_run_record(
+                    &decompression_context,
+                    sample,
+                    true,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+            for (index, sample) in decompression_samples.iter().enumerate() {
+                machine_output.push_str(&json_run_record(
+                    &decompression_context,
+                    sample,
+                    false,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+        }
         // JSON on stdout, logs on stderr. Include warmup labeled, budget/interrupted notes.
         // Keep top-level wall_ms/archive_bytes as median for backward compat with bench.py
         let wall_summary = wall_sum.map(|s| {
@@ -1023,6 +1257,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         // Compose final json object — keep schema_version for B9
         let mut fields = Vec::new();
         fields.push(r#""schema_version":1"#.to_string());
+        fields.push(r#""record_type":"summary""#.to_string());
+        fields.push(format!(r#""run_id":{}"#, json_string(&run_id)));
         fields.push(format!(r#""direction":"{}""#, direction_str(direction)));
         fields.push(format!(r#""input_bytes":{input_bytes}"#));
         fields.push(format!(r#""archive_bytes":{archive_bytes_median}"#));
@@ -1127,7 +1363,11 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         } else {
             fields.push(r#""peak_rss":0"#.to_string());
         }
-        println!("{{{}}}", fields.join(","));
+        machine_output.push_str(&format!("{{{}}}", fields.join(",")));
+        append_output(output_path.as_deref(), &machine_output)?;
+        if let Some(path) = &output_path {
+            eprintln!("xc: appended JSON results to {}", path.display());
+        }
 
         // Also print human-readable summaries to stderr for visibility
         if let Some(ws) = wall_sum {
@@ -1207,6 +1447,74 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
         if skipped_any {
             eprintln!("xc: bench completed with skipped entries (see samples)");
+        }
+    } else if csv {
+        let status = verification
+            .as_ref()
+            .map(Verification::status)
+            .unwrap_or("UNVERIFIED");
+        let primary_direction = if direction == BenchDirection::Decompress {
+            "decompress"
+        } else {
+            "compress"
+        };
+        let primary_context = RecordContext {
+            run_id: &run_id,
+            config: "default",
+            job: &job,
+            direction: primary_direction,
+            input_bytes,
+            status,
+        };
+        let mut machine_output = String::new();
+        if csv_needs_header(output_path.as_deref())? {
+            machine_output.push_str(CSV_HEADER);
+            machine_output.push('\n');
+        }
+        for (index, sample) in warmup_samples.iter().enumerate() {
+            machine_output.push_str(&csv_run_record(&primary_context, sample, true, index + 1));
+            machine_output.push('\n');
+        }
+        for (index, sample) in samples.iter().enumerate() {
+            machine_output.push_str(&csv_run_record(&primary_context, sample, false, index + 1));
+            machine_output.push('\n');
+        }
+        if direction == BenchDirection::Both {
+            let decompression_context = RecordContext {
+                direction: "decompress",
+                ..primary_context
+            };
+            for (index, sample) in decompression_warmups.iter().enumerate() {
+                machine_output.push_str(&csv_run_record(
+                    &decompression_context,
+                    sample,
+                    true,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+            for (index, sample) in decompression_samples.iter().enumerate() {
+                machine_output.push_str(&csv_run_record(
+                    &decompression_context,
+                    sample,
+                    false,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+        }
+        append_output(output_path.as_deref(), &machine_output)?;
+        if let Some(path) = &output_path {
+            eprintln!("xc: appended CSV results to {}", path.display());
+        }
+        if budget_truncated && let Some(note) = budget_truncated_note {
+            eprintln!("note: {note}");
+        }
+        if was_interrupted_final {
+            eprintln!("note: interrupted — partial results written");
+        }
+        if skipped_any {
+            eprintln!("xc: bench completed with skipped entries");
         }
     } else {
         // Human-readable to stdout
@@ -1441,13 +1749,17 @@ fn make_job_for_config(
 }
 
 fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+    let format = effective_format(&bench)?;
+    let json = format == BenchFormat::Json;
+    let csv = format == BenchFormat::Csv;
+    let output_path = bench.output.clone();
+    let run_id = new_run_id();
     let direction = bench.direction;
     if direction != BenchDirection::Compress && bench.sink.as_deref() == Some("null") {
         return Err(Error::usage(
             "--sink null is only valid with --direction compress; decompression needs a reusable artifact",
         ));
     }
-    let json = bench.json;
     let keep = bench.keep;
     let want_stats = bench.stats.is_some();
     let want_phases = bench.stats.as_deref() == Some("phases");
@@ -1961,7 +2273,90 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     }
 
     if json {
-        // JSON sweep: one object with results array
+        let primary_direction = if direction == BenchDirection::Decompress {
+            "decompress"
+        } else {
+            "compress"
+        };
+        let mut machine_output = format!(
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{}}}"#,
+            json_string(&run_id),
+            direction_str(direction),
+            sweep_results.len(),
+            skipped.len(),
+            reps_requested,
+            warmup_requested,
+            input_bytes,
+            entry_counts.total,
+            entry_counts.files,
+            entry_counts.dirs,
+            entry_counts.symlinks
+        );
+        machine_output.push('\n');
+        for result in &sweep_results {
+            let status = result
+                .verification
+                .as_ref()
+                .map(Verification::status)
+                .unwrap_or("UNVERIFIED");
+            let primary_context = RecordContext {
+                run_id: &run_id,
+                config: &result.config.label,
+                job: &result.job,
+                direction: primary_direction,
+                input_bytes,
+                status,
+            };
+            for (index, sample) in result.warmup_samples.iter().enumerate() {
+                machine_output.push_str(&json_run_record(
+                    &primary_context,
+                    sample,
+                    true,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+            for (index, sample) in result.samples.iter().enumerate() {
+                machine_output.push_str(&json_run_record(
+                    &primary_context,
+                    sample,
+                    false,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+            if direction == BenchDirection::Both {
+                let decompression_context = RecordContext {
+                    run_id: &run_id,
+                    config: &result.config.label,
+                    job: &result.job,
+                    direction: "decompress",
+                    input_bytes,
+                    status,
+                };
+                for (index, sample) in result.decompression_warmups.iter().enumerate() {
+                    machine_output.push_str(&json_run_record(
+                        &decompression_context,
+                        sample,
+                        true,
+                        index + 1,
+                    ));
+                    machine_output.push('\n');
+                }
+                for (index, sample) in result.decompression_samples.iter().enumerate() {
+                    machine_output.push_str(&json_run_record(
+                        &decompression_context,
+                        sample,
+                        false,
+                        index + 1,
+                    ));
+                    machine_output.push('\n');
+                }
+            }
+        }
+
+        // Preserve a final aggregate object for existing scripts while each
+        // actual run is independently consumable above it.
         let mut results_json = String::from("[");
         for (idx, res) in sweep_results.iter().enumerate() {
             if idx > 0 {
@@ -2098,7 +2493,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             s
         };
         let out = format!(
-            r#"{{"schema_version":1,"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            json_string(&run_id),
             direction_str(direction),
             entry_counts.total,
             entry_counts.files,
@@ -2112,7 +2508,11 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 .unwrap_or("null".to_string()),
             was_interrupted
         );
-        println!("{}", out);
+        machine_output.push_str(&out);
+        append_output(output_path.as_deref(), &machine_output)?;
+        if let Some(path) = &output_path {
+            eprintln!("xc: appended JSON results to {}", path.display());
+        }
         // also human summaries to stderr
         for res in &sweep_results {
             let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
@@ -2128,6 +2528,82 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             }
             if let Some(note) = &res.budget_note {
                 eprintln!("note {}: {note}", res.config.label);
+            }
+        }
+    } else if csv {
+        let primary_direction = if direction == BenchDirection::Decompress {
+            "decompress"
+        } else {
+            "compress"
+        };
+        let mut machine_output = String::new();
+        if csv_needs_header(output_path.as_deref())? {
+            machine_output.push_str(CSV_HEADER);
+            machine_output.push('\n');
+        }
+        for result in &sweep_results {
+            let status = result
+                .verification
+                .as_ref()
+                .map(Verification::status)
+                .unwrap_or("UNVERIFIED");
+            let primary_context = RecordContext {
+                run_id: &run_id,
+                config: &result.config.label,
+                job: &result.job,
+                direction: primary_direction,
+                input_bytes,
+                status,
+            };
+            for (index, sample) in result.warmup_samples.iter().enumerate() {
+                machine_output.push_str(&csv_run_record(&primary_context, sample, true, index + 1));
+                machine_output.push('\n');
+            }
+            for (index, sample) in result.samples.iter().enumerate() {
+                machine_output.push_str(&csv_run_record(
+                    &primary_context,
+                    sample,
+                    false,
+                    index + 1,
+                ));
+                machine_output.push('\n');
+            }
+            if direction == BenchDirection::Both {
+                let decompression_context = RecordContext {
+                    run_id: &run_id,
+                    config: &result.config.label,
+                    job: &result.job,
+                    direction: "decompress",
+                    input_bytes,
+                    status,
+                };
+                for (index, sample) in result.decompression_warmups.iter().enumerate() {
+                    machine_output.push_str(&csv_run_record(
+                        &decompression_context,
+                        sample,
+                        true,
+                        index + 1,
+                    ));
+                    machine_output.push('\n');
+                }
+                for (index, sample) in result.decompression_samples.iter().enumerate() {
+                    machine_output.push_str(&csv_run_record(
+                        &decompression_context,
+                        sample,
+                        false,
+                        index + 1,
+                    ));
+                    machine_output.push('\n');
+                }
+            }
+        }
+        append_output(output_path.as_deref(), &machine_output)?;
+        if let Some(path) = &output_path {
+            eprintln!("xc: appended CSV results to {}", path.display());
+        }
+        for result in &sweep_results {
+            if let Some(note) = &result.budget_note {
+                eprintln!("note {}: {note}", result.config.label);
             }
         }
     } else {

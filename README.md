@@ -240,6 +240,41 @@ the captured environment. It contains no remote assets or network requests:
 xc bench --format html --direction both --levels 1,3,9,19 folder > report.html
 ```
 
+### Built-in corpora
+
+`--corpus NAME` generates reproducible input below the benchmark scratch
+directory before any timer starts. The default seed is `1592614637`
+(`0x5eed5eed`); override it with `--seed N`. Every JSON/CSV run records the
+profile, seed, exact logical bytes, file count, and a SHA-256 over sorted relative
+paths plus file bytes.
+
+| profile | default logical size | files | shape |
+|---|---:|---:|---|
+| `many-small` | 1 MiB | 2,000 | nested, small C-like source files (the Rust port of `bench.py`'s generator) |
+| `few-large` | 32 MiB | 4 | large service logs, JSON-like events, and structured binary records |
+| `mixed` | 32 MiB | 503 | 500 small source files plus log, structured-binary, and deterministic-noise blobs |
+| `incompressible` | 32 MiB | 1 | deterministic SplitMix64 byte stream; isolates encoder throughput, not ratio |
+| `highly-compressible` | 32 MiB | 1 | repeated seeded records for a compression-ratio ceiling |
+| `source-tree` | 8 MiB | 2,000 | nested Rust, C, header, TOML, and Markdown files |
+
+`few-large` and `mixed` deliberately contain realistic compressible large data,
+so level sweeps answer a ratio question; `incompressible` deliberately does not.
+File sizes are divided deterministically, and all pseudo-random fields use the
+in-tree SplitMix64 generator, so the same xc version, profile, seed, size, and
+file count produce the same corpus hash on every platform.
+
+```bash
+xc bench --corpus many-small --levels 1,3,9
+xc bench --corpus few-large --corpus-size 64M --corpus-files 8 --seed 42
+xc bench --corpus incompressible --sink null
+xc bench /path/to/silesia                     # external corpora remain paths
+```
+
+Generated data is deleted with the scratch directory. `--keep-corpus` preserves
+it and prints its path. Before writing, xc checks free space for the requested
+logical bytes plus filesystem/file overhead and refuses the run when space is
+insufficient.
+
 `--sink null` discards archive data while retaining its final byte count and a
 CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
 the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.

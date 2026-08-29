@@ -169,8 +169,32 @@ pub enum Command {
 #[derive(Debug, Parser, Clone)]
 pub struct BenchCli {
     /// Sources to benchmark (file or directory)
-    #[arg(required = true, value_name = "PATH")]
+    #[arg(
+        required_unless_present = "corpus",
+        conflicts_with = "corpus",
+        value_name = "PATH"
+    )]
     pub sources: Vec<PathBuf>,
+
+    /// Generate a deterministic built-in corpus instead of reading PATH
+    #[arg(long, value_enum, value_name = "NAME")]
+    pub corpus: Option<CorpusProfile>,
+
+    /// Seed for deterministic built-in corpus generation
+    #[arg(long, default_value_t = 1_592_614_637, value_name = "N")]
+    pub seed: u64,
+
+    /// Override the built-in corpus logical size (e.g. 32M)
+    #[arg(long, requires = "corpus", value_name = "BYTES")]
+    pub corpus_size: Option<String>,
+
+    /// Override the built-in corpus regular-file count
+    #[arg(long, requires = "corpus", value_name = "N")]
+    pub corpus_files: Option<u32>,
+
+    /// Preserve the generated corpus and scratch directory
+    #[arg(long, requires = "corpus")]
+    pub keep_corpus: bool,
 
     /// zstd codec
     #[arg(long, group = "bench-codec")]
@@ -312,6 +336,29 @@ pub enum BenchDirection {
     Compress,
     Decompress,
     Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CorpusProfile {
+    ManySmall,
+    FewLarge,
+    Mixed,
+    Incompressible,
+    HighlyCompressible,
+    SourceTree,
+}
+
+impl CorpusProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManySmall => "many-small",
+            Self::FewLarge => "few-large",
+            Self::Mixed => "mixed",
+            Self::Incompressible => "incompressible",
+            Self::HighlyCompressible => "highly-compressible",
+            Self::SourceTree => "source-tree",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

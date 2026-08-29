@@ -200,6 +200,7 @@ struct RecordContext<'a> {
     input_bytes: u64,
     status: &'a str,
     environment_json: &'a str,
+    corpus_json: &'a str,
 }
 
 fn json_run_record(
@@ -209,7 +210,7 @@ fn json_run_record(
     rep: usize,
 ) -> String {
     format!(
-        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}","environment":{}}}"#,
+        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}","environment":{},"corpus":{}}}"#,
         json_string(context.run_id),
         json_string(context.config),
         codec_label(context.job),
@@ -230,7 +231,8 @@ fn json_run_record(
         sample.read_mib,
         checksum_json(sample.checksum_crc32),
         context.status,
-        context.environment_json
+        context.environment_json,
+        context.corpus_json
     )
 }
 
@@ -242,7 +244,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-const CSV_HEADER: &str = "schema_version,record_type,run_id,config,codec,level,threads,buf_size,sink,source_mode,direction,warmup,rep,wall_ms,user_ms,sys_ms,cpu,peak_rss,input_bytes,archive_bytes,ratio,mib_per_s,output_checksum_crc32,status";
+const CSV_HEADER: &str = "schema_version,record_type,run_id,config,codec,level,threads,buf_size,sink,source_mode,direction,warmup,rep,wall_ms,user_ms,sys_ms,cpu,peak_rss,input_bytes,archive_bytes,ratio,mib_per_s,output_checksum_crc32,status,environment,corpus";
 
 fn csv_run_record(
     context: &RecordContext<'_>,
@@ -251,7 +253,7 @@ fn csv_run_record(
     rep: usize,
 ) -> String {
     format!(
-        "1,run,{},{},{},{},{},{},{},{},{},{warmup},{rep},{:.3},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.1},{},{}",
+        "1,run,{},{},{},{},{},{},{},{},{},{warmup},{rep},{:.3},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.1},{},{},{},{}",
         csv_escape(context.run_id),
         csv_escape(context.config),
         codec_label(context.job),
@@ -274,7 +276,9 @@ fn csv_run_record(
             .checksum_crc32
             .map(|checksum| checksum.to_string())
             .unwrap_or_default(),
-        context.status
+        context.status,
+        csv_escape(context.environment_json),
+        csv_escape(context.corpus_json)
     )
 }
 
@@ -560,6 +564,7 @@ fn html_escape(value: &str) -> String {
 fn render_html_report(
     rows: &[ComparisonRow],
     environment: &crate::environment::Environment,
+    corpus: &crate::corpus::CorpusMetadata,
     direction: BenchDirection,
 ) -> String {
     const WIDTH: f64 = 920.0;
@@ -722,6 +727,29 @@ fn render_html_report(
         output.push_str("</tr>");
     }
     output.push_str("</tbody></table></section>\n");
+
+    let corpus_profile = corpus.profile.as_deref().unwrap_or("external");
+    let corpus_seed = corpus
+        .seed
+        .map(|seed| seed.to_string())
+        .unwrap_or_else(|| "not applicable".to_string());
+    let corpus_hash = corpus.sha256.as_deref().unwrap_or("not captured");
+    output.push_str("<section class=\"card\"><h2>Corpus</h2><dl>");
+    for (label, value) in [
+        ("Kind", corpus.kind.clone()),
+        ("Profile", corpus_profile.to_string()),
+        ("Seed", corpus_seed),
+        ("Logical size", stats::fmt_bytes(corpus.logical_bytes)),
+        ("Regular files", corpus.files.to_string()),
+        ("SHA-256", corpus_hash.to_string()),
+    ] {
+        output.push_str(&format!(
+            "<dt>{}</dt><dd>{}</dd>",
+            html_escape(label),
+            html_escape(&value)
+        ));
+    }
+    output.push_str("</dl></section>\n");
 
     let power = environment.power_source.as_deref().unwrap_or("unavailable");
     let codec_versions = &environment.codec_versions;
@@ -1254,7 +1282,60 @@ fn invalid_sweep_config(
     None
 }
 
-pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+fn prepare_requested_corpus(
+    bench: &mut BenchCli,
+    scratch_dir: &Path,
+) -> Result<Option<crate::corpus::CorpusMetadata>, Error> {
+    let Some(profile) = bench.corpus else {
+        return Ok(None);
+    };
+    let size = bench
+        .corpus_size
+        .as_deref()
+        .map(|value| {
+            crate::plan::parse_human_bytes(value)
+                .map(|bytes| bytes as u64)
+                .ok_or_else(|| {
+                    Error::usage(format!(
+                        "--corpus-size '{value}' invalid; use like 1M, 32M, 1G"
+                    ))
+                })
+        })
+        .transpose()?;
+    eprintln!(
+        "setup: generating deterministic {} corpus with seed {} (excluded from timing)",
+        profile.as_str(),
+        bench.seed
+    );
+    let generated =
+        crate::corpus::generate(scratch_dir, profile, bench.seed, size, bench.corpus_files)?;
+    eprintln!(
+        "setup: corpus {} in {} files, sha256 {}",
+        stats::fmt_bytes(generated.metadata.logical_bytes),
+        generated.metadata.files,
+        generated.metadata.sha256.as_deref().unwrap_or("unknown")
+    );
+    bench.sources = vec![generated.root];
+    Ok(Some(generated.metadata))
+}
+
+fn corpus_description(metadata: &crate::corpus::CorpusMetadata) -> String {
+    match (metadata.profile.as_deref(), metadata.seed) {
+        (Some(profile), Some(seed)) => format!(
+            "{profile}, seed {seed}, {}, {} files, sha256 {}",
+            stats::fmt_bytes(metadata.logical_bytes),
+            metadata.files,
+            metadata.sha256.as_deref().unwrap_or("unknown")
+        ),
+        _ => format!(
+            "external, {}, {} files",
+            stats::fmt_bytes(metadata.logical_bytes),
+            metadata.files
+        ),
+    }
+}
+
+pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     // B6/B23: if any sweep flag present, run sweep path
     let is_sweep = bench.levels.is_some()
         || bench.codecs.is_some()
@@ -1277,9 +1358,9 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
+    let keep_corpus = bench.keep_corpus;
     let want_stats = bench.stats.is_some() || markdown || html;
     let want_phases = bench.stats.as_deref() == Some("phases");
-    let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
     let warmup_requested = bench.warmup;
     let time_budget = bench
@@ -1298,6 +1379,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     // Create scratch dir. Bench never writes to a user-supplied DEST;
     // everything goes under a temp dir (or --keep leaves it).
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
+    let generated_corpus = prepare_requested_corpus(&mut bench, tmp.path())?;
+    let sources_for_size = bench.sources.clone();
     let environment = crate::environment::Environment::capture(tmp.path());
     let environment_json = environment.to_json();
     let dest: PathBuf = {
@@ -1354,6 +1437,10 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             ),
         }
     };
+    let corpus_metadata = generated_corpus.unwrap_or_else(|| {
+        crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)
+    });
+    let corpus_json = corpus_metadata.to_json();
 
     if direction == BenchDirection::Decompress {
         eprintln!("setup: building one reusable decompression artifact (excluded from timing)");
@@ -1660,9 +1747,10 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             input_bytes,
             status,
             environment_json: &environment_json,
+            corpus_json: &corpus_json,
         };
         let mut machine_output = format!(
-            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{},"corpus":{}}}"#,
             json_string(&run_id),
             direction_str(direction),
             reps_requested,
@@ -1672,7 +1760,8 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             entry_counts.files,
             entry_counts.dirs,
             entry_counts.symlinks,
-            environment_json
+            environment_json,
+            corpus_json
         );
         machine_output.push('\n');
         for (index, sample) in warmup_samples.iter().enumerate() {
@@ -1758,6 +1847,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         fields.push(r#""record_type":"summary""#.to_string());
         fields.push(format!(r#""run_id":{}"#, json_string(&run_id)));
         fields.push(format!(r#""environment":{environment_json}"#));
+        fields.push(format!(r#""corpus":{corpus_json}"#));
         fields.push(format!(r#""direction":"{}""#, direction_str(direction)));
         fields.push(format!(r#""input_bytes":{input_bytes}"#));
         fields.push(format!(r#""archive_bytes":{archive_bytes_median}"#));
@@ -1965,6 +2055,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             input_bytes,
             status,
             environment_json: &environment_json,
+            corpus_json: &corpus_json,
         };
         let mut machine_output = String::new();
         if csv_needs_header(output_path.as_deref())? {
@@ -2058,9 +2149,13 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }];
         mark_pareto_frontier(&mut rows);
         if html {
-            print!("{}", render_html_report(&rows, &environment, direction));
+            print!(
+                "{}",
+                render_html_report(&rows, &environment, &corpus_metadata, direction)
+            );
         } else {
             println!("{}", render_markdown_table(&rows));
+            eprintln!("corpus: {}", corpus_description(&corpus_metadata));
         }
         if budget_truncated && let Some(note) = budget_truncated_note {
             eprintln!("note: {note}");
@@ -2149,6 +2244,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 job.sink.as_str(),
                 job.source_mode.as_str()
             );
+            println!("corpus {}", corpus_description(&corpus_metadata));
             if budget_truncated && let Some(note) = &budget_truncated_note {
                 println!("note: {note}");
                 eprintln!("xc: bench {note}");
@@ -2212,10 +2308,20 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     }
 
-    if keep {
+    if keep || keep_corpus {
         let kept = tmp.path().to_path_buf();
         let _ = tmp.keep();
-        eprintln!("xc: bench archive kept at {}", kept.display());
+        if keep_corpus {
+            let corpus_path = corpus_metadata
+                .profile
+                .as_deref()
+                .map(|profile| kept.join(format!("corpus-{profile}")))
+                .unwrap_or_else(|| kept.clone());
+            eprintln!("xc: generated corpus kept at {}", corpus_path.display());
+        }
+        if keep {
+            eprintln!("xc: bench scratch data kept at {}", kept.display());
+        }
     }
 
     // Clear interrupt flag for next run in same process (tests)
@@ -2300,7 +2406,7 @@ fn make_job_for_config(
     Job::for_bench(b, dest, normalized).map_err(|e| e.to_string())
 }
 
-fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let format = effective_format(&bench)?;
     let json = format == BenchFormat::Json;
     let csv = format == BenchFormat::Csv;
@@ -2315,13 +2421,13 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
+    let keep_corpus = bench.keep_corpus;
     let want_stats = bench.stats.is_some()
         || matches!(
             format,
             BenchFormat::Table | BenchFormat::Markdown | BenchFormat::Html
         );
     let want_phases = bench.stats.as_deref() == Some("phases");
-    let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
     let warmup_requested = bench.warmup;
     let time_budget = bench
@@ -2462,6 +2568,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 
     // Prepare scratch dir and input info (same for all configs)
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
+    let generated_corpus = prepare_requested_corpus(&mut bench, tmp.path())?;
+    let sources_for_size = bench.sources.clone();
     let environment = crate::environment::Environment::capture(tmp.path());
     let environment_json = environment.to_json();
     // Compute input_bytes once
@@ -2483,6 +2591,10 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             ),
         }
     };
+    let corpus_metadata = generated_corpus.unwrap_or_else(|| {
+        crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)
+    });
+    let corpus_json = corpus_metadata.to_json();
 
     // Build jobs per config
     let mut sweep_results: Vec<SweepResult> = Vec::new();
@@ -2831,7 +2943,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             "compress"
         };
         let mut machine_output = format!(
-            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{},"corpus":{}}}"#,
             json_string(&run_id),
             direction_str(direction),
             sweep_results.len(),
@@ -2843,7 +2955,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             entry_counts.files,
             entry_counts.dirs,
             entry_counts.symlinks,
-            environment_json
+            environment_json,
+            corpus_json
         );
         machine_output.push('\n');
         for result in &sweep_results {
@@ -2860,6 +2973,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 input_bytes,
                 status,
                 environment_json: &environment_json,
+                corpus_json: &corpus_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&json_run_record(
@@ -2888,6 +3002,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     input_bytes,
                     status,
                     environment_json: &environment_json,
+                    corpus_json: &corpus_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&json_run_record(
@@ -3011,7 +3126,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 "null".to_string()
             };
             results_json.push_str(&format!(
-                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json},"environment":{environment_json}}}"#,
+                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json},"environment":{environment_json},"corpus":{corpus_json}}}"#,
                 res.config.level.unwrap_or(0),
                 res.config.threads,
                 res.config.buf_size,
@@ -3048,7 +3163,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             s
         };
         let out = format!(
-            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{},"environment":{environment_json}}}"#,
+            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{},"environment":{environment_json},"corpus":{corpus_json}}}"#,
             json_string(&run_id),
             direction_str(direction),
             entry_counts.total,
@@ -3110,6 +3225,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 input_bytes,
                 status,
                 environment_json: &environment_json,
+                corpus_json: &corpus_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&csv_run_record(&primary_context, sample, true, index + 1));
@@ -3133,6 +3249,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     input_bytes,
                     status,
                     environment_json: &environment_json,
+                    corpus_json: &corpus_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&csv_run_record(
@@ -3165,6 +3282,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     } else if markdown {
         println!("{}", render_markdown_table(&rows));
+        eprintln!("corpus: {}", corpus_description(&corpus_metadata));
         for row in &rows {
             if let Some(note) = &row.budget_note {
                 eprintln!(
@@ -3174,7 +3292,10 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             }
         }
     } else if html {
-        print!("{}", render_html_report(&rows, &environment, direction));
+        print!(
+            "{}",
+            render_html_report(&rows, &environment, &corpus_metadata, direction)
+        );
         for row in &rows {
             if let Some(note) = &row.budget_note {
                 eprintln!(
@@ -3189,6 +3310,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             direction_str(direction),
             bench.sort
         );
+        println!("corpus: {}", corpus_description(&corpus_metadata));
         if std::io::stdout().is_terminal() {
             println!("{}", render_unicode_table(&rows));
         } else {
@@ -3214,10 +3336,20 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     }
 
-    if keep {
+    if keep || keep_corpus {
         let kept = tmp.path().to_path_buf();
         let _ = tmp.keep();
-        eprintln!("xc: bench archive kept at {}", kept.display());
+        if keep_corpus {
+            let corpus_path = corpus_metadata
+                .profile
+                .as_deref()
+                .map(|profile| kept.join(format!("corpus-{profile}")))
+                .unwrap_or_else(|| kept.clone());
+            eprintln!("xc: generated corpus kept at {}", corpus_path.display());
+        }
+        if keep {
+            eprintln!("xc: bench scratch data kept at {}", kept.display());
+        }
     }
     crate::archive::clear_interrupted();
     let any_skipped = sweep_results.iter().any(|result| {
@@ -3375,7 +3507,8 @@ mod tests {
         mark_pareto_frontier(&mut rows);
         let scratch = tempfile::tempdir().unwrap();
         let environment = crate::environment::Environment::capture(scratch.path());
-        let report = render_html_report(&rows, &environment, BenchDirection::Both);
+        let corpus = crate::corpus::CorpusMetadata::external(&[], 0, 0);
+        let report = render_html_report(&rows, &environment, &corpus, BenchDirection::Both);
 
         assert!(report.starts_with("<!doctype html>"));
         assert!(report.contains("<style>"));

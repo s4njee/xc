@@ -49,6 +49,26 @@ fn run_json(args: &[&str]) -> (Value, String) {
     (summary, stderr)
 }
 
+fn parse_csv_record(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(character) = chars.next() {
+        match character {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields.push(std::mem::take(&mut field)),
+            _ => field.push(character),
+        }
+    }
+    fields.push(field);
+    fields
+}
+
 #[test]
 fn json_is_versioned_ndjson_with_a_header_and_one_object_per_run() {
     let (_dir, input) = input_file();
@@ -223,18 +243,25 @@ fn csv_has_a_versioned_header_and_one_row_per_run() {
     assert_eq!(lines.len(), 4, "{stdout}");
     assert!(lines[0].starts_with("schema_version,record_type,run_id,"));
     assert!(lines[1..].iter().all(|line| line.starts_with("1,run,")));
+    let header = parse_csv_record(lines[0]);
+    let records: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| parse_csv_record(line))
+        .collect();
     assert_eq!(
-        lines[1..]
-            .iter()
-            .filter(|line| line.split(',').nth(11) == Some("true"))
-            .count(),
+        records.iter().filter(|fields| fields[11] == "true").count(),
         1
     );
-    assert!(
-        lines[1..]
-            .iter()
-            .all(|line| { line.split(',').count() == lines[0].split(',').count() })
-    );
+    assert!(records.iter().all(|fields| fields.len() == header.len()));
+    let environment_index = header
+        .iter()
+        .position(|field| field == "environment")
+        .unwrap();
+    let corpus_index = header.iter().position(|field| field == "corpus").unwrap();
+    assert!(records.iter().all(|fields| {
+        serde_json::from_str::<Value>(&fields[environment_index]).is_ok()
+            && serde_json::from_str::<Value>(&fields[corpus_index]).is_ok()
+    }));
 }
 
 #[test]
@@ -481,6 +508,146 @@ fn output_rejects_human_formats_instead_of_ignoring_the_file() {
         "--output requires --format json or --format csv",
     ));
     assert!(!path.exists());
+}
+
+#[test]
+fn built_in_corpus_records_profile_seed_size_files_and_hash() {
+    let (records, stderr) = run_json_records(&[
+        "bench",
+        "--format",
+        "json",
+        "--corpus",
+        "many-small",
+        "--seed",
+        "42",
+        "--corpus-size",
+        "64k",
+        "--corpus-files",
+        "8",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+    ]);
+
+    let corpus = &records[0]["corpus"];
+    assert_eq!(corpus["kind"], "generated");
+    assert_eq!(corpus["profile"], "many-small");
+    assert_eq!(corpus["seed"], 42);
+    assert_eq!(corpus["requested_bytes"], 65_536);
+    assert_eq!(corpus["logical_bytes"], 65_536);
+    assert_eq!(corpus["files"], 8);
+    assert_eq!(corpus["sha256"].as_str().unwrap().len(), 64);
+    assert!(records.iter().all(|record| &record["corpus"] == corpus));
+    assert_eq!(records.last().unwrap()["input_bytes"], 65_536);
+    assert!(stderr.contains("excluded from timing"), "{stderr}");
+    assert!(stderr.find("setup: generating").unwrap() < stderr.find("rep 1/1").unwrap());
+}
+
+#[test]
+fn external_corpus_paths_remain_supported_and_are_identified() {
+    let (_dir, input) = input_file();
+    let (json, _stderr) = run_json(&[
+        "bench",
+        "--format",
+        "json",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        input.to_str().unwrap(),
+    ]);
+
+    assert_eq!(json["corpus"]["kind"], "external");
+    assert!(json["corpus"]["profile"].is_null());
+    assert!(json["corpus"]["seed"].is_null());
+    assert_eq!(
+        json["corpus"]["sources"][0],
+        input.to_string_lossy().as_ref()
+    );
+}
+
+#[test]
+fn keep_corpus_preserves_generated_files_at_the_reported_path() {
+    let output = xc()
+        .args([
+            "bench",
+            "--format",
+            "json",
+            "--corpus",
+            "many-small",
+            "--corpus-size",
+            "8k",
+            "--corpus-files",
+            "4",
+            "--keep-corpus",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let prefix = "xc: generated corpus kept at ";
+    let path = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| panic!("missing kept-corpus path:\n{stderr}"));
+
+    assert!(path.is_dir(), "{}", path.display());
+    assert_eq!(
+        walkdir::WalkDir::new(&path)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .count(),
+        4
+    );
+    let scratch = path.parent().unwrap().to_path_buf();
+    assert!(scratch.starts_with(std::env::temp_dir()));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn large_compressible_profiles_have_meaningful_ratios() {
+    let mut ratios = std::collections::HashMap::new();
+    for profile in ["few-large", "mixed", "incompressible"] {
+        let (json, _stderr) = run_json(&[
+            "bench",
+            "--format",
+            "json",
+            "--corpus",
+            profile,
+            "--seed",
+            "7",
+            "--corpus-size",
+            "256k",
+            "--corpus-files",
+            "8",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+        ]);
+        ratios.insert(profile, json["ratio"].as_f64().unwrap());
+    }
+
+    assert!(ratios["few-large"] > 2.0, "{ratios:?}");
+    assert!(ratios["mixed"] > 1.5, "{ratios:?}");
+    assert!(ratios["incompressible"] < 1.1, "{ratios:?}");
+}
+
+#[test]
+fn corpus_and_external_sources_are_mutually_exclusive() {
+    let (_dir, input) = input_file();
+    xc().args(["bench", "--corpus", "many-small", input.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("cannot be used with"));
 }
 
 #[test]

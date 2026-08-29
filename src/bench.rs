@@ -3,6 +3,7 @@ use crate::error::Error;
 use crate::plan::{Job, Kind, Mode, Sink, SourceMode};
 use crate::stats;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
@@ -547,6 +548,225 @@ fn render_markdown_table(rows: &[ComparisonRow]) -> String {
     output
 }
 
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_html_report(
+    rows: &[ComparisonRow],
+    environment: &crate::environment::Environment,
+    direction: BenchDirection,
+) -> String {
+    const WIDTH: f64 = 920.0;
+    const HEIGHT: f64 = 520.0;
+    const LEFT: f64 = 82.0;
+    const RIGHT: f64 = 30.0;
+    const TOP: f64 = 34.0;
+    const BOTTOM: f64 = 68.0;
+    const COLORS: [&str; 8] = [
+        "#2563eb", "#dc2626", "#059669", "#7c3aed", "#d97706", "#0891b2", "#db2777", "#4b5563",
+    ];
+
+    let plot_width = WIDTH - LEFT - RIGHT;
+    let plot_height = HEIGHT - TOP - BOTTOM;
+    let max_speed = rows
+        .iter()
+        .map(ComparisonRow::tradeoff_speed)
+        .fold(0.0_f64, f64::max)
+        .max(1.0)
+        * 1.1;
+    let max_ratio = rows
+        .iter()
+        .map(|row| row.metrics.ratio)
+        .fold(0.0_f64, f64::max)
+        .max(1.0)
+        * 1.1;
+    let x = |speed: f64| LEFT + speed.max(0.0) / max_speed * plot_width;
+    let y = |ratio: f64| TOP + plot_height - ratio.max(0.0) / max_ratio * plot_height;
+
+    let mut output = String::from(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>xc benchmark report</title>\n<style>\n:root{color-scheme:light dark;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}body{max-width:1180px;margin:0 auto;padding:2rem;background:#f8fafc;color:#0f172a}h1,h2{letter-spacing:-.02em}.card{background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:1rem 1.25rem;margin:1rem 0;box-shadow:0 1px 2px #0001}.plot{width:100%;height:auto}.grid{stroke:#cbd5e1;stroke-width:1}.axis{stroke:#334155;stroke-width:1.5}.tick,.label{fill:#334155;font-size:12px}.point{stroke:#fff;stroke-width:2}.series{fill:none;stroke-width:2;opacity:.75}.pareto{fill:none;stroke:#111827;stroke-width:3;stroke-dasharray:8 5}.legend{display:flex;flex-wrap:wrap;gap:1rem}.swatch{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;margin-right:.35rem}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:.45rem .55rem;border-bottom:1px solid #e2e8f0}th{background:#f1f5f9}.frontier{font-weight:700}dl{display:grid;grid-template-columns:minmax(12rem,auto) 1fr;gap:.35rem 1rem}dt{font-weight:650}dd{margin:0;overflow-wrap:anywhere}@media(prefers-color-scheme:dark){body{background:#0f172a;color:#e2e8f0}.card{background:#111827;border-color:#334155}.grid{stroke:#334155}.axis{stroke:#cbd5e1}.tick,.label{fill:#cbd5e1}.pareto{stroke:#f8fafc}th{background:#1e293b}th,td{border-color:#334155}}\n</style></head><body>\n<h1>xc benchmark report</h1>\n",
+    );
+    output.push_str(&format!(
+        "<p>Direction: <strong>{}</strong>. Median values; ★ marks the Pareto frontier.</p>\n",
+        direction_str(direction)
+    ));
+    output.push_str("<section class=\"card\"><h2>Ratio vs throughput</h2>\n");
+    output.push_str(&format!(
+        "<svg class=\"plot\" viewBox=\"0 0 {WIDTH:.0} {HEIGHT:.0}\" role=\"img\" aria-labelledby=\"plot-title plot-desc\"><title id=\"plot-title\">Compression ratio versus throughput</title><desc id=\"plot-desc\">One series per codec. Dashed line connects Pareto-frontier configurations.</desc>\n"
+    ));
+    for tick in 0..=5 {
+        let fraction = tick as f64 / 5.0;
+        let tick_x = LEFT + fraction * plot_width;
+        let tick_y = TOP + plot_height - fraction * plot_height;
+        output.push_str(&format!(
+            "<line class=\"grid\" x1=\"{tick_x:.1}\" y1=\"{TOP:.1}\" x2=\"{tick_x:.1}\" y2=\"{:.1}\"/><text class=\"tick\" x=\"{tick_x:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{:.1}</text>\n",
+            TOP + plot_height,
+            TOP + plot_height + 22.0,
+            max_speed * fraction
+        ));
+        output.push_str(&format!(
+            "<line class=\"grid\" x1=\"{LEFT:.1}\" y1=\"{tick_y:.1}\" x2=\"{:.1}\" y2=\"{tick_y:.1}\"/><text class=\"tick\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{:.2}</text>\n",
+            LEFT + plot_width,
+            LEFT - 10.0,
+            tick_y + 4.0,
+            max_ratio * fraction
+        ));
+    }
+    output.push_str(&format!(
+        "<line class=\"axis\" x1=\"{LEFT:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/><line class=\"axis\" x1=\"{LEFT:.1}\" y1=\"{TOP:.1}\" x2=\"{LEFT:.1}\" y2=\"{:.1}\"/>\n",
+        TOP + plot_height,
+        LEFT + plot_width,
+        TOP + plot_height,
+        TOP + plot_height
+    ));
+    let speed_label = if direction == BenchDirection::Decompress {
+        "Decompression throughput (MiB/s)"
+    } else {
+        "Compression throughput (MiB/s)"
+    };
+    output.push_str(&format!(
+        "<text class=\"label\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{speed_label}</text><text class=\"label\" transform=\"translate(18 {:.1}) rotate(-90)\" text-anchor=\"middle\">Compression ratio (logical/archive)</text>\n",
+        LEFT + plot_width / 2.0,
+        HEIGHT - 12.0,
+        TOP + plot_height / 2.0
+    ));
+
+    let mut series: BTreeMap<&str, Vec<&ComparisonRow>> = BTreeMap::new();
+    for row in rows {
+        series.entry(&row.codec).or_default().push(row);
+    }
+    for (series_index, (codec, codec_rows)) in series.iter_mut().enumerate() {
+        codec_rows.sort_by(|left, right| left.tradeoff_speed().total_cmp(&right.tradeoff_speed()));
+        let color = COLORS[series_index % COLORS.len()];
+        let points = codec_rows
+            .iter()
+            .map(|row| format!("{:.1},{:.1}", x(row.tradeoff_speed()), y(row.metrics.ratio)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        output.push_str(&format!(
+            "<polyline class=\"series\" data-series=\"{}\" stroke=\"{color}\" points=\"{points}\"/>\n",
+            html_escape(codec)
+        ));
+        for row in codec_rows {
+            let point_x = x(row.tradeoff_speed());
+            let point_y = y(row.metrics.ratio);
+            let level = if row.level < 0 {
+                row.level.to_string()
+            } else {
+                format!("-{}", row.level)
+            };
+            let label = format!("{level} T{}", row.threads);
+            let tooltip = format!(
+                "{} {}: ratio {}, speed {:.1} MiB/s{}",
+                row.codec,
+                label,
+                stats::fmt_ratio(row.metrics.ratio),
+                row.tradeoff_speed(),
+                if row.frontier {
+                    ", Pareto frontier"
+                } else {
+                    ""
+                }
+            );
+            output.push_str(&format!(
+                "<g data-codec=\"{}\" data-level=\"{}\" data-pareto=\"{}\"><circle class=\"point\" cx=\"{point_x:.1}\" cy=\"{point_y:.1}\" r=\"6\" fill=\"{color}\"><title>{}</title></circle><text class=\"tick\" x=\"{:.1}\" y=\"{:.1}\">{}</text></g>\n",
+                html_escape(&row.codec),
+                row.level,
+                row.frontier,
+                html_escape(&tooltip),
+                point_x + 8.0,
+                point_y - 8.0,
+                html_escape(&label)
+            ));
+        }
+    }
+    let mut frontier: Vec<&ComparisonRow> = rows.iter().filter(|row| row.frontier).collect();
+    frontier.sort_by(|left, right| left.tradeoff_speed().total_cmp(&right.tradeoff_speed()));
+    let frontier_points = frontier
+        .iter()
+        .map(|row| format!("{:.1},{:.1}", x(row.tradeoff_speed()), y(row.metrics.ratio)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    output.push_str(&format!(
+        "<polyline class=\"pareto\" data-pareto-frontier=\"true\" points=\"{frontier_points}\"/>\n</svg>\n<div class=\"legend\">"
+    ));
+    for (series_index, codec) in series.keys().enumerate() {
+        let color = COLORS[series_index % COLORS.len()];
+        output.push_str(&format!(
+            "<span><i class=\"swatch\" style=\"background:{color}\"></i>{}</span>",
+            html_escape(codec)
+        ));
+    }
+    output.push_str("<span>— — Pareto frontier</span></div></section>\n");
+
+    output.push_str("<section class=\"card\"><h2>Results</h2><table><thead><tr>");
+    for header in COMPARISON_HEADERS {
+        output.push_str(&format!("<th>{}</th>", html_escape(header)));
+    }
+    output.push_str("</tr></thead><tbody>");
+    for row in rows {
+        output.push_str(if row.frontier {
+            "<tr class=\"frontier\">"
+        } else {
+            "<tr>"
+        });
+        for cell in comparison_cells(row, true) {
+            output.push_str(&format!("<td>{}</td>", html_escape(&cell)));
+        }
+        output.push_str("</tr>");
+    }
+    output.push_str("</tbody></table></section>\n");
+
+    let power = environment.power_source.as_deref().unwrap_or("unavailable");
+    let codec_versions = &environment.codec_versions;
+    let environment_rows = [
+        (
+            "Captured (Unix ms)",
+            environment.captured_unix_ms.to_string(),
+        ),
+        ("CPU", environment.cpu_model.clone()),
+        (
+            "Cores",
+            format!(
+                "{} physical / {} logical",
+                environment.physical_cores, environment.logical_cores
+            ),
+        ),
+        ("RAM", stats::fmt_bytes(environment.ram_bytes)),
+        ("OS", environment.os_version.clone()),
+        ("Architecture", environment.architecture.clone()),
+        ("Scratch filesystem", environment.filesystem_type.clone()),
+        ("Power", power.to_string()),
+        (
+            "xc",
+            format!(
+                "{} (git {}, {} profile)",
+                environment.xc_version, environment.git_sha, environment.build_profile
+            ),
+        ),
+        ("zstd", codec_versions.zstd.clone()),
+        ("xz/liblzma", codec_versions.xz.clone()),
+        ("gzip", codec_versions.gzip.clone()),
+        ("7z", codec_versions.seven_z.clone()),
+    ];
+    output.push_str("<section class=\"card\"><h2>Environment</h2><dl>");
+    for (label, value) in environment_rows {
+        output.push_str(&format!(
+            "<dt>{}</dt><dd>{}</dd>",
+            html_escape(label),
+            html_escape(&value)
+        ));
+    }
+    output.push_str("</dl></section>\n</body></html>\n");
+    output
+}
+
 fn sample_array_json(samples: &[Sample], warmups: &[Sample]) -> String {
     let mut out = String::from("[");
     for (warmup, values) in [(false, samples), (true, warmups)] {
@@ -1047,6 +1267,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let json = format == BenchFormat::Json;
     let csv = format == BenchFormat::Csv;
     let markdown = format == BenchFormat::Markdown;
+    let html = format == BenchFormat::Html;
     let output_path = bench.output.clone();
     let run_id = new_run_id();
     let direction = bench.direction;
@@ -1056,7 +1277,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
-    let want_stats = bench.stats.is_some() || markdown;
+    let want_stats = bench.stats.is_some() || markdown || html;
     let want_phases = bench.stats.as_deref() == Some("phases");
     let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
@@ -1795,7 +2016,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         if skipped_any {
             eprintln!("xc: bench completed with skipped entries");
         }
-    } else if markdown {
+    } else if markdown || html {
         let combined_rss: Vec<u64> = samples
             .iter()
             .chain(&decompression_samples)
@@ -1836,7 +2057,11 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             baseline: None,
         }];
         mark_pareto_frontier(&mut rows);
-        println!("{}", render_markdown_table(&rows));
+        if html {
+            print!("{}", render_html_report(&rows, &environment, direction));
+        } else {
+            println!("{}", render_markdown_table(&rows));
+        }
         if budget_truncated && let Some(note) = budget_truncated_note {
             eprintln!("note: {note}");
         }
@@ -2080,6 +2305,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let json = format == BenchFormat::Json;
     let csv = format == BenchFormat::Csv;
     let markdown = format == BenchFormat::Markdown;
+    let html = format == BenchFormat::Html;
     let output_path = bench.output.clone();
     let run_id = new_run_id();
     let direction = bench.direction;
@@ -2089,8 +2315,11 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
-    let want_stats =
-        bench.stats.is_some() || matches!(format, BenchFormat::Table | BenchFormat::Markdown);
+    let want_stats = bench.stats.is_some()
+        || matches!(
+            format,
+            BenchFormat::Table | BenchFormat::Markdown | BenchFormat::Html
+        );
     let want_phases = bench.stats.as_deref() == Some("phases");
     let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
@@ -2944,6 +3173,16 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 );
             }
         }
+    } else if html {
+        print!("{}", render_html_report(&rows, &environment, direction));
+        for row in &rows {
+            if let Some(note) = &row.budget_note {
+                eprintln!(
+                    "note {} -{} -T{}: {note}",
+                    row.codec, row.level, row.threads
+                );
+            }
+        }
     } else {
         println!(
             "sweep results (direction {}, sorted by {:?}, median headline):",
@@ -3124,5 +3363,31 @@ mod tests {
         assert!(plain.contains("* = Pareto frontier"));
         assert!(unicode.contains('┌'), "{unicode}");
         assert!(unicode.contains('★'), "{unicode}");
+    }
+
+    #[test]
+    fn html_report_is_self_contained_and_draws_series_and_frontier() {
+        let mut rows = vec![
+            comparison_fixture("zstd", 1, 2.0, 100.0, 200),
+            comparison_fixture("zstd", 9, 3.0, 70.0, 240),
+            comparison_fixture("xz", 6, 2.5, 60.0, 220),
+        ];
+        mark_pareto_frontier(&mut rows);
+        let scratch = tempfile::tempdir().unwrap();
+        let environment = crate::environment::Environment::capture(scratch.path());
+        let report = render_html_report(&rows, &environment, BenchDirection::Both);
+
+        assert!(report.starts_with("<!doctype html>"));
+        assert!(report.contains("<style>"));
+        assert!(report.contains("<svg"));
+        assert!(report.contains("data-series=\"zstd\""), "{report}");
+        assert!(report.contains("data-series=\"xz\""), "{report}");
+        assert!(report.contains("data-level=\"9\""), "{report}");
+        assert!(report.contains("data-pareto-frontier=\"true\""));
+        assert!(report.contains("<h2>Environment</h2>"));
+        assert!(!report.contains("http://"));
+        assert!(!report.contains("https://"));
+        assert!(!report.contains("<script"));
+        assert!(!report.contains(" src="));
     }
 }

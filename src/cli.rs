@@ -320,6 +320,7 @@ pub enum BenchFormat {
     Json,
     Csv,
     Markdown,
+    Html,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

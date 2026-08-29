@@ -231,6 +231,15 @@ improvement. Interactive terminals get a box-drawn table; redirects and pipes
 receive plain ASCII. `--format markdown` emits the same comparison as a
 copy-paste-ready Markdown table.
 
+`--format html` writes a complete report to stdout. The report embeds its CSS
+and ratio-vs-throughput SVG, groups points into one series per codec, labels
+every point by level, draws the same Pareto frontier as the table, and includes
+the captured environment. It contains no remote assets or network requests:
+
+```bash
+xc bench --format html --direction both --levels 1,3,9,19 folder > report.html
+```
+
 `--sink null` discards archive data while retaining its final byte count and a
 CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
 the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.

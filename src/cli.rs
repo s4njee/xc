@@ -240,6 +240,10 @@ pub struct BenchCli {
     #[arg(long, value_enum, default_value_t = BenchFormat::Table)]
     pub format: BenchFormat,
 
+    /// Sort comparison rows by compression ratio, speed, or peak RSS
+    #[arg(long, value_enum, default_value_t = BenchSort::Speed)]
+    pub sort: BenchSort,
+
     /// Append results to a file instead of writing them to stdout
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
@@ -315,6 +319,14 @@ pub enum BenchFormat {
     Table,
     Json,
     Csv,
+    Markdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BenchSort {
+    Ratio,
+    Speed,
+    Rss,
 }
 
 impl BenchCli {

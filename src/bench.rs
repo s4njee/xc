@@ -1,11 +1,11 @@
-use crate::cli::{BenchCli, BenchDirection, BenchFormat};
+use crate::cli::{BenchCli, BenchDirection, BenchFormat, BenchSort};
 use crate::error::Error;
 use crate::plan::{Job, Kind, Mode, Sink, SourceMode};
 use crate::stats;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +60,7 @@ fn effective_format(bench: &BenchCli) -> Result<BenchFormat, Error> {
     } else {
         bench.format
     };
-    if bench.output.is_some() && format == BenchFormat::Table {
+    if bench.output.is_some() && !matches!(format, BenchFormat::Json | BenchFormat::Csv) {
         return Err(Error::usage(
             "--output requires --format json or --format csv",
         ));
@@ -273,6 +273,276 @@ fn csv_run_record(
             .unwrap_or_default(),
         context.status
     )
+}
+
+#[derive(Debug, Clone)]
+struct ComparisonMetrics {
+    ratio: f64,
+    compress_mib: f64,
+    decompress_mib: f64,
+    peak_rss: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ComparisonRow {
+    codec: String,
+    level: i32,
+    threads: u32,
+    buf_size: usize,
+    sink: String,
+    source_mode: String,
+    metrics: ComparisonMetrics,
+    status: String,
+    budget_note: Option<String>,
+    frontier: bool,
+    baseline: Option<ComparisonMetrics>,
+}
+
+impl ComparisonRow {
+    fn tradeoff_speed(&self) -> f64 {
+        if self.metrics.compress_mib > 0.0 {
+            self.metrics.compress_mib
+        } else {
+            self.metrics.decompress_mib
+        }
+    }
+}
+
+fn mark_pareto_frontier(rows: &mut [ComparisonRow]) {
+    for index in 0..rows.len() {
+        let ratio = rows[index].metrics.ratio;
+        let speed = rows[index].tradeoff_speed();
+        rows[index].frontier = !rows.iter().enumerate().any(|(other_index, other)| {
+            if other_index == index {
+                return false;
+            }
+            let other_ratio = other.metrics.ratio;
+            let other_speed = other.tradeoff_speed();
+            other_ratio >= ratio
+                && other_speed >= speed
+                && (other_ratio > ratio || other_speed > speed)
+        });
+    }
+}
+
+fn sort_comparison_rows(rows: &mut [ComparisonRow], sort: BenchSort) {
+    rows.sort_by(|left, right| {
+        let metric_order = match sort {
+            BenchSort::Ratio => right.metrics.ratio.total_cmp(&left.metrics.ratio),
+            BenchSort::Speed => right.tradeoff_speed().total_cmp(&left.tradeoff_speed()),
+            BenchSort::Rss => left.metrics.peak_rss.cmp(&right.metrics.peak_rss),
+        };
+        metric_order
+            .then_with(|| left.codec.cmp(&right.codec))
+            .then_with(|| left.level.cmp(&right.level))
+            .then_with(|| left.threads.cmp(&right.threads))
+            .then_with(|| left.buf_size.cmp(&right.buf_size))
+    });
+}
+
+fn delta_suffix(value: f64, baseline: Option<f64>) -> String {
+    let Some(baseline) = baseline else {
+        return String::new();
+    };
+    if baseline == 0.0 || !baseline.is_finite() || !value.is_finite() {
+        return String::new();
+    }
+    format!(" ({:+.1}%)", (value / baseline - 1.0) * 100.0)
+}
+
+fn comparison_cells(row: &ComparisonRow, unicode: bool) -> Vec<String> {
+    let baseline = row.baseline.as_ref();
+    let ratio = if row.metrics.ratio > 0.0 {
+        format!(
+            "{}{}",
+            stats::fmt_ratio(row.metrics.ratio),
+            delta_suffix(row.metrics.ratio, baseline.map(|value| value.ratio))
+        )
+    } else {
+        "-".to_string()
+    };
+    let speed = |value: f64, baseline: Option<f64>| {
+        if value > 0.0 {
+            format!("{value:.1}{}", delta_suffix(value, baseline))
+        } else {
+            "-".to_string()
+        }
+    };
+    let rss = if row.metrics.peak_rss > 0 {
+        format!(
+            "{}{}",
+            stats::fmt_bytes(row.metrics.peak_rss),
+            delta_suffix(
+                row.metrics.peak_rss as f64,
+                baseline.map(|value| value.peak_rss as f64)
+            )
+        )
+    } else {
+        "-".to_string()
+    };
+    vec![
+        if row.frontier {
+            if unicode { "★" } else { "*" }.to_string()
+        } else {
+            String::new()
+        },
+        row.codec.clone(),
+        row.level.to_string(),
+        row.threads.to_string(),
+        stats::fmt_bytes(row.buf_size as u64),
+        row.sink.clone(),
+        row.source_mode.clone(),
+        ratio,
+        speed(
+            row.metrics.compress_mib,
+            baseline.map(|value| value.compress_mib),
+        ),
+        speed(
+            row.metrics.decompress_mib,
+            baseline.map(|value| value.decompress_mib),
+        ),
+        rss,
+        row.status.clone(),
+    ]
+}
+
+const COMPARISON_HEADERS: [&str; 12] = [
+    "frontier",
+    "codec",
+    "level",
+    "threads",
+    "buf size",
+    "sink",
+    "source mode",
+    "ratio",
+    "compress MiB/s",
+    "decompress MiB/s",
+    "peak RSS",
+    "status",
+];
+
+fn render_plain_table(rows: &[ComparisonRow]) -> String {
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| comparison_cells(row, false))
+        .collect();
+    let widths: Vec<usize> = COMPARISON_HEADERS
+        .iter()
+        .enumerate()
+        .map(|(column, header)| {
+            cells
+                .iter()
+                .map(|row| row[column].len())
+                .max()
+                .unwrap_or(0)
+                .max(header.len())
+        })
+        .collect();
+    let render_row = |row: &[String]| {
+        row.iter()
+            .enumerate()
+            .map(|(column, value)| format!("{value:<width$}", width = widths[column]))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let header: Vec<String> = COMPARISON_HEADERS
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
+    let mut output = render_row(&header);
+    output.push('\n');
+    output.push_str(
+        &widths
+            .iter()
+            .map(|width| "-".repeat(*width))
+            .collect::<Vec<_>>()
+            .join("-+-"),
+    );
+    for row in &cells {
+        output.push('\n');
+        output.push_str(&render_row(row));
+    }
+    output.push_str("\n* = Pareto frontier (not beaten on both ratio and speed)");
+    output
+}
+
+fn render_unicode_table(rows: &[ComparisonRow]) -> String {
+    let cells: Vec<Vec<String>> = rows.iter().map(|row| comparison_cells(row, true)).collect();
+    let widths: Vec<usize> = COMPARISON_HEADERS
+        .iter()
+        .enumerate()
+        .map(|(column, header)| {
+            cells
+                .iter()
+                .map(|row| row[column].chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(header.chars().count())
+        })
+        .collect();
+    let border = |left: char, middle: char, right: char| {
+        let body = widths
+            .iter()
+            .map(|width| "─".repeat(*width + 2))
+            .collect::<Vec<_>>()
+            .join(&middle.to_string());
+        format!("{left}{body}{right}")
+    };
+    let render_row = |row: &[String]| {
+        let body = row
+            .iter()
+            .enumerate()
+            .map(|(column, value)| {
+                let padding = widths[column].saturating_sub(value.chars().count());
+                format!(" {value}{} ", " ".repeat(padding))
+            })
+            .collect::<Vec<_>>()
+            .join("│");
+        format!("│{body}│")
+    };
+    let header: Vec<String> = COMPARISON_HEADERS
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
+    let mut output = border('┌', '┬', '┐');
+    output.push('\n');
+    output.push_str(&render_row(&header));
+    output.push('\n');
+    output.push_str(&border('├', '┼', '┤'));
+    for row in &cells {
+        output.push('\n');
+        output.push_str(&render_row(row));
+    }
+    output.push('\n');
+    output.push_str(&border('└', '┴', '┘'));
+    output.push_str("\n★ = Pareto frontier (not beaten on both ratio and speed)");
+    output
+}
+
+fn markdown_escape(value: &str) -> String {
+    value.replace('|', "\\|").replace('\n', " ")
+}
+
+fn render_markdown_table(rows: &[ComparisonRow]) -> String {
+    let mut output = format!("| {} |\n", COMPARISON_HEADERS.join(" | "));
+    output.push_str(&format!(
+        "|{}|",
+        COMPARISON_HEADERS.map(|_| "---").join("|")
+    ));
+    for row in rows {
+        let cells = comparison_cells(row, false);
+        output.push('\n');
+        output.push_str("| ");
+        output.push_str(
+            &cells
+                .iter()
+                .map(|cell| markdown_escape(cell))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+        output.push_str(" |");
+    }
+    output
 }
 
 fn sample_array_json(samples: &[Sample], warmups: &[Sample]) -> String {
@@ -774,6 +1044,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let format = effective_format(&bench)?;
     let json = format == BenchFormat::Json;
     let csv = format == BenchFormat::Csv;
+    let markdown = format == BenchFormat::Markdown;
     let output_path = bench.output.clone();
     let run_id = new_run_id();
     let direction = bench.direction;
@@ -783,7 +1054,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
-    let want_stats = bench.stats.is_some();
+    let want_stats = bench.stats.is_some() || markdown;
     let want_phases = bench.stats.as_deref() == Some("phases");
     let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
@@ -1516,6 +1787,54 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         if skipped_any {
             eprintln!("xc: bench completed with skipped entries");
         }
+    } else if markdown {
+        let combined_rss: Vec<u64> = samples
+            .iter()
+            .chain(&decompression_samples)
+            .map(|sample| sample.peak_rss)
+            .collect();
+        let mut rows = vec![ComparisonRow {
+            codec: codec_label(&job).to_string(),
+            level: job.level,
+            threads: job.threads_requested,
+            buf_size: job.buf_size,
+            sink: job.sink.as_str().to_string(),
+            source_mode: job.source_mode.as_str().to_string(),
+            metrics: ComparisonMetrics {
+                ratio: ratio_median,
+                compress_mib: if direction == BenchDirection::Decompress {
+                    0.0
+                } else {
+                    read_sum.map(|summary| summary.median).unwrap_or(0.0)
+                },
+                decompress_mib: if direction == BenchDirection::Decompress {
+                    read_sum.map(|summary| summary.median).unwrap_or(0.0)
+                } else {
+                    decompression_speed_sum
+                        .map(|summary| summary.median)
+                        .unwrap_or(0.0)
+                },
+                peak_rss: stats::summary_u64(&combined_rss)
+                    .map(|summary| summary.median)
+                    .unwrap_or(0),
+            },
+            status: verification
+                .as_ref()
+                .map(Verification::status)
+                .unwrap_or("-")
+                .to_string(),
+            budget_note: budget_truncated_note.clone(),
+            frontier: false,
+            baseline: None,
+        }];
+        mark_pareto_frontier(&mut rows);
+        println!("{}", render_markdown_table(&rows));
+        if budget_truncated && let Some(note) = budget_truncated_note {
+            eprintln!("note: {note}");
+        }
+        if was_interrupted_final {
+            eprintln!("note: interrupted — partial results written");
+        }
     } else {
         // Human-readable to stdout
         let mib_in = input_bytes as f64 / (1024.0 * 1024.0);
@@ -1752,6 +2071,7 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let format = effective_format(&bench)?;
     let json = format == BenchFormat::Json;
     let csv = format == BenchFormat::Csv;
+    let markdown = format == BenchFormat::Markdown;
     let output_path = bench.output.clone();
     let run_id = new_run_id();
     let direction = bench.direction;
@@ -1761,7 +2081,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ));
     }
     let keep = bench.keep;
-    let want_stats = bench.stats.is_some();
+    let want_stats =
+        bench.stats.is_some() || matches!(format, BenchFormat::Table | BenchFormat::Markdown);
     let want_phases = bench.stats.as_deref() == Some("phases");
     let sources_for_size = bench.sources.clone();
     let reps_requested = bench.reps;
@@ -2200,43 +2521,25 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         eprintln!("xc: bench sweep interrupted — printing results collected so far");
     }
 
-    // Prepare output per config summaries
-    // Compute per-config summaries for human table
-    struct Row {
-        codec: String,
-        level: u32,
-        threads: u32,
-        buf_size: usize,
-        sink: String,
-        source_mode: String,
-        wall_median: Duration,
-        wall_min: Duration,
-        wall_max: Duration,
-        wall_spread: Duration,
-        ratio_median: f64,
-        read_median: f64,
-        write_median: f64,
-        decompress_median: f64,
-        rss_median: u64,
-        status: String,
-        budget_note: Option<String>,
-    }
-    let mut rows: Vec<Row> = Vec::new();
+    // Prepare sorted comparison rows. Higher ratio and higher throughput are
+    // better; peak RSS sorts in the opposite direction.
+    let mut rows: Vec<ComparisonRow> = Vec::new();
     for res in &sweep_results {
-        let walls: Vec<Duration> = res.samples.iter().map(|s| s.wall).collect();
         let ratios: Vec<f64> = res.samples.iter().map(|s| s.ratio).collect();
         let reads: Vec<f64> = res.samples.iter().map(|s| s.read_mib).collect();
-        let writes: Vec<f64> = res.samples.iter().map(|s| s.write_mib).collect();
-        let rsss: Vec<u64> = res.samples.iter().map(|s| s.peak_rss).collect();
+        let rsss: Vec<u64> = res
+            .samples
+            .iter()
+            .chain(&res.decompression_samples)
+            .map(|s| s.peak_rss)
+            .collect();
         let decompress_speeds: Vec<f64> = res
             .decompression_samples
             .iter()
             .map(|sample| sample.read_mib)
             .collect();
-        let wall_sum = stats::summary_duration(&walls);
         let ratio_sum = stats::summary_f64(&ratios);
         let read_sum = stats::summary_f64(&reads);
-        let write_sum = stats::summary_f64(&writes);
         let rss_sum = stats::summary_u64(&rsss);
         let codec_str = match res.config.codec {
             crate::cli::CodecFlag::Zstd => "zstd",
@@ -2245,32 +2548,42 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             crate::cli::CodecFlag::SevenZ => "7z",
             crate::cli::CodecFlag::Tar => "tar",
         };
-        rows.push(Row {
+        let primary_speed = read_sum.map(|summary| summary.median).unwrap_or(0.0);
+        rows.push(ComparisonRow {
             codec: codec_str.to_string(),
-            level: res.config.level.unwrap_or(3),
+            level: res.job.level,
             threads: res.config.threads,
             buf_size: res.config.buf_size,
             sink: res.job.sink.as_str().to_string(),
             source_mode: res.job.source_mode.as_str().to_string(),
-            wall_median: wall_sum.map(|s| s.median).unwrap_or(Duration::ZERO),
-            wall_min: wall_sum.map(|s| s.min).unwrap_or(Duration::ZERO),
-            wall_max: wall_sum.map(|s| s.max).unwrap_or(Duration::ZERO),
-            wall_spread: wall_sum.map(|s| s.spread).unwrap_or(Duration::ZERO),
-            ratio_median: ratio_sum.map(|s| s.median).unwrap_or(0.0),
-            read_median: read_sum.map(|s| s.median).unwrap_or(0.0),
-            write_median: write_sum.map(|s| s.median).unwrap_or(0.0),
-            decompress_median: stats::summary_f64(&decompress_speeds)
-                .map(|summary| summary.median)
-                .unwrap_or(0.0),
-            rss_median: rss_sum.map(|s| s.median).unwrap_or(0),
+            metrics: ComparisonMetrics {
+                ratio: ratio_sum.map(|summary| summary.median).unwrap_or(0.0),
+                compress_mib: if direction == BenchDirection::Decompress {
+                    0.0
+                } else {
+                    primary_speed
+                },
+                decompress_mib: if direction == BenchDirection::Decompress {
+                    primary_speed
+                } else {
+                    stats::summary_f64(&decompress_speeds)
+                        .map(|summary| summary.median)
+                        .unwrap_or(0.0)
+                },
+                peak_rss: rss_sum.map(|summary| summary.median).unwrap_or(0),
+            },
             status: res
                 .verification
                 .as_ref()
                 .map(|verification| verification.status().to_string())
                 .unwrap_or_else(|| "-".to_string()),
             budget_note: res.budget_note.clone(),
+            frontier: false,
+            baseline: None,
         });
     }
+    mark_pareto_frontier(&mut rows);
+    sort_comparison_rows(&mut rows, bench.sort);
 
     if json {
         let primary_direction = if direction == BenchDirection::Decompress {
@@ -2606,38 +2919,33 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 eprintln!("note {}: {note}", result.config.label);
             }
         }
+    } else if markdown {
+        println!("{}", render_markdown_table(&rows));
+        for row in &rows {
+            if let Some(note) = &row.budget_note {
+                eprintln!(
+                    "note {} -{} -T{}: {note}",
+                    row.codec, row.level, row.threads
+                );
+            }
+        }
     } else {
-        // Human table (B23: buf_size recorded in every row)
         println!(
-            "sweep results (direction {}, interleaved, median headline):",
-            direction_str(direction)
+            "sweep results (direction {}, sorted by {:?}, median headline):",
+            direction_str(direction),
+            bench.sort
         );
-        println!(
-            "| codec | level | threads | buf_size | sink | source_mode | wall_median | wall_min | wall_max | spread | ratio | read MiB/s | write MiB/s | decompress MiB/s | rss | status |"
-        );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
-        for r in &rows {
-            println!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {} | {} |",
-                r.codec,
-                r.level,
-                r.threads,
-                crate::stats::fmt_bytes(r.buf_size as u64),
-                r.sink,
-                r.source_mode,
-                stats::fmt_duration(r.wall_median).trim(),
-                stats::fmt_duration(r.wall_min).trim(),
-                stats::fmt_duration(r.wall_max).trim(),
-                stats::fmt_duration(r.wall_spread).trim(),
-                stats::fmt_ratio(r.ratio_median),
-                r.read_median,
-                r.write_median,
-                r.decompress_median,
-                stats::fmt_bytes(r.rss_median),
-                r.status
-            );
-            if let Some(note) = &r.budget_note {
-                println!("| | | | | | | | | | | | | | | note: {note} | |");
+        if std::io::stdout().is_terminal() {
+            println!("{}", render_unicode_table(&rows));
+        } else {
+            println!("{}", render_plain_table(&rows));
+        }
+        for row in &rows {
+            if let Some(note) = &row.budget_note {
+                println!(
+                    "note {} -{} -T{}: {note}",
+                    row.codec, row.level, row.threads
+                );
             }
         }
         if !skipped.is_empty() {
@@ -2686,10 +2994,120 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 mod tests {
     use super::*;
 
+    fn comparison_fixture(
+        codec: &str,
+        level: i32,
+        ratio: f64,
+        speed: f64,
+        rss: u64,
+    ) -> ComparisonRow {
+        ComparisonRow {
+            codec: codec.to_string(),
+            level,
+            threads: 1,
+            buf_size: 1024 * 1024,
+            sink: "file".to_string(),
+            source_mode: "warm".to_string(),
+            metrics: ComparisonMetrics {
+                ratio,
+                compress_mib: speed,
+                decompress_mib: speed * 2.0,
+                peak_rss: rss,
+            },
+            status: "VALID".to_string(),
+            budget_note: None,
+            frontier: false,
+            baseline: None,
+        }
+    }
+
     #[test]
     fn differing_round_trip_hashes_are_invalid() {
         let verification = verification_from_hashes("source".into(), "decoded".into());
         assert!(!verification.valid);
         assert_eq!(verification.status(), "INVALID");
+    }
+
+    #[test]
+    fn pareto_frontier_excludes_rows_beaten_on_ratio_and_speed() {
+        let mut rows = vec![
+            comparison_fixture("fast", 1, 2.0, 100.0, 100),
+            comparison_fixture("compact", 9, 3.0, 70.0, 120),
+            comparison_fixture("dominated", 3, 1.5, 60.0, 90),
+        ];
+
+        mark_pareto_frontier(&mut rows);
+
+        assert!(rows[0].frontier);
+        assert!(rows[1].frontier);
+        assert!(!rows[2].frontier);
+    }
+
+    #[test]
+    fn comparison_sort_uses_the_requested_metric_direction() {
+        let fixtures = vec![
+            comparison_fixture("a", 1, 2.0, 100.0, 300),
+            comparison_fixture("b", 2, 3.0, 70.0, 100),
+            comparison_fixture("c", 3, 1.5, 120.0, 200),
+        ];
+
+        let mut by_ratio = fixtures.clone();
+        sort_comparison_rows(&mut by_ratio, BenchSort::Ratio);
+        assert_eq!(
+            by_ratio
+                .iter()
+                .map(|row| row.codec.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+
+        let mut by_speed = fixtures.clone();
+        sort_comparison_rows(&mut by_speed, BenchSort::Speed);
+        assert_eq!(
+            by_speed
+                .iter()
+                .map(|row| row.codec.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+
+        let mut by_rss = fixtures;
+        sort_comparison_rows(&mut by_rss, BenchSort::Rss);
+        assert_eq!(
+            by_rss
+                .iter()
+                .map(|row| row.codec.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+    }
+
+    #[test]
+    fn comparison_renderer_shows_baseline_percent_deltas() {
+        let mut row = comparison_fixture("zstd", 3, 2.0, 100.0, 200);
+        row.baseline = Some(ComparisonMetrics {
+            ratio: 1.0,
+            compress_mib: 80.0,
+            decompress_mib: 250.0,
+            peak_rss: 250,
+        });
+        let rendered = render_plain_table(&[row]);
+
+        assert!(rendered.contains("2.000 (+100.0%)"), "{rendered}");
+        assert!(rendered.contains("100.0 (+25.0%)"), "{rendered}");
+        assert!(rendered.contains("200.0 (-20.0%)"), "{rendered}");
+    }
+
+    #[test]
+    fn non_tty_table_is_ascii_and_tty_table_uses_box_drawing() {
+        let mut row = comparison_fixture("zstd", 3, 2.0, 100.0, 200);
+        row.frontier = true;
+        let plain = render_plain_table(&[row.clone()]);
+        let unicode = render_unicode_table(&[row]);
+
+        assert!(plain.is_ascii(), "{plain}");
+        assert!(plain.contains("* = Pareto frontier"));
+        assert!(unicode.contains('┌'), "{unicode}");
+        assert!(unicode.contains('★'), "{unicode}");
     }
 }

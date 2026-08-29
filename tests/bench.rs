@@ -255,6 +255,124 @@ fn csv_append_writes_its_column_header_only_once() {
 }
 
 #[test]
+fn comparison_table_is_ascii_off_tty_and_marks_the_pareto_frontier() {
+    let (_dir, input) = input_file();
+    let output = xc()
+        .args([
+            "bench",
+            "--direction",
+            "both",
+            "--levels",
+            "1,3",
+            "--threads",
+            "1",
+            "--sort",
+            "ratio",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+            input.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+
+    assert!(stdout.is_ascii(), "{stdout}");
+    assert!(stdout.contains("sorted by Ratio"), "{stdout}");
+    for column in [
+        "codec",
+        "level",
+        "threads",
+        "ratio",
+        "compress MiB/s",
+        "decompress MiB/s",
+        "peak RSS",
+    ] {
+        assert!(stdout.contains(column), "missing {column}:\n{stdout}");
+    }
+    assert!(stdout.contains("* = Pareto frontier"), "{stdout}");
+    assert!(
+        stdout.lines().any(|line| line.starts_with("* ")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("zstd"))
+            .all(|line| {
+                let columns: Vec<_> = line.split('|').map(str::trim).collect();
+                columns.len() == 12 && columns[10] != "-" && columns[11] == "VALID"
+            }),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn markdown_format_is_copy_paste_ready() {
+    let (_dir, input) = input_file();
+    let output = xc()
+        .args([
+            "bench",
+            "--format",
+            "markdown",
+            "--levels",
+            "1,3",
+            "--threads",
+            "1",
+            "--reps",
+            "1",
+            "--warmup",
+            "0",
+            input.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+
+    assert!(
+        lines[0].starts_with("| frontier | codec | level | threads |"),
+        "{stdout}"
+    );
+    assert!(lines[1].starts_with("|---|---|---|"), "{stdout}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("| zstd |"))
+            .count(),
+        2
+    );
+    assert!(stdout.contains("| compress MiB/s | decompress MiB/s | peak RSS |"));
+}
+
+#[test]
+fn output_rejects_human_formats_instead_of_ignoring_the_file() {
+    let (_dir, input) = input_file();
+    let output_dir = tempdir().unwrap();
+    let path = output_dir.path().join("ignored.md");
+
+    xc().args([
+        "bench",
+        "--format",
+        "markdown",
+        "--output",
+        path.to_str().unwrap(),
+        input.to_str().unwrap(),
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicates::str::contains(
+        "--output requires --format json or --format csv",
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
 fn repetitions_use_median_and_label_warmups() {
     let (_dir, input) = input_file();
     let input = input.to_str().unwrap();

@@ -197,7 +197,8 @@ xc bench --sink null --source-mode memory folder
 xc bench --direction both --levels 3,9,19 folder
 ```
 
-Choose `--format table` (the default), `--format json`, or `--format csv`.
+Choose `--format table` (the default), `--format json`, `--format csv`, or
+`--format markdown`.
 `--json` remains an alias for `--format json`. JSON output is newline-delimited:
 each invocation writes a versioned `header` record, one `run` record for every
 warmup and measured repetition, then a backward-compatible aggregate `summary`.
@@ -214,6 +215,15 @@ xc bench --format json --output results.ndjson folder
 existing result bytes are not rewritten. Repeated CSV appends retain a single
 column header. Every machine record starts with `schema_version=1` so consumers
 can reject an unsupported schema explicitly.
+
+Sweep tables include codec, level, threads, buffer size, sink/source mode,
+compression ratio, compression and decompression MiB/s, peak RSS, and
+round-trip status. Use `--sort ratio`, `--sort speed` (the default), or
+`--sort rss`. A star marks every Pareto-frontier row: no other row has both an
+equal-or-better ratio and equal-or-better speed with at least one strict
+improvement. Interactive terminals get a box-drawn table; redirects and pipes
+receive plain ASCII. `--format markdown` emits the same comparison as a
+copy-paste-ready Markdown table.
 
 `--sink null` discards archive data while retaining its final byte count and a
 CRC32 of the output write stream. `--source-mode warm` pre-reads files outside

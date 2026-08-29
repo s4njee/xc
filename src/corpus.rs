@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_FILES: u32 = 100_000;
+const ENTROPY_SAMPLE_LIMIT: u64 = MIB;
+const ENTROPY_FILE_LIMIT: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorpusMetadata {
     pub kind: String,
     pub profile: Option<String>,
@@ -19,6 +21,22 @@ pub struct CorpusMetadata {
     pub files: u64,
     pub sha256: Option<String>,
     pub sources: Vec<String>,
+    pub shape: Option<WorkloadShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadShape {
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub size_p50_bytes: u64,
+    pub size_p90_bytes: u64,
+    pub size_max_bytes: u64,
+    pub entropy_bits_per_byte: f64,
+    pub entropy_sample_bytes: u64,
+    pub entropy_sample_limit_bytes: u64,
+    pub entropy_sample_files: u64,
+    pub entropy_file_limit: u64,
+    pub entropy_method: String,
 }
 
 impl CorpusMetadata {
@@ -35,6 +53,7 @@ impl CorpusMetadata {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            shape: None,
         }
     }
 
@@ -115,8 +134,90 @@ pub fn generate(
             files: actual_files,
             sha256: Some(sha256),
             sources: vec![format!("generated:{}", profile.as_str())],
+            shape: None,
         },
     })
+}
+
+pub fn analyze_shape(walked: &crate::source::Walked) -> Result<WorkloadShape, Error> {
+    let mut files = Vec::new();
+    for entry in &walked.entries {
+        let metadata =
+            fs::symlink_metadata(&entry.src).map_err(|error| Error::io_path(&entry.src, error))?;
+        if metadata.file_type().is_file() {
+            files.push((entry.src.clone(), metadata.len()));
+        }
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut sizes: Vec<u64> = files.iter().map(|(_, size)| *size).collect();
+    sizes.sort_unstable();
+    let logical_bytes = sizes.iter().copied().sum();
+
+    let selected_files = files.len().min(ENTROPY_FILE_LIMIT);
+    let mut histogram = [0u64; 256];
+    let mut sampled_bytes = 0u64;
+    let mut sampled_files = 0u64;
+    for sample_index in 0..selected_files {
+        let file_index = sample_index * files.len() / selected_files;
+        let remaining_files = (selected_files - sample_index) as u64;
+        let budget = (ENTROPY_SAMPLE_LIMIT - sampled_bytes).div_ceil(remaining_files);
+        let (path, file_size) = &files[file_index];
+        let target = (*file_size).min(budget);
+        if target == 0 {
+            continue;
+        }
+        let mut file = File::open(path).map_err(|error| Error::io_path(path, error))?;
+        let mut remaining = target;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let read_size = remaining.min(buffer.len() as u64) as usize;
+            let count = file
+                .read(&mut buffer[..read_size])
+                .map_err(|error| Error::io_path(path, error))?;
+            if count == 0 {
+                break;
+            }
+            for byte in &buffer[..count] {
+                histogram[*byte as usize] += 1;
+            }
+            sampled_bytes += count as u64;
+            remaining -= count as u64;
+        }
+        sampled_files += 1;
+    }
+    let entropy_bits_per_byte = if sampled_bytes == 0 {
+        0.0
+    } else {
+        histogram
+            .iter()
+            .filter(|count| **count > 0)
+            .map(|count| {
+                let probability = *count as f64 / sampled_bytes as f64;
+                -probability * probability.log2()
+            })
+            .sum()
+    };
+    Ok(WorkloadShape {
+        file_count: files.len() as u64,
+        logical_bytes,
+        size_p50_bytes: nearest_rank(&sizes, 50),
+        size_p90_bytes: nearest_rank(&sizes, 90),
+        size_max_bytes: sizes.last().copied().unwrap_or(0),
+        entropy_bits_per_byte,
+        entropy_sample_bytes: sampled_bytes,
+        entropy_sample_limit_bytes: ENTROPY_SAMPLE_LIMIT,
+        entropy_sample_files: sampled_files,
+        entropy_file_limit: ENTROPY_FILE_LIMIT as u64,
+        entropy_method: "Shannon entropy of deterministic file-prefix samples".to_string(),
+    })
+}
+
+fn nearest_rank(sorted: &[u64], percentile: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (percentile * sorted.len()).div_ceil(100);
+    sorted[rank.saturating_sub(1)]
 }
 
 fn ensure_free_space(required: u64, available: u64) -> Result<(), Error> {
@@ -405,6 +506,18 @@ fn hash_corpus(root: &Path) -> Result<(u64, u64, String), Error> {
 mod tests {
     use super::*;
 
+    fn walk(root: &Path) -> crate::source::Walked {
+        crate::source::walk(
+            std::slice::from_ref(&root.to_path_buf()),
+            &crate::source::WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn same_seed_produces_byte_identical_corpora() {
         for profile in [
@@ -453,5 +566,42 @@ mod tests {
         let error = ensure_free_space(1024, 512).unwrap_err();
         assert!(error.to_string().contains("free"));
         assert!(error.to_string().contains("--corpus-size"));
+    }
+
+    #[test]
+    fn workload_shape_reports_nearest_rank_sizes_and_zero_entropy() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("shape");
+        fs::create_dir(&root).unwrap();
+        for (index, size) in [0, 10, 20, 30, 40].into_iter().enumerate() {
+            fs::write(root.join(format!("{index}.bin")), vec![0u8; size]).unwrap();
+        }
+
+        let shape = analyze_shape(&walk(&root)).unwrap();
+
+        assert_eq!(shape.file_count, 5);
+        assert_eq!(shape.logical_bytes, 100);
+        assert_eq!(shape.size_p50_bytes, 20);
+        assert_eq!(shape.size_p90_bytes, 40);
+        assert_eq!(shape.size_max_bytes, 40);
+        assert_eq!(shape.entropy_bits_per_byte, 0.0);
+        assert_eq!(shape.entropy_sample_bytes, 100);
+        assert_eq!(shape.entropy_sample_limit_bytes, MIB);
+    }
+
+    #[test]
+    fn entropy_estimate_reaches_eight_bits_for_uniform_bytes_and_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("entropy");
+        fs::create_dir(&root).unwrap();
+        let uniform: Vec<u8> = (0u8..=255).cycle().take(2 * MIB as usize).collect();
+        fs::write(root.join("uniform.bin"), uniform).unwrap();
+
+        let shape = analyze_shape(&walk(&root)).unwrap();
+
+        assert!((shape.entropy_bits_per_byte - 8.0).abs() < 0.000_001);
+        assert_eq!(shape.entropy_sample_bytes, MIB);
+        assert_eq!(shape.entropy_sample_files, 1);
+        assert_eq!(shape.entropy_file_limit, 128);
     }
 }

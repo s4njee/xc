@@ -275,6 +275,13 @@ it and prints its path. Before writing, xc checks free space for the requested
 logical bytes plus filesystem/file overhead and refuses the run when space is
 insufficient.
 
+Workload shape is measured before timing for generated and external corpora.
+Machine results and the HTML report include regular-file count, logical bytes,
+nearest-rank p50/p90/maximum file sizes, and byte-frequency Shannon entropy.
+Entropy work is deterministic and bounded to 1 MiB spread across at most 128
+lexicographically sampled files; both the actual sampled bytes/files and those
+limits travel with the estimate, so its cost and precision are visible.
+
 `--sink null` discards archive data while retaining its final byte count and a
 CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
 the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.

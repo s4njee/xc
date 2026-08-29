@@ -479,6 +479,10 @@ fn html_format_emits_a_self_contained_svg_report_with_environment() {
     assert!(stdout.contains("data-level=\"3\""));
     assert!(stdout.contains("data-pareto-frontier=\"true\""));
     assert!(stdout.contains("<h2>Environment</h2>"));
+    assert!(stdout.contains("<h2>Corpus</h2>"));
+    assert!(stdout.contains("File size p50"));
+    assert!(stdout.contains("Sample entropy"));
+    assert!(stdout.contains("Entropy sample"));
     assert!(stdout.contains("Scratch filesystem"));
     assert!(stdout.contains("xz/liblzma"));
     assert!(!stdout.contains("http://"));
@@ -538,6 +542,19 @@ fn built_in_corpus_records_profile_seed_size_files_and_hash() {
     assert_eq!(corpus["logical_bytes"], 65_536);
     assert_eq!(corpus["files"], 8);
     assert_eq!(corpus["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(corpus["shape"]["file_count"], 8);
+    assert_eq!(corpus["shape"]["logical_bytes"], 65_536);
+    assert_eq!(corpus["shape"]["size_p50_bytes"], 8_192);
+    assert_eq!(corpus["shape"]["size_p90_bytes"], 8_192);
+    assert_eq!(corpus["shape"]["size_max_bytes"], 8_192);
+    assert!(corpus["shape"]["entropy_bits_per_byte"].as_f64().unwrap() > 0.0);
+    assert!(
+        corpus["shape"]["entropy_sample_bytes"].as_u64().unwrap()
+            <= corpus["shape"]["entropy_sample_limit_bytes"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(corpus["shape"]["entropy_file_limit"], 128);
     assert!(records.iter().all(|record| &record["corpus"] == corpus));
     assert_eq!(records.last().unwrap()["input_bytes"], 65_536);
     assert!(stderr.contains("excluded from timing"), "{stderr}");
@@ -565,6 +582,13 @@ fn external_corpus_paths_remain_supported_and_are_identified() {
         json["corpus"]["sources"][0],
         input.to_string_lossy().as_ref()
     );
+    let size = fs::metadata(&input).unwrap().len();
+    assert_eq!(json["corpus"]["shape"]["file_count"], 1);
+    assert_eq!(json["corpus"]["shape"]["logical_bytes"], size);
+    assert_eq!(json["corpus"]["shape"]["size_p50_bytes"], size);
+    assert_eq!(json["corpus"]["shape"]["size_p90_bytes"], size);
+    assert_eq!(json["corpus"]["shape"]["size_max_bytes"], size);
+    assert_eq!(json["corpus"]["shape"]["entropy_sample_bytes"], size);
 }
 
 #[test]

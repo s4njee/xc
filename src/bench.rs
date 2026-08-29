@@ -10,26 +10,6 @@ use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn total_input_bytes(sources: &[PathBuf]) -> u64 {
-    let mut total = 0u64;
-    for s in sources {
-        if let Ok(meta) = std::fs::symlink_metadata(s) {
-            if meta.is_file() {
-                total += meta.len();
-            } else if meta.is_dir() {
-                for ent in walkdir::WalkDir::new(s).into_iter().filter_map(|e| e.ok()) {
-                    if let Ok(m) = ent.metadata()
-                        && m.is_file()
-                    {
-                        total += m.len();
-                    }
-                }
-            }
-        }
-    }
-    total
-}
-
 fn checksum_json(checksum: Option<u32>) -> String {
     checksum
         .map(|value| value.to_string())
@@ -735,14 +715,36 @@ fn render_html_report(
         .unwrap_or_else(|| "not applicable".to_string());
     let corpus_hash = corpus.sha256.as_deref().unwrap_or("not captured");
     output.push_str("<section class=\"card\"><h2>Corpus</h2><dl>");
-    for (label, value) in [
+    let mut corpus_rows = vec![
         ("Kind", corpus.kind.clone()),
         ("Profile", corpus_profile.to_string()),
         ("Seed", corpus_seed),
         ("Logical size", stats::fmt_bytes(corpus.logical_bytes)),
         ("Regular files", corpus.files.to_string()),
         ("SHA-256", corpus_hash.to_string()),
-    ] {
+    ];
+    if let Some(shape) = &corpus.shape {
+        corpus_rows.extend([
+            ("File size p50", stats::fmt_bytes(shape.size_p50_bytes)),
+            ("File size p90", stats::fmt_bytes(shape.size_p90_bytes)),
+            ("File size max", stats::fmt_bytes(shape.size_max_bytes)),
+            (
+                "Sample entropy",
+                format!("{:.3} bits/byte", shape.entropy_bits_per_byte),
+            ),
+            (
+                "Entropy sample",
+                format!(
+                    "{} of {} across {} files (limit {})",
+                    stats::fmt_bytes(shape.entropy_sample_bytes),
+                    stats::fmt_bytes(shape.logical_bytes),
+                    shape.entropy_sample_files,
+                    stats::fmt_bytes(shape.entropy_sample_limit_bytes)
+                ),
+            ),
+        ]);
+    }
+    for (label, value) in corpus_rows {
         output.push_str(&format!(
             "<dt>{}</dt><dd>{}</dd>",
             html_escape(label),
@@ -1320,7 +1322,7 @@ fn prepare_requested_corpus(
 }
 
 fn corpus_description(metadata: &crate::corpus::CorpusMetadata) -> String {
-    match (metadata.profile.as_deref(), metadata.seed) {
+    let identity = match (metadata.profile.as_deref(), metadata.seed) {
         (Some(profile), Some(seed)) => format!(
             "{profile}, seed {seed}, {}, {} files, sha256 {}",
             stats::fmt_bytes(metadata.logical_bytes),
@@ -1332,6 +1334,20 @@ fn corpus_description(metadata: &crate::corpus::CorpusMetadata) -> String {
             stats::fmt_bytes(metadata.logical_bytes),
             metadata.files
         ),
+    };
+    if let Some(shape) = &metadata.shape {
+        format!(
+            "{identity}; sizes p50 {} p90 {} max {}; entropy {:.3} bits/byte from {} / {} across {} files",
+            stats::fmt_bytes(shape.size_p50_bytes),
+            stats::fmt_bytes(shape.size_p90_bytes),
+            stats::fmt_bytes(shape.size_max_bytes),
+            shape.entropy_bits_per_byte,
+            stats::fmt_bytes(shape.entropy_sample_bytes),
+            stats::fmt_bytes(shape.entropy_sample_limit_bytes),
+            shape.entropy_sample_files
+        )
+    } else {
+        identity
     }
 }
 
@@ -1420,26 +1436,20 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
         }
     }
 
-    let (input_bytes, entry_counts) = {
-        let walked = crate::source::walk(
-            &sources_for_size,
-            &crate::source::WalkOptions {
-                dereference: job.dereference,
-                exclude: &job.exclude,
-                exclude_from: &job.exclude_from,
-            },
-        );
-        match walked {
-            Ok(w) => crate::source::summarize_walked(&w),
-            Err(_) => (
-                total_input_bytes(&sources_for_size),
-                crate::source::EntryCounts::default(),
-            ),
-        }
-    };
-    let corpus_metadata = generated_corpus.unwrap_or_else(|| {
+    let walked = crate::source::walk(
+        &sources_for_size,
+        &crate::source::WalkOptions {
+            dereference: job.dereference,
+            exclude: &job.exclude,
+            exclude_from: &job.exclude_from,
+        },
+    )?;
+    let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
+    let workload_shape = crate::corpus::analyze_shape(&walked)?;
+    let mut corpus_metadata = generated_corpus.unwrap_or_else(|| {
         crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)
     });
+    corpus_metadata.shape = Some(workload_shape);
     let corpus_json = corpus_metadata.to_json();
 
     if direction == BenchDirection::Decompress {
@@ -2572,28 +2582,21 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     let sources_for_size = bench.sources.clone();
     let environment = crate::environment::Environment::capture(tmp.path());
     let environment_json = environment.to_json();
-    // Compute input_bytes once
-    let (input_bytes, entry_counts) = {
-        // Use first config's job dereference/exclude to compute, but they are same across configs
-        let walked = crate::source::walk(
-            &sources_for_size,
-            &crate::source::WalkOptions {
-                dereference: bench.dereference,
-                exclude: &bench.exclude,
-                exclude_from: &bench.exclude_from,
-            },
-        );
-        match walked {
-            Ok(w) => crate::source::summarize_walked(&w),
-            Err(_) => (
-                total_input_bytes(&sources_for_size),
-                crate::source::EntryCounts::default(),
-            ),
-        }
-    };
-    let corpus_metadata = generated_corpus.unwrap_or_else(|| {
+    // Compute workload shape once, before any benchmark timer starts.
+    let walked = crate::source::walk(
+        &sources_for_size,
+        &crate::source::WalkOptions {
+            dereference: bench.dereference,
+            exclude: &bench.exclude,
+            exclude_from: &bench.exclude_from,
+        },
+    )?;
+    let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
+    let workload_shape = crate::corpus::analyze_shape(&walked)?;
+    let mut corpus_metadata = generated_corpus.unwrap_or_else(|| {
         crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)
     });
+    corpus_metadata.shape = Some(workload_shape);
     let corpus_json = corpus_metadata.to_json();
 
     // Build jobs per config

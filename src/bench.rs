@@ -1,10 +1,12 @@
-use crate::cli::BenchCli;
+use crate::cli::{BenchCli, BenchDirection};
 use crate::error::Error;
-use crate::plan::Job;
+use crate::plan::{Job, Kind, Mode, Sink, SourceMode};
 use crate::stats;
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
+use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn total_input_bytes(sources: &[PathBuf]) -> u64 {
@@ -31,6 +33,25 @@ fn checksum_json(checksum: Option<u32>) -> String {
     checksum
         .map(|value| value.to_string())
         .unwrap_or_else(|| "null".to_string())
+}
+
+fn direction_str(direction: BenchDirection) -> &'static str {
+    match direction {
+        BenchDirection::Compress => "compress",
+        BenchDirection::Decompress => "decompress",
+        BenchDirection::Both => "both",
+    }
+}
+
+fn json_string(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    )
 }
 
 /// Put file contents in the OS page cache before a `warm` run. This happens
@@ -84,6 +105,303 @@ struct Sample {
     write_mib: f64,
     phases: Option<stats::Phases>,
     skipped: Option<u32>,
+}
+
+fn sample_array_json(samples: &[Sample], warmups: &[Sample]) -> String {
+    let mut out = String::from("[");
+    for (warmup, values) in [(false, samples), (true, warmups)] {
+        for (index, sample) in values.iter().enumerate() {
+            if !out.ends_with('[') {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"rep":{},"wall_ns":{},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"warmup":{warmup}}}"#,
+                index + 1,
+                sample.wall.as_nanos(),
+                sample.wall.as_secs_f64() * 1000.0,
+                sample.user.as_secs_f64() * 1000.0,
+                sample.sys.as_secs_f64() * 1000.0,
+                sample.cpu,
+                sample.peak_rss,
+                sample.archive_bytes,
+                checksum_json(sample.checksum_crc32),
+                sample.ratio,
+                sample.read_mib,
+                sample.write_mib
+            ));
+        }
+    }
+    out.push(']');
+    out
+}
+
+#[derive(Debug, Clone)]
+struct Verification {
+    valid: bool,
+    source_sha256: Option<String>,
+    decoded_sha256: Option<String>,
+    error: Option<String>,
+}
+
+impl Verification {
+    fn invalid(error: impl Into<String>) -> Self {
+        Self {
+            valid: false,
+            source_sha256: None,
+            decoded_sha256: None,
+            error: Some(error.into()),
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        if self.valid { "VALID" } else { "INVALID" }
+    }
+}
+
+fn verification_from_hashes(source_sha256: String, decoded_sha256: String) -> Verification {
+    Verification {
+        valid: source_sha256 == decoded_sha256,
+        source_sha256: Some(source_sha256),
+        decoded_sha256: Some(decoded_sha256),
+        error: None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Compress,
+    Decompress,
+}
+
+fn create_dest(job: &Job) -> Result<&Path, Error> {
+    let Kind::Create { dest, .. } = &job.kind else {
+        return Err(Error::usage("internal error: benchmark job is not create"));
+    };
+    Ok(dest)
+}
+
+fn test_job(job: &Job) -> Result<Job, Error> {
+    let archive = create_dest(job)?.to_path_buf();
+    let mut test = job.clone();
+    test.mode = Mode::Test;
+    test.kind = Kind::Test { archive };
+    test.stats = None;
+    test.memory_cache = None;
+    Ok(test)
+}
+
+fn run_sample(
+    job: &Job,
+    operation: Operation,
+    input_bytes: u64,
+    want_stats: bool,
+    want_phases: bool,
+) -> Result<Sample, Error> {
+    if operation == Operation::Compress {
+        prepare_source(job)?;
+    }
+    let snap = want_stats.then(stats::Snapshot::capture);
+    let start = Instant::now();
+    let (outcome, phases, output) = match operation {
+        Operation::Compress => {
+            let (outcome, phases, _io, output) = crate::archive::create(job)?;
+            (outcome, phases, output)
+        }
+        Operation::Decompress => {
+            let test = test_job(job)?;
+            let outcome = crate::archive::test_archive(&test)?;
+            let bytes = fs::metadata(create_dest(job)?)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            (
+                outcome,
+                None,
+                crate::archive::OutputSummary {
+                    bytes,
+                    checksum_crc32: None,
+                },
+            )
+        }
+    };
+    let elapsed = start.elapsed();
+    let st = snap.map(|snapshot| snapshot.elapsed());
+    let (wall, user, sys, cpu, peak_rss) = if let Some(stats) = st {
+        (
+            stats.wall,
+            stats.user,
+            stats.sys,
+            stats.efficiency,
+            stats.peak_rss,
+        )
+    } else {
+        (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
+    };
+    let ratio = if output.bytes > 0 {
+        input_bytes as f64 / output.bytes as f64
+    } else {
+        0.0
+    };
+    let logical_mib_per_s = if wall.as_secs_f64() > 0.0 {
+        input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let write_mib = if operation == Operation::Compress && wall.as_secs_f64() > 0.0 {
+        output.bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let skipped = match outcome {
+        crate::archive::Outcome::Success => None,
+        crate::archive::Outcome::Partial { skipped } => Some(skipped),
+    };
+    Ok(Sample {
+        wall,
+        user,
+        sys,
+        cpu,
+        peak_rss,
+        archive_bytes: output.bytes,
+        checksum_crc32: output.checksum_crc32,
+        ratio,
+        read_mib: logical_mib_per_s,
+        write_mib,
+        phases: if want_phases && operation == Operation::Compress {
+            phases.filter(|phase| !phase.is_empty())
+        } else {
+            None
+        },
+        skipped,
+    })
+}
+
+fn prepare_artifact(job: &Job) -> Result<(), Error> {
+    prepare_source(job)?;
+    let (outcome, _, _, _) = crate::archive::create(job)?;
+    match outcome {
+        crate::archive::Outcome::Success => Ok(()),
+        crate::archive::Outcome::Partial { skipped } => Err(Error::usage(format!(
+            "cannot benchmark decompression: artifact creation skipped {skipped} entries"
+        ))),
+    }
+}
+
+fn hash_file(path: &Path, hasher: &mut Sha256) -> Result<(), Error> {
+    let mut file = fs::File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| Error::io_path(path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+fn hash_paths(
+    paths: &[PathBuf],
+    dereference: bool,
+    exclude: &[String],
+    exclude_from: &[PathBuf],
+) -> Result<String, Error> {
+    let walked = crate::source::walk(
+        paths,
+        &crate::source::WalkOptions {
+            dereference,
+            exclude,
+            exclude_from,
+        },
+    )?;
+    let mut hasher = Sha256::new();
+    for entry in walked.entries {
+        let name = entry.name.to_string_lossy();
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        let meta = if dereference {
+            fs::metadata(&entry.src)
+        } else {
+            fs::symlink_metadata(&entry.src)
+        }
+        .map_err(|e| Error::io_path(&entry.src, e))?;
+        if meta.is_dir() {
+            hasher.update(b"d");
+        } else if meta.file_type().is_symlink() {
+            hasher.update(b"l");
+            let target = fs::read_link(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+            let target = target.to_string_lossy();
+            hasher.update((target.len() as u64).to_le_bytes());
+            hasher.update(target.as_bytes());
+        } else if meta.is_file() {
+            hasher.update(b"f");
+            hasher.update(meta.len().to_le_bytes());
+            hash_file(&entry.src, &mut hasher)?;
+        } else {
+            hasher.update(b"o");
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn verify_round_trip(job: &Job, verify_dir: &Path) -> Verification {
+    let result = (|| -> Result<(String, String), Error> {
+        let Kind::Create { sources, dest } = &job.kind else {
+            return Err(Error::usage(
+                "internal error: verification job is not create",
+            ));
+        };
+        fs::create_dir_all(verify_dir).map_err(|e| Error::io_path(verify_dir, e))?;
+        let mut extract = job.clone();
+        extract.mode = Mode::Extract;
+        extract.kind = Kind::Extract {
+            archive: dest.clone(),
+            dest_dir: verify_dir.to_path_buf(),
+        };
+        extract.force = true;
+        extract.stats = None;
+        extract.exclude.clear();
+        extract.exclude_from.clear();
+        extract.sink = Sink::File;
+        extract.source_mode = SourceMode::Cold;
+        extract.memory_cache = None;
+        crate::archive::extract(&extract)?;
+
+        if job.container == crate::format::Container::Raw {
+            let source = sources
+                .first()
+                .ok_or_else(|| Error::usage("raw verification has no source"))?;
+            let decoded = walkdir::WalkDir::new(verify_dir)
+                .into_iter()
+                .filter_map(Result::ok)
+                .find(|entry| entry.file_type().is_file())
+                .ok_or_else(|| Error::usage("round-trip produced no decoded file"))?;
+            let mut source_hasher = Sha256::new();
+            hash_file(source, &mut source_hasher)?;
+            let mut decoded_hasher = Sha256::new();
+            hash_file(decoded.path(), &mut decoded_hasher)?;
+            return Ok((
+                format!("{:x}", source_hasher.finalize()),
+                format!("{:x}", decoded_hasher.finalize()),
+            ));
+        }
+
+        let source_hash = hash_paths(sources, job.dereference, &job.exclude, &job.exclude_from)?;
+        let mut decoded_roots: Vec<PathBuf> = fs::read_dir(verify_dir)
+            .map_err(|e| Error::io_path(verify_dir, e))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        decoded_roots.sort();
+        let decoded_hash = hash_paths(&decoded_roots, false, &[], &[])?;
+        Ok((source_hash, decoded_hash))
+    })();
+
+    match result {
+        Ok((source_sha256, decoded_sha256)) => {
+            verification_from_hashes(source_sha256, decoded_sha256)
+        }
+        Err(error) => Verification::invalid(error.to_string()),
+    }
 }
 
 fn parse_levels(s: &str) -> Result<Vec<u32>, Error> {
@@ -285,6 +603,12 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     if is_sweep {
         return run_sweep(bench, normalized);
     }
+    let direction = bench.direction;
+    if direction != BenchDirection::Compress && bench.sink.as_deref() == Some("null") {
+        return Err(Error::usage(
+            "--sink null is only valid with --direction compress; decompression needs a reusable artifact",
+        ));
+    }
     let json = bench.json;
     let keep = bench.keep;
     let want_stats = bench.stats.is_some();
@@ -363,6 +687,16 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     };
 
+    if direction == BenchDirection::Decompress {
+        eprintln!("setup: building one reusable decompression artifact (excluded from timing)");
+        prepare_artifact(&job)?;
+    }
+    let primary_operation = if direction == BenchDirection::Decompress {
+        Operation::Decompress
+    } else {
+        Operation::Compress
+    };
+
     // B5: repetition with warmup, median/min/max/spread, time budget, Ctrl-C
     crate::archive::bench_set_active(true);
     crate::archive::clear_interrupted();
@@ -373,55 +707,14 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let mut budget_truncated_note: Option<String> = None;
     let mut interrupted = false;
 
-    // helper to run one iteration and collect Sample (B7: sink null returns bytes directly)
-    let run_one = || -> Result<Sample, Error> {
-        prepare_source(&job)?;
-        let snap = want_stats.then(stats::Snapshot::capture);
-        let start = Instant::now();
-        let (outcome, phases, _io, output) = crate::archive::create(&job)?;
-        let elapsed = start.elapsed();
-        let st = snap.map(|s| s.elapsed());
-        let archive_bytes = output.bytes;
-        let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
-            (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
-        } else {
-            (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
-        };
-        let ratio = if archive_bytes > 0 {
-            input_bytes as f64 / archive_bytes as f64
-        } else {
-            0.0
-        };
-        let read_mib = if wall.as_secs_f64() > 0.0 {
-            input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-        } else {
-            0.0
-        };
-        let write_mib = if wall.as_secs_f64() > 0.0 {
-            archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-        } else {
-            0.0
-        };
-        let skipped = match outcome {
-            crate::archive::Outcome::Success => None,
-            crate::archive::Outcome::Partial { skipped } => Some(skipped),
-        };
-        let phases = if want_phases { phases } else { None };
-        let phases = phases.filter(|p| !p.is_empty());
-        Ok(Sample {
-            wall,
-            user,
-            sys,
-            cpu,
-            peak_rss,
-            archive_bytes,
-            checksum_crc32: output.checksum_crc32,
-            ratio,
-            read_mib,
-            write_mib,
-            phases,
-            skipped,
-        })
+    let run_one = || {
+        run_sample(
+            &job,
+            primary_operation,
+            input_bytes,
+            want_stats,
+            want_phases,
+        )
     };
 
     // Warmup runs — excluded from statistics and labeled
@@ -557,6 +850,73 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         eprintln!("xc: bench: no measured reps (reps=0)");
     }
 
+    let mut decompression_samples = Vec::new();
+    let mut decompression_warmups = Vec::new();
+    let mut verification = None;
+    if direction == BenchDirection::Both && !interrupted {
+        if !dest.exists() {
+            prepare_artifact(&job)?;
+        }
+        let checked = verify_round_trip(&job, &tmp.path().join("roundtrip"));
+        eprintln!("round-trip: {}", checked.status());
+        if let Some(error) = &checked.error {
+            eprintln!("round-trip: {error}");
+        }
+        verification = Some(checked);
+
+        for i in 0..warmup_requested {
+            if crate::archive::was_interrupted() {
+                interrupted = true;
+                break;
+            }
+            if let Some(budget) = time_budget
+                && bench_start.elapsed() >= budget
+            {
+                budget_truncated = true;
+                budget_truncated_note = Some(format!(
+                    "budget {}: time exceeded before decompression warmup {}",
+                    time_budget_label.as_deref().unwrap_or("?"),
+                    i + 1
+                ));
+                break;
+            }
+            let sample = run_sample(&job, Operation::Decompress, input_bytes, want_stats, false)?;
+            eprintln!(
+                "decompress warmup {}/{}: wall {}",
+                i + 1,
+                warmup_requested,
+                stats::fmt_duration(sample.wall).trim()
+            );
+            decompression_warmups.push(sample);
+        }
+        for i in 0..reps_requested {
+            if crate::archive::was_interrupted() {
+                interrupted = true;
+                break;
+            }
+            if let Some(budget) = time_budget
+                && bench_start.elapsed() >= budget
+            {
+                budget_truncated = true;
+                budget_truncated_note = Some(format!(
+                    "budget {}: truncated decompression reps from {} to {}",
+                    time_budget_label.as_deref().unwrap_or("?"),
+                    reps_requested,
+                    decompression_samples.len()
+                ));
+                break;
+            }
+            let sample = run_sample(&job, Operation::Decompress, input_bytes, want_stats, false)?;
+            eprintln!(
+                "decompress rep {}/{}: wall {}",
+                i + 1,
+                reps_requested,
+                stats::fmt_duration(sample.wall).trim()
+            );
+            decompression_samples.push(sample);
+        }
+    }
+
     crate::archive::bench_set_active(false);
     let was_interrupted_final = crate::archive::was_interrupted() || interrupted;
     if was_interrupted_final {
@@ -580,6 +940,16 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let read_sum = stats::summary_f64(&read_mibs);
     let write_sum = stats::summary_f64(&write_mibs);
     let rss_sum = stats::summary_u64(&rss);
+    let decompression_walls: Vec<Duration> = decompression_samples
+        .iter()
+        .map(|sample| sample.wall)
+        .collect();
+    let decompression_speeds: Vec<f64> = decompression_samples
+        .iter()
+        .map(|sample| sample.read_mib)
+        .collect();
+    let decompression_wall_sum = stats::summary_duration(&decompression_walls);
+    let decompression_speed_sum = stats::summary_f64(&decompression_speeds);
 
     // Determine headline archive_bytes as median (stable) and input_bytes unchanged
     let archive_bytes_median = {
@@ -599,7 +969,10 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     let wall_ns = wall_median.as_nanos() as u64;
 
     let has_any_success = !samples.is_empty();
-    let skipped_any = samples.iter().any(|s| s.skipped.is_some());
+    let skipped_any = samples.iter().any(|s| s.skipped.is_some())
+        || decompression_samples
+            .iter()
+            .any(|sample| sample.skipped.is_some());
 
     if json {
         // JSON on stdout, logs on stderr. Include warmup labeled, budget/interrupted notes.
@@ -633,49 +1006,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 s.median, s.min, s.max, s.spread, s.spread_pct
             )
         });
-        // Build samples array for json
-        let mut samples_json = String::from("[");
-        for (idx, s) in samples.iter().enumerate() {
-            if idx > 0 {
-                samples_json.push(',');
-            }
-            samples_json.push_str(&format!(
-                r#"{{"rep":{},"wall_ns":{},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"warmup":false}}"#,
-                idx + 1,
-                s.wall.as_nanos(),
-                s.wall.as_secs_f64() * 1000.0,
-                s.user.as_secs_f64() * 1000.0,
-                s.sys.as_secs_f64() * 1000.0,
-                s.cpu,
-                s.peak_rss,
-                s.archive_bytes,
-                checksum_json(s.checksum_crc32),
-                s.ratio,
-                s.read_mib,
-                s.write_mib
-            ));
-        }
-        for (idx, s) in warmup_samples.iter().enumerate() {
-            if !samples_json.ends_with('[') {
-                samples_json.push(',');
-            }
-            samples_json.push_str(&format!(
-                r#"{{"rep":{},"wall_ns":{},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"read_mib_per_s":{:.1},"write_mib_per_s":{:.1},"warmup":true}}"#,
-                idx + 1,
-                s.wall.as_nanos(),
-                s.wall.as_secs_f64() * 1000.0,
-                s.user.as_secs_f64() * 1000.0,
-                s.sys.as_secs_f64() * 1000.0,
-                s.cpu,
-                s.peak_rss,
-                s.archive_bytes,
-                checksum_json(s.checksum_crc32),
-                s.ratio,
-                s.read_mib,
-                s.write_mib
-            ));
-        }
-        samples_json.push(']');
+        let samples_json = sample_array_json(&samples, &warmup_samples);
 
         let budget_json = if let Some(b) = &time_budget_label {
             format!(r#""time_budget":"{b}""#)
@@ -692,6 +1023,7 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         // Compose final json object — keep schema_version for B9
         let mut fields = Vec::new();
         fields.push(r#""schema_version":1"#.to_string());
+        fields.push(format!(r#""direction":"{}""#, direction_str(direction)));
         fields.push(format!(r#""input_bytes":{input_bytes}"#));
         fields.push(format!(r#""archive_bytes":{archive_bytes_median}"#));
         fields.push(format!(
@@ -745,6 +1077,50 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         fields.push(format!(r#""budget_truncated":{budget_trunc_json}"#));
         fields.push(format!(r#""interrupted":{interrupted_json}"#));
         fields.push(format!(r#""samples":{samples_json}"#));
+        if direction == BenchDirection::Both {
+            let decompression_samples_json =
+                sample_array_json(&decompression_samples, &decompression_warmups);
+            let decompression_summary = match (decompression_wall_sum, decompression_speed_sum) {
+                (Some(wall), Some(speed)) => format!(
+                    r#"{{"reps_actual":{},"wall":{{"median_ms":{:.3},"min_ms":{:.3},"max_ms":{:.3},"spread_ms":{:.3},"spread_pct":{:.1}}},"mib_per_s":{{"median":{:.1},"min":{:.1},"max":{:.1},"spread":{:.1}}},"samples":{decompression_samples_json}}}"#,
+                    decompression_samples.len(),
+                    wall.median.as_secs_f64() * 1000.0,
+                    wall.min.as_secs_f64() * 1000.0,
+                    wall.max.as_secs_f64() * 1000.0,
+                    wall.spread.as_secs_f64() * 1000.0,
+                    wall.spread_pct,
+                    speed.median,
+                    speed.min,
+                    speed.max,
+                    speed.spread
+                ),
+                _ => format!(
+                    r#"{{"reps_actual":0,"wall":null,"mib_per_s":null,"samples":{decompression_samples_json}}}"#
+                ),
+            };
+            fields.push(format!(r#""decompression":{decompression_summary}"#));
+            if let Some(verification) = &verification {
+                let source = verification
+                    .source_sha256
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                let decoded = verification
+                    .decoded_sha256
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                let error = verification
+                    .error
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                fields.push(format!(
+                    r#""roundtrip":{{"status":"{}","source_sha256":{source},"decoded_sha256":{decoded},"error":{error}}}"#,
+                    verification.status()
+                ));
+            }
+        }
         // plain peak_rss for simple parsers (median)
         if let Some(rss_s) = rss_sum {
             fields.push(format!(r#""peak_rss":{}"#, rss_s.median));
@@ -779,6 +1155,15 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 stats::fmt_ratio(rs.min),
                 stats::fmt_ratio(rs.max),
                 stats::fmt_ratio(rs.spread)
+            );
+        }
+        if let (Some(wall), Some(speed)) = (decompression_wall_sum, decompression_speed_sum) {
+            eprintln!(
+                "summary: decompress wall median {}  speed {:.1} MiB/s  reps {}/{}",
+                stats::fmt_duration(wall.median).trim(),
+                speed.median,
+                decompression_samples.len(),
+                reps_requested
             );
         }
         if budget_truncated && let Some(note) = budget_truncated_note {
@@ -828,9 +1213,15 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         let mib_in = input_bytes as f64 / (1024.0 * 1024.0);
         let mib_out = archive_bytes_median as f64 / (1024.0 * 1024.0);
         if has_any_success {
+            println!("direction {}", direction_str(direction));
             if let Some(ws) = wall_sum {
                 println!(
-                    "wall median {}  min {}  max {}  spread {} ({:.1}%)  reps {}/{} warmup {}",
+                    "{} wall median {}  min {}  max {}  spread {} ({:.1}%)  reps {}/{} warmup {}",
+                    if direction == BenchDirection::Decompress {
+                        "decompress"
+                    } else {
+                        "compress"
+                    },
                     stats::fmt_duration(ws.median).trim(),
                     stats::fmt_duration(ws.min).trim(),
                     stats::fmt_duration(ws.max).trim(),
@@ -866,6 +1257,22 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     "write median {:.1} MiB/s  min {:.1}  max {:.1}  spread {:.1}",
                     ws.median, ws.min, ws.max, ws.spread
                 );
+            }
+            if let (Some(wall), Some(speed)) = (decompression_wall_sum, decompression_speed_sum) {
+                println!(
+                    "decompress wall median {}  speed {:.1} MiB/s  reps {}/{} warmup {}",
+                    stats::fmt_duration(wall.median).trim(),
+                    speed.median,
+                    decompression_samples.len(),
+                    reps_requested,
+                    warmup_requested
+                );
+            }
+            if let Some(verification) = &verification {
+                println!("roundtrip {}", verification.status());
+                if let Some(error) = &verification.error {
+                    println!("roundtrip error: {error}");
+                }
             }
             if let Some(rss_s) = rss_sum {
                 println!(
@@ -954,7 +1361,13 @@ pub fn run(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
     // Clear interrupt flag for next run in same process (tests)
     crate::archive::clear_interrupted();
 
-    let exit = if skipped_any { 2 } else { 0 };
+    let exit = if verification.as_ref().is_some_and(|result| !result.valid) {
+        4
+    } else if skipped_any {
+        2
+    } else {
+        0
+    };
     // If interrupted, still return 130? Backlog says Ctrl-C prints results so far rather than discarding,
     // not specifying exit code. Return 130 to signal interruption but after printing.
     if was_interrupted_final {
@@ -987,6 +1400,9 @@ struct SweepResult {
     job: Job,
     samples: Vec<Sample>,
     warmup_samples: Vec<Sample>,
+    decompression_samples: Vec<Sample>,
+    decompression_warmups: Vec<Sample>,
+    verification: Option<Verification>,
     budget_truncated: bool,
     budget_note: Option<String>,
 }
@@ -1025,6 +1441,12 @@ fn make_job_for_config(
 }
 
 fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
+    let direction = bench.direction;
+    if direction != BenchDirection::Compress && bench.sink.as_deref() == Some("null") {
+        return Err(Error::usage(
+            "--sink null is only valid with --direction compress; decompression needs a reusable artifact",
+        ));
+    }
     let json = bench.json;
     let keep = bench.keep;
     let want_stats = bench.stats.is_some();
@@ -1119,7 +1541,13 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 
     // Print run count and estimated duration BEFORE starting (B6)
     let total_configs = configs.len();
-    let total_runs = total_configs * (warmup_requested as usize + reps_requested as usize);
+    let directions = if direction == BenchDirection::Both {
+        2
+    } else {
+        1
+    };
+    let total_runs =
+        total_configs * (warmup_requested as usize + reps_requested as usize) * directions;
     let skipped_count = skipped.len();
     if buf_sizes_vec.len() > 1 {
         eprintln!(
@@ -1164,20 +1592,6 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 
     // Prepare scratch dir and input info (same for all configs)
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
-    // For sweep, dest is same path reused sequentially; suffix based on first config's codec for simplicity
-    let first_codec = configs
-        .first()
-        .map(|c| c.codec)
-        .unwrap_or(crate::cli::CodecFlag::Zstd);
-    let suffix = match first_codec {
-        crate::cli::CodecFlag::Gzip => "bench.tar.gz",
-        crate::cli::CodecFlag::Xz => "bench.tar.xz",
-        crate::cli::CodecFlag::SevenZ => "bench.7z",
-        crate::cli::CodecFlag::Tar => "bench.tar",
-        _ => "bench.tar.zst",
-    };
-    let dest: PathBuf = tmp.path().join(suffix);
-
     // Compute input_bytes once
     let (input_bytes, entry_counts) = {
         // Use first config's job dereference/exclude to compute, but they are same across configs
@@ -1200,10 +1614,13 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
 
     // Build jobs per config
     let mut sweep_results: Vec<SweepResult> = Vec::new();
-    for cfg in &configs {
+    for (config_index, cfg) in configs.iter().enumerate() {
+        // Every config owns one artifact so decompression can reuse it without
+        // recompressing or accidentally reading the preceding config's bytes.
+        let dest = tmp.path().join(format!("config-{config_index}.archive"));
         let job = match make_job_for_config(
             &bench,
-            dest.clone(),
+            dest,
             normalized.clone(),
             cfg.codec,
             cfg.level,
@@ -1227,6 +1644,9 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             job,
             samples: Vec::new(),
             warmup_samples: Vec::new(),
+            decompression_samples: Vec::new(),
+            decompression_warmups: Vec::new(),
+            verification: None,
             budget_truncated: false,
             budget_note: None,
         });
@@ -1236,6 +1656,21 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         eprintln!("sweep: no valid configs after filtering");
         return Ok(1);
     }
+
+    if direction == BenchDirection::Decompress {
+        eprintln!(
+            "setup: building one reusable decompression artifact per config ({} total, excluded from timing)",
+            sweep_results.len()
+        );
+        for result in &sweep_results {
+            prepare_artifact(&result.job)?;
+        }
+    }
+    let primary_operation = if direction == BenchDirection::Decompress {
+        Operation::Decompress
+    } else {
+        Operation::Compress
+    };
 
     // Interleaved execution: warmup first (per config sequential), then reps interleaved
     crate::archive::bench_set_active(true);
@@ -1264,58 +1699,19 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 ));
                 break;
             }
-            prepare_source(&res.job)?;
-            let snap = want_stats.then(stats::Snapshot::capture);
-            let start = Instant::now();
-            let (outcome, phases, _io, output) = crate::archive::create(&res.job)?;
-            let elapsed = start.elapsed();
-            let st = snap.map(|s| s.elapsed());
-            let archive_bytes = output.bytes;
-            let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
-                (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
-            } else {
-                (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
-            };
-            let ratio = if archive_bytes > 0 {
-                input_bytes as f64 / archive_bytes as f64
-            } else {
-                0.0
-            };
-            let read_mib = if wall.as_secs_f64() > 0.0 {
-                input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-            } else {
-                0.0
-            };
-            let write_mib = if wall.as_secs_f64() > 0.0 {
-                archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-            } else {
-                0.0
-            };
-            let skipped = match outcome {
-                crate::archive::Outcome::Success => None,
-                crate::archive::Outcome::Partial { skipped } => Some(skipped),
-            };
-            let phases = if want_phases { phases } else { None }.filter(|p| !p.is_empty());
-            let sample = Sample {
-                wall,
-                user,
-                sys,
-                cpu,
-                peak_rss,
-                archive_bytes,
-                checksum_crc32: output.checksum_crc32,
-                ratio,
-                read_mib,
-                write_mib,
-                phases,
-                skipped,
-            };
+            let sample = run_sample(
+                &res.job,
+                primary_operation,
+                input_bytes,
+                want_stats,
+                want_phases,
+            )?;
             eprintln!(
                 "warmup {}/{} {}: wall {}",
                 wi + 1,
                 warmup_requested,
                 res.config.label,
-                stats::fmt_duration(wall).trim()
+                stats::fmt_duration(sample.wall).trim()
             );
             res.warmup_samples.push(sample);
         }
@@ -1366,64 +1762,123 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                     }
                 }
             }
-            prepare_source(&res.job)?;
-            let snap = want_stats.then(stats::Snapshot::capture);
-            let start = Instant::now();
-            let (outcome, phases, _io, output) = crate::archive::create(&res.job)?;
-            let elapsed = start.elapsed();
-            let st = snap.map(|s| s.elapsed());
-            let archive_bytes = output.bytes;
-            let (wall, user, sys, cpu, peak_rss) = if let Some(s) = st {
-                (s.wall, s.user, s.sys, s.efficiency, s.peak_rss)
-            } else {
-                (elapsed, Duration::ZERO, Duration::ZERO, 0.0, 0)
-            };
-            let ratio = if archive_bytes > 0 {
-                input_bytes as f64 / archive_bytes as f64
-            } else {
-                0.0
-            };
-            let read_mib = if wall.as_secs_f64() > 0.0 {
-                input_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-            } else {
-                0.0
-            };
-            let write_mib = if wall.as_secs_f64() > 0.0 {
-                archive_bytes as f64 / wall.as_secs_f64() / (1024.0 * 1024.0)
-            } else {
-                0.0
-            };
-            let skipped = match outcome {
-                crate::archive::Outcome::Success => None,
-                crate::archive::Outcome::Partial { skipped } => Some(skipped),
-            };
-            let phases = if want_phases { phases } else { None }.filter(|p| !p.is_empty());
-            let sample = Sample {
-                wall,
-                user,
-                sys,
-                cpu,
-                peak_rss,
-                archive_bytes,
-                checksum_crc32: output.checksum_crc32,
-                ratio,
-                read_mib,
-                write_mib,
-                phases,
-                skipped,
-            };
+            let sample = run_sample(
+                &res.job,
+                primary_operation,
+                input_bytes,
+                want_stats,
+                want_phases,
+            )?;
             // per-rep feedback interleaved
             eprintln!(
                 "rep {}/{} {}: wall {}",
                 rep_idx + 1,
                 reps_requested,
                 res.config.label,
-                stats::fmt_duration(wall).trim()
+                stats::fmt_duration(sample.wall).trim()
             );
             res.samples.push(sample);
         }
         if global_interrupted {
             break;
+        }
+    }
+
+    if direction == BenchDirection::Both && !global_interrupted {
+        for (index, result) in sweep_results.iter_mut().enumerate() {
+            if !create_dest(&result.job)?.exists() {
+                prepare_artifact(&result.job)?;
+            }
+            let verification =
+                verify_round_trip(&result.job, &tmp.path().join(format!("roundtrip-{index}")));
+            eprintln!(
+                "round-trip {}: {}",
+                result.config.label,
+                verification.status()
+            );
+            if let Some(error) = &verification.error {
+                eprintln!("round-trip {}: {error}", result.config.label);
+            }
+            result.verification = Some(verification);
+        }
+
+        for result in &mut sweep_results {
+            for warmup_index in 0..warmup_requested {
+                if crate::archive::was_interrupted() {
+                    global_interrupted = true;
+                    break;
+                }
+                if result.budget_truncated {
+                    break;
+                }
+                if let Some(budget) = time_budget
+                    && sweep_start.elapsed() >= budget
+                {
+                    result.budget_truncated = true;
+                    result.budget_note = Some(format!(
+                        "budget {}: time exceeded during decompression warmup",
+                        time_budget_label.as_deref().unwrap_or("?")
+                    ));
+                    break;
+                }
+                let sample = run_sample(
+                    &result.job,
+                    Operation::Decompress,
+                    input_bytes,
+                    want_stats,
+                    false,
+                )?;
+                eprintln!(
+                    "decompress warmup {}/{} {}: wall {}",
+                    warmup_index + 1,
+                    warmup_requested,
+                    result.config.label,
+                    stats::fmt_duration(sample.wall).trim()
+                );
+                result.decompression_warmups.push(sample);
+            }
+        }
+
+        for rep_index in 0..reps_requested {
+            for result in &mut sweep_results {
+                if global_interrupted || crate::archive::was_interrupted() {
+                    global_interrupted = true;
+                    break;
+                }
+                if result.budget_truncated {
+                    continue;
+                }
+                if let Some(budget) = time_budget
+                    && sweep_start.elapsed() >= budget
+                {
+                    result.budget_truncated = true;
+                    result.budget_note = Some(format!(
+                        "budget {}: truncated decompression reps from {} to {}",
+                        time_budget_label.as_deref().unwrap_or("?"),
+                        reps_requested,
+                        result.decompression_samples.len()
+                    ));
+                    continue;
+                }
+                let sample = run_sample(
+                    &result.job,
+                    Operation::Decompress,
+                    input_bytes,
+                    want_stats,
+                    false,
+                )?;
+                eprintln!(
+                    "decompress rep {}/{} {}: wall {}",
+                    rep_index + 1,
+                    reps_requested,
+                    result.config.label,
+                    stats::fmt_duration(sample.wall).trim()
+                );
+                result.decompression_samples.push(sample);
+            }
+            if global_interrupted {
+                break;
+            }
         }
     }
 
@@ -1449,7 +1904,9 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         ratio_median: f64,
         read_median: f64,
         write_median: f64,
+        decompress_median: f64,
         rss_median: u64,
+        status: String,
         budget_note: Option<String>,
     }
     let mut rows: Vec<Row> = Vec::new();
@@ -1459,6 +1916,11 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         let reads: Vec<f64> = res.samples.iter().map(|s| s.read_mib).collect();
         let writes: Vec<f64> = res.samples.iter().map(|s| s.write_mib).collect();
         let rsss: Vec<u64> = res.samples.iter().map(|s| s.peak_rss).collect();
+        let decompress_speeds: Vec<f64> = res
+            .decompression_samples
+            .iter()
+            .map(|sample| sample.read_mib)
+            .collect();
         let wall_sum = stats::summary_duration(&walls);
         let ratio_sum = stats::summary_f64(&ratios);
         let read_sum = stats::summary_f64(&reads);
@@ -1485,7 +1947,15 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             ratio_median: ratio_sum.map(|s| s.median).unwrap_or(0.0),
             read_median: read_sum.map(|s| s.median).unwrap_or(0.0),
             write_median: write_sum.map(|s| s.median).unwrap_or(0.0),
+            decompress_median: stats::summary_f64(&decompress_speeds)
+                .map(|summary| summary.median)
+                .unwrap_or(0.0),
             rss_median: rss_sum.map(|s| s.median).unwrap_or(0),
+            status: res
+                .verification
+                .as_ref()
+                .map(|verification| verification.status().to_string())
+                .unwrap_or_else(|| "-".to_string()),
             budget_note: res.budget_note.clone(),
         });
     }
@@ -1506,7 +1976,9 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 let mut v: Vec<u64> = res.samples.iter().map(|s| s.archive_bytes).collect();
                 v.sort();
                 if v.is_empty() {
-                    0
+                    fs::metadata(create_dest(&res.job).unwrap())
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0)
                 } else if v.len() % 2 == 1 {
                     v[v.len() / 2]
                 } else {
@@ -1537,31 +2009,66 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             } else {
                 r#""wall":null"#.to_string()
             };
-            let samples_json = {
-                let mut s = String::from("[");
-                for (i, sam) in res.samples.iter().enumerate() {
-                    if i > 0 {
-                        s.push(',');
-                    }
-                    s.push_str(&format!(
-                        r#"{{"wall_ms":{:.3},"ratio":{:.3},"read_mib_per_s":{:.1},"output_checksum_crc32":{}}}"#,
-                        sam.wall.as_secs_f64() * 1000.0,
-                        sam.ratio,
-                        sam.read_mib,
-                        checksum_json(sam.checksum_crc32)
-                    ));
+            let samples_json = sample_array_json(&res.samples, &res.warmup_samples);
+            let decompression_json = if direction == BenchDirection::Both {
+                let walls: Vec<Duration> = res
+                    .decompression_samples
+                    .iter()
+                    .map(|sample| sample.wall)
+                    .collect();
+                let speeds: Vec<f64> = res
+                    .decompression_samples
+                    .iter()
+                    .map(|sample| sample.read_mib)
+                    .collect();
+                let samples =
+                    sample_array_json(&res.decompression_samples, &res.decompression_warmups);
+                match (stats::summary_duration(&walls), stats::summary_f64(&speeds)) {
+                    (Some(wall), Some(speed)) => format!(
+                        r#"{{"reps_actual":{},"wall_median_ms":{:.3},"mib_per_s":{:.1},"samples":{samples}}}"#,
+                        res.decompression_samples.len(),
+                        wall.median.as_secs_f64() * 1000.0,
+                        speed.median
+                    ),
+                    _ => format!(
+                        r#"{{"reps_actual":0,"wall_median_ms":null,"mib_per_s":null,"samples":{samples}}}"#
+                    ),
                 }
-                s.push(']');
-                s
+            } else {
+                "null".to_string()
+            };
+            let roundtrip_json = if let Some(verification) = &res.verification {
+                let source = verification
+                    .source_sha256
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                let decoded = verification
+                    .decoded_sha256
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                let error = verification
+                    .error
+                    .as_deref()
+                    .map(json_string)
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    r#"{{"status":"{}","source_sha256":{source},"decoded_sha256":{decoded},"error":{error}}}"#,
+                    verification.status()
+                )
+            } else {
+                "null".to_string()
             };
             results_json.push_str(&format!(
-                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json}}}"#,
+                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json}}}"#,
                 res.config.level.unwrap_or(0),
                 res.config.threads,
                 res.config.buf_size,
                 crate::stats::fmt_bytes(res.config.buf_size as u64),
                 res.job.sink.as_str(),
                 res.job.source_mode.as_str(),
+                direction_str(direction),
                 res.samples.len(),
                 wall_median_ms,
                 archive_bytes_median,
@@ -1591,7 +2098,8 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
             s
         };
         let out = format!(
-            r#"{{"schema_version":1,"sweep":true,"input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            r#"{{"schema_version":1,"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{}}}"#,
+            direction_str(direction),
             entry_counts.total,
             entry_counts.files,
             entry_counts.dirs,
@@ -1624,14 +2132,17 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         }
     } else {
         // Human table (B23: buf_size recorded in every row)
-        println!("sweep results (interleaved, median headline):");
         println!(
-            "| codec | level | threads | buf_size | sink | source_mode | wall_median | wall_min | wall_max | spread | ratio | read MiB/s | write MiB/s | rss |"
+            "sweep results (direction {}, interleaved, median headline):",
+            direction_str(direction)
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        println!(
+            "| codec | level | threads | buf_size | sink | source_mode | wall_median | wall_min | wall_max | spread | ratio | read MiB/s | write MiB/s | decompress MiB/s | rss | status |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for r in &rows {
             println!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.1} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {} | {} |",
                 r.codec,
                 r.level,
                 r.threads,
@@ -1645,10 +2156,12 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
                 stats::fmt_ratio(r.ratio_median),
                 r.read_median,
                 r.write_median,
-                stats::fmt_bytes(r.rss_median)
+                r.decompress_median,
+                stats::fmt_bytes(r.rss_median),
+                r.status
             );
             if let Some(note) = &r.budget_note {
-                println!("| | | | | | | | | | | | | | note: {note} |");
+                println!("| | | | | | | | | | | | | | | note: {note} | |");
             }
         }
         if !skipped.is_empty() {
@@ -1669,14 +2182,38 @@ fn run_sweep(bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> {
         eprintln!("xc: bench archive kept at {}", kept.display());
     }
     crate::archive::clear_interrupted();
-    let any_skipped = sweep_results
-        .iter()
-        .any(|r| r.samples.iter().any(|s| s.skipped.is_some()));
+    let any_skipped = sweep_results.iter().any(|result| {
+        result.samples.iter().any(|sample| sample.skipped.is_some())
+            || result
+                .decompression_samples
+                .iter()
+                .any(|sample| sample.skipped.is_some())
+    });
+    let any_invalid = sweep_results.iter().any(|result| {
+        result
+            .verification
+            .as_ref()
+            .is_some_and(|verification| !verification.valid)
+    });
     if was_interrupted {
         Ok(130)
+    } else if any_invalid {
+        Ok(4)
     } else if any_skipped {
         Ok(2)
     } else {
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn differing_round_trip_hashes_are_invalid() {
+        let verification = verification_from_hashes("source".into(), "decoded".into());
+        assert!(!verification.valid);
+        assert_eq!(verification.status(), "INVALID");
     }
 }

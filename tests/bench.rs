@@ -313,3 +313,115 @@ fn memory_source_refuses_a_corpus_above_the_limit() {
     .stderr(predicates::str::contains("exceeds limit"))
     .stderr(predicates::str::contains("refusing to preload into RAM"));
 }
+
+#[test]
+fn decompression_reuses_one_artifact_for_all_repetitions() {
+    let (_dir, tree) = input_tree();
+    let tree = tree.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--direction",
+        "decompress",
+        "--reps",
+        "3",
+        "--warmup",
+        "2",
+        tree,
+    ]);
+
+    assert_eq!(json["direction"], "decompress");
+    assert_eq!(json["reps_actual"], 3);
+    let samples = json["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    let archive_sizes: Vec<_> = samples
+        .iter()
+        .map(|sample| sample["archive_bytes"].as_u64().unwrap())
+        .collect();
+    assert!(
+        archive_sizes.windows(2).all(|pair| pair[0] == pair[1]),
+        "{archive_sizes:?}"
+    );
+    assert!(stderr.contains("warmup 1/2"), "{stderr}");
+    assert!(
+        stderr.contains("one reusable decompression artifact"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("round-trip:"), "{stderr}");
+}
+
+#[test]
+fn both_reports_separate_decompression_stats_and_valid_hashes() {
+    let (_dir, tree) = input_tree();
+    let tree = tree.to_str().unwrap();
+    let (json, stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--direction",
+        "both",
+        "--reps",
+        "2",
+        "--warmup",
+        "1",
+        tree,
+    ]);
+
+    assert_eq!(json["direction"], "both");
+    assert_eq!(json["reps_actual"], 2);
+    assert_eq!(json["decompression"]["reps_actual"], 2);
+    assert!(json["decompression"]["wall"]["median_ms"].as_f64().unwrap() > 0.0);
+    assert_eq!(json["roundtrip"]["status"], "VALID");
+    assert_eq!(
+        json["roundtrip"]["source_sha256"],
+        json["roundtrip"]["decoded_sha256"]
+    );
+    assert!(stderr.contains("round-trip: VALID"), "{stderr}");
+    assert!(stderr.contains("decompress rep 2/2"), "{stderr}");
+}
+
+#[test]
+fn mixed_codec_both_sweep_keeps_one_artifact_per_config() {
+    let (_dir, tree) = input_tree();
+    let tree = tree.to_str().unwrap();
+    let (json, _stderr) = run_json(&[
+        "bench",
+        "--json",
+        "--direction",
+        "both",
+        "--codecs",
+        "zstd,xz",
+        "--levels",
+        "3",
+        "--threads",
+        "1",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        tree,
+    ]);
+
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| {
+        result["decompression"]["reps_actual"] == 1 && result["roundtrip"]["status"] == "VALID"
+    }));
+}
+
+#[test]
+fn null_sink_is_rejected_when_decompression_needs_an_artifact() {
+    let (_dir, input) = input_file();
+    xc().args([
+        "bench",
+        "--direction",
+        "both",
+        "--sink",
+        "null",
+        input.to_str().unwrap(),
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicates::str::contains(
+        "decompression needs a reusable artifact",
+    ));
+}

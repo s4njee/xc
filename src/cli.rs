@@ -1,4 +1,4 @@
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -280,6 +280,10 @@ pub struct BenchCli {
     #[arg(long, value_name = "MODE", default_value = "warm")]
     pub source_mode: String,
 
+    /// Benchmark compression, decompression, or both (both verifies the round trip)
+    #[arg(long, value_enum, default_value_t = BenchDirection::Compress)]
+    pub direction: BenchDirection,
+
     /// Show wall, user, sys CPU time and CPU efficiency (B1)
     #[arg(
         long,
@@ -289,6 +293,13 @@ pub struct BenchCli {
         default_missing_value = ""
     )]
     pub stats: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BenchDirection {
+    Compress,
+    Decompress,
+    Both,
 }
 
 impl BenchCli {

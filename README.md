@@ -194,6 +194,7 @@ interleaved across configurations:
 xc bench --levels 1,3,9,19 --threads 1,2,4,0 --codecs zstd,xz,gzip folder
 xc bench --buf-sizes 64k,256k,1M,4M folder
 xc bench --sink null --source-mode memory folder
+xc bench --direction both --levels 3,9,19 folder
 ```
 
 `--sink null` discards archive data while retaining its final byte count and a
@@ -201,3 +202,11 @@ CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
 the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.
 `cold` means no deliberate pre-read—it does not evict the operating system page
 cache (explicit cache control is tracked separately in B18).
+
+`--direction decompress` builds one untimed artifact per configuration and
+reuses it for every decompression warmup and repetition. `--direction both`
+reports compression and decompression separately, extracts once outside the
+timed intervals, and compares SHA-256 content hashes. A mismatch is emitted as
+`INVALID` (and exits 4), so a fast but incorrect round trip cannot appear as a
+valid benchmark row. Null output is compression-only because decompression
+requires a reusable artifact.

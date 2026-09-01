@@ -452,6 +452,19 @@ Acceptance:
   have used.
 - 64 clippy warnings, all style-level (`collapsible_if`, `obfuscated_if_else`,
   `derivable_impls`).
+- **The sparse tests are intermittently flaky under parallel execution**, which
+  will make CI fail at random. Observed three times: twice during full
+  `cargo test --no-fail-fast` runs (`spool_sparse_extents_skips_holes_and_verifies`
+  and `detects_leading_middle_trailing_and_allhole_layouts`, i.e. the family
+  rather than one test), and once in ten runs of the unit binary. It did **not**
+  reproduce in 8 runs of the sparse tests alone, nor in 25 further runs of the
+  full unit binary, so the rate is low and load-dependent — roughly 1-3%, and
+  worst when many test binaries run concurrently. I was unable to capture the
+  assertion text despite 35+ attempts, so the cause is uncharacterized; the
+  likely candidates are an APFS `SEEK_HOLE`/`SEEK_DATA` allocation assumption
+  that does not hold under filesystem pressure, or temp-path contention between
+  concurrent tests. Diagnose before trusting a green run: a suite that fails 1
+  time in 50 is not green, it is untrustworthy.
 
 Acceptance:
 

@@ -1,0 +1,538 @@
+# xc — performance and polish backlog (ship gate)
+
+Stories that take `xc` from "feature-rich on a checkout" to **shippable**. The
+product question for this backlog is:
+
+> When someone replaces `tar | zstd` with `xc` on a real tree, do they get an
+> archive they can read back, at a speed and polish level that does not make
+> them regret the swap?
+
+This is deliberately *not* a feature backlog. Feature work lives in
+[backlogv2.md](backlogv2.md); benchmark-harness work lives in
+[BENCHMARKS-BACKLOG.md](BENCHMARKS-BACKLOG.md). Everything here is either a
+correctness/performance defect in an already-shipped code path, or a rough edge
+a first-time user hits in the first ten minutes.
+
+## Measured baseline (2026-09-01)
+
+All figures from this working tree at `a1c45ce`, release build, macOS 25.6,
+10 logical cores, APFS. Commands are reproducible as written.
+
+Two corpora: a **bulk** corpus (1 GiB of mixed-entropy data in 4 files) and a
+**real metadata-heavy** corpus (`corpora/split` — 391,845 congressional
+JSON/XML files, 3.1 GiB, ~8 KB average).
+
+| Workload | xc | system tools | Ratio |
+|---|---|---|---|
+| **Pack** 1 GiB bulk, level 3, `-T0` | 1.44s / 0.66 user / **1.22 sys** | 0.50s / 0.67 user / **0.66 sys** | **2.9× slower** |
+| **Pack** 1 GiB bulk, default `balanced` (L11) | 1.89s, **377 MB** peak RSS | — (not level-matched) | see note |
+| **Pack** 391,845 files, level 3, `-T0` | **152.4s** / 8.1 user / 100.0 sys, 131,952,369 B | 308.5s / 15.9 user / 244.0 sys, 131,822,980 B | **2.0× faster**, same size |
+| **Unpack** 1 GiB bulk | 2.25s (1.89 sys) | 1.10s (1.31 sys) | **2.0× slower** |
+| **Unpack** 5,008 small files (synthetic) | 3.25s (3.07 sys) | 0.76s (0.67 sys) | 4.3× slower |
+| **Unpack** 391,845 files | **372.4s** / 12.3 user / 313.9 sys | 245.1s / 13.3 user / 213.2 sys | **1.5× slower** |
+| List/check/unpack a 9 GiB tree | **fails, exit 4** | works | — |
+
+Read this table carefully, because it does not say "xc is slow":
+
+- **Pack on metadata-heavy trees is already a win — on speed only.** On the
+  real 391k-file corpus xc beats `tar | zstd` by 2.0×. This is the flagship
+  workload and it does not need rescuing.
+- **xc has no compression advantage.** An earlier draft of this table claimed a
+  22% smaller archive. That was wrong, and the mistake is worth recording so it
+  is not repeated: the comparison was not like-for-like. macOS bsdtar stores
+  `com.apple.provenance` (which macOS stamps on nearly every file) as a pax
+  `SCHILY.xattr` header per member, and it walks in readdir order while xc
+  sorts. Correcting both — `tar --format=ustar --no-xattrs -n` over a sorted
+  file list — the two archives come out within 0.1% of each other, with **xc
+  marginally larger**. At the same level, on the same bytes, zstd is zstd. The
+  README documents this under "Comparing archive sizes against macOS `tar`".
+  Any future ratio claim must control for xattrs and entry order.
+- **Pack on bulk data is the regression.** The 1 GiB corpus has only four
+  files, so per-entry overhead cannot explain the gap: user time is identical
+  and system time nearly doubles. That is one extra write plus one extra read
+  of every byte — see S2.
+- **Unpack is slower in every shape**, and is where the remaining work is — but
+  trust the 391k row (**1.5×**) over the 5,008-file synthetic row (4.3×). The
+  small synthetic corpus is only 148 MB and is dominated by fixed per-run costs;
+  at real scale the gap narrows considerably. Size S4 against 1.5×, not 4.3×.
+  In absolute terms it is still ~127s of avoidable wall time and ~100s of
+  avoidable system time on a single restore (~256 µs of extra kernel time per
+  file), which is worth reclaiming but is not a crisis.
+- Level-3 bulk output sizes matched within 0.001% (604,588,506 vs 604,596,325
+  bytes), so the level-3 rows compare identical compression work.
+- The `balanced` row is **not** a fair speed comparison — `balanced` resolves to
+  zstd level 11 (`xc pack --explain`), against `zstd -3`, so xc is doing far
+  more compression work there. It is listed only for its **377 MB peak RSS**,
+  which is worth a look on memory-constrained hosts: it is 3× the level-3
+  figure and is set by zstd window size × 10 workers. If it proves to be a
+  problem, cap worker count by available memory rather than by core count —
+  file that as a follow-up, not as part of S2.
+
+Across every row, **user time is at or below the system tools' — the gap is
+always system time.** xc is not computing more; it is doing more I/O and more
+syscalls than the work requires.
+
+Reproduce the headline row:
+
+```bash
+/usr/bin/time -p xc pack CORPUS out.tar.zst -q --level 3 --threads 0
+```
+
+```bash
+/usr/bin/time -p sh -c 'tar cf - CORPUS | zstd -3 -T0 -q -o sys.tar.zst'
+```
+
+Other baseline facts:
+
+- Test suite: **296 pass, 1 fail** (`readme_documents_e0_shorthand_reference`)
+- Build: **32 rustc dead-code warnings**, **64 clippy warnings**, 0 errors
+- Binary: **7.21 MB**; with `lto="fat"`/`codegen-units=1`/`strip` it is **4.43 MB**
+- Startup: ~7 ms per invocation — healthy, no action needed
+- Man page and bash/zsh/fish completions already generate into `docs/generated/`
+
+---
+
+## E7b — Buildable and distributable
+
+### S13 — Commit the tree that actually builds `xc` · P0 · S · Partly done (2026-09-01)
+
+**As a** new contributor or packager
+**I want** `git clone && cargo build` to produce the `xc` that exists today
+**so that** the project is not one laptop away from being lost.
+
+*Corrected 2026-09-01. An earlier draft claimed a fresh clone fails to build,
+reasoning that `Cargo.toml` patches `lzma-rust2` to an untracked `vendor/` path.
+That was wrong: a clean clone built fine. The patched manifest was itself
+uncommitted, so `HEAD` never referenced `vendor/` at all. The hazard was latent,
+not active.*
+
+**Done.** `vendor/lzma-rust2` and the `[patch.crates-io]` section that requires
+it are now committed together (`173a674`), which is what closes the latent
+breakage — committing either alone breaks every clone at dependency resolution.
+The vendored copy is pruned to 1.8 MB from 441 MB, with `vendor/README.md`
+recording provenance (upstream `e7b2aa1`, tag `v0.20.0`) and
+`vendor/lzma-rust2.patch` the exact delta. `corpora/` is now ignored
+(`ccad752`); it is 62 GB in the repo root and the only rule had been `/target`.
+A clean clone of the new `HEAD` builds, verified.
+
+**Remaining.** `HEAD` is still not the project:
+
+| | tracked | still uncommitted |
+|---|---|---|
+| `src/` files | 22 | **16** |
+| tracked files modified | — | **29** |
+
+ZIP, backup, sparse, links, manifest, password, profile, selection, xattrs,
+volumes, and the 7z worker pool exist only in one working tree. A clone gets a
+coherent but much older `xc`.
+
+Acceptance:
+
+- ~~`vendor/lzma-rust2` committed with `Cargo.toml`'s patch section~~ done
+- ~~`vendor/` records upstream revision and local delta~~ done
+- ~~`.gitignore` covers `corpora/`~~ done
+- The remaining 16 source files and 29 modified files are committed, so `HEAD`
+  builds the `xc` this backlog describes
+- CI builds from a scratch clone, not an incremental working tree, so a future
+  manifest/vendor split cannot ship silently
+
+### S14 — Retire the `lzma-rust2` fork · P2 · S
+
+**As a** maintainer
+**I want** to depend on a released `lzma-rust2`
+**so that** there is no vendored crate to rebase.
+
+The fork carries exactly two changes, and the first is an upstream bug rather
+than an `xc`-specific need:
+
+**`WorkPool::drop` joins workers that cannot exit.** A worker that has finished
+a unit parks in `result_tx.send()` on a `sync_channel(1)`. Neither the shutdown
+flag nor the closed work queue reaches it there, and `result_rx` is a field of
+`WorkPool`, so it is still alive for the whole of `drop`. The join therefore
+blocks forever whenever the pool is dropped with results outstanding — every
+error path. Upstream's own comment (`0.20.0`) shows the no-join behaviour was
+deliberate; the join is the regression.
+
+Reproduction, at the `xc` level: `xc -c --format 7z --threads 8` writing a
+400 MB member to a full volume hung indefinitely instead of reporting `ENOSPC`.
+At the library level: build an `Lzma2WriterMt` with 8 workers, write ~256 MiB,
+then drop it without `finish()`.
+
+The second change (producer backpressure in `lzma2_writer_mt.rs`) is a genuine
+behaviour change upstream may not want, and may need to stay local or become an
+option.
+
+Acceptance:
+
+- The deadlock is reported upstream with the reproduction above
+- If accepted and released, the fork drops to the backpressure change alone, or
+  disappears if that lands too
+- `vendor/README.md` and `Cargo.toml`'s patch comment are removed with it
+
+---
+
+## E8 — Archives xc can actually read back
+
+### S1 — Remove the 8 GiB decode ceiling · P0 · L
+
+**As a** user who packed a large tree with `xc`
+**I want** `xc` to list, check, and unpack the archive it just wrote
+**so that** the tool is not a one-way door.
+
+`extract_tar`, `test_tar`, and `list_tar` (`src/archive/extract.rs:116`, `:640`,
+`:1488`) each decode the whole archive into a `tempfile`, then read that spool
+twice — once for `validate_tar`, once for the real pass. `copy_bounded`
+(`src/archive/extract.rs:604`) aborts when the decoded tar exceeds
+`MAX_TAR_VALIDATION_SPOOL` = 8 GiB.
+
+Observed today:
+
+```
+$ xc pack big9 big9.tar.zst -q --level 3     # 9 GiB tree -> 884 KB archive, OK
+$ xc list big9.tar.zst
+xc: decoded tar exceeds the 8 GiB validation-spool limit    # exit 4
+$ xc check big9.tar.zst                                     # exit 4
+$ xc unpack big9.tar.zst --output u9                        # exit 4
+$ zstd -dc big9.tar.zst | tar tf -                           # works fine
+```
+
+`xc` writes archives it cannot read. With S13, one of the two P0 defects.
+
+Acceptance:
+
+- `list`, `check`, and `unpack` succeed on archives of arbitrary decoded size,
+  bounded by destination space rather than by temp space
+- `list` never spools archive *data* — it is a metadata-only streaming pass and
+  its temp-space use is O(1) in archive size
+- The A3 "validate before materializing" guarantee is preserved by validating
+  into the staging tree (which A2 already discards atomically on failure)
+  rather than by pre-spooling the decoded stream
+- Any remaining resource ceiling is a documented, configurable A5 limit with a
+  message naming the limit and the flag to raise it — never a silent hard cap
+- Regression test packs and then round-trips a tree that decodes to > 8 GiB
+
+### S2 — Stop spooling every source file during pack · P1 · L
+
+**As a** user packing a large tree
+**I want** source bytes to reach the compressor once
+**so that** packing is not gated on writing a second copy to the temp volume.
+
+`append_entry` calls `source::spool_regular_file` (`src/source.rs:82`) for every
+regular file: the file is copied into a `tempfile`, then read back out to feed
+`builder.append_data`. Every packed byte is written and re-read through the
+filesystem in addition to being read from the source.
+
+This is the measured 2.9× bulk gap. The 1 GiB corpus has only **four** files, so
+per-entry overhead cannot explain it; user time is identical and system time
+nearly doubles, which is exactly one extra write plus one extra read of 1 GiB.
+
+The spool costs on metadata-heavy trees too, it is just masked there by xc
+already winning: the 391k-file pack spent **111.7s of system time for 9.1s of
+user time** — roughly 285 µs of kernel time per file, against a mean file size
+of 8 KB. Closing this should widen an existing 2.2× win rather than merely
+recover parity.
+
+The spool exists for a real reason (A7: a source that changes mid-write must not
+produce a torn member, and tar commits the size in the header before the data).
+The fix is to keep the guarantee without the round trip.
+
+Acceptance:
+
+- Regular files stream directly from source into the container writer
+- A source that changes size or identity mid-read still fails closed: the
+  archive is written to a temp path and committed atomically (`archive/mod.rs:720`),
+  so aborting the whole archive is sufficient and no torn member can be published
+- `--level 3 --threads 0` pack of the 1 GiB corpus lands within 20% of
+  `tar | zstd -3 -T0` wall time
+- Spooling remains available where a format genuinely needs a seekable member
+  (7z/ZIP), selected per-format rather than unconditionally
+- A7's existing change-detection tests still pass unmodified
+
+### S3 — One open and one stat per source entry · P1 · M
+
+**As a** user packing a tree with many files
+**I want** per-file syscalls proportional to the work
+**so that** metadata-heavy trees are not dominated by redundant probing.
+
+Per regular file, the pack path currently performs:
+
+- `fs::symlink_metadata` in `write_tar` purely to compute a size for
+  `progress.log_entry` (`src/archive/tar.rs:366`) — issued even under `-q`,
+  where `log_entry` returns immediately
+- `entry.snapshot.verify()` (a stat) at `append_entry` entry, and again after
+  append (`src/archive/tar.rs:489`, `:506`, `:525`, `:544`)
+- `fs::symlink_metadata` again inside `append_entry` (`:490`)
+- `File::open` inside `detect_sparse` (`src/sparse.rs:65`), then a **second**
+  `File::open` inside `spool_regular_file` (`src/source.rs:84`)
+
+That is 3–4 stats and 2 opens where 1 stat and 1 open would do.
+
+Acceptance:
+
+- One `openat`/`fstat` per entry, with the resulting handle and metadata reused
+  by sparse detection, snapshot verification, and the data read
+- Progress-only metadata work is not performed when the bar is disabled
+- Sparse detection runs against the already-open descriptor
+- Syscall count per entry is asserted by a test on a fixed fixture tree so the
+  regression is caught mechanically
+
+### S4 — Cache the staging parent across committed members · P1 · M
+
+**As a** user restoring a deep tree with many files
+**I want** commit to not re-walk the directory chain per member
+**so that** restore cost scales with file count, not file count × depth.
+
+`move_staged_leaf` (`src/archive/extract.rs:1157`) reopens the destination root
+with `open_directory_no_follow` and then walks every path component with
+`open_child_directory_no_follow` (`:1164`, `:1175`) for **each** member before
+its `linkat`. `move_existing_to_backup` (`:1209`, `:1220`) repeats the same walk,
+as does the resolver at `:1075`. For a tree 6 levels deep that is ~6 extra
+`openat` calls per file.
+
+On the real 391k-file corpus this shows up as **313.9s of system time against
+12.3s of user time** — 1.5× the system tools' wall clock, or ~256 µs of extra
+kernel time per restored file. Restore is entirely syscall-bound, not
+decode-bound.
+
+Tar members arrive in sorted order, so consecutive members almost always share
+a parent directory.
+
+Acceptance:
+
+- The most recently used staging parent descriptor is cached and reused when
+  the next member shares it
+- The no-follow safety property is unchanged — the cache holds descriptors
+  obtained through the same validated walk, never a re-resolved path
+- Unpack of `corpora/split` (391,845 files) lands within 15% of
+  `zstd -dc | tar x` — i.e. under ~280s against the 245s baseline, from 372s today
+- Symlink-escape and TOCTOU tests in `tests/extract.rs` still pass
+
+### S5 — Buffer extraction writes to the configured size · P2 · S
+
+**As a** user restoring an archive
+**I want** file writes to use the same buffer size as the rest of the pipeline
+**so that** restore does not issue an 8 KiB write syscall per chunk.
+
+`io::copy(entry, &mut file)` (`src/archive/extract.rs:598`) and
+`io::copy(&mut reader, &mut file)` (`:1584`) write to a bare `File`. `io::copy`
+uses an 8 KiB stack buffer, so a 1 MiB member costs 128 write syscalls while
+every other stage of the pipeline is already using `job.buf_size` (1 MiB
+default, `src/plan.rs:1318`).
+
+Acceptance:
+
+- Extraction file writes go through `BufWriter::with_capacity(job.buf_size, …)`
+  like the create path already does
+- `--buf-size` and `XC_BUF_SIZE` visibly affect restore, not just create
+- Sparse and PAX-sparse paths keep their existing hole-preserving behavior
+
+### S6 — Make progress bookkeeping free when the bar is off · P2 · S
+
+**As a** user running `xc -q` in a script
+**I want** no progress work at all
+**so that** quiet mode is actually cheaper than interactive mode.
+
+`Progress::set_message` (`src/progress.rs:85`) has no early-out: it calls
+`msg.to_string()`, then `safe_message()`, then locks the state mutex and stores
+the string — per entry — before `refresh()` checks whether a bar exists and
+returns. Call sites add their own eager allocation, e.g.
+`progress.set_message(entry.name.display().to_string())`
+(`src/archive/tar.rs:369`).
+
+Acceptance:
+
+- `set_message` and `set_current` return before allocating when `bar` is `None`
+- Call sites pass something lazily formattable rather than a pre-built `String`
+- `refresh()` does not rebuild its ratio/message strings when nothing changed
+- `-q` is measurably not slower than the default on a 100k-file tree
+
+### S7 — Decide and document the parallelism story · P2 · L
+
+**As a** user on a multi-core machine
+**I want** `xc` to use my cores for the part that is actually slow
+**so that** `--threads` means something beyond the codec's internal pool.
+
+There is no threading anywhere in the pack/unpack paths outside the codec
+libraries' internal workers (`zstd` `nbWorkers`, `liblzma` MT encoder). Walking,
+reading, tar framing, member validation, and file writing are all serial. On
+metadata-heavy trees the codec pool starves and `--threads 0` buys almost
+nothing: the 391k-file pack consumed 120.8s of CPU over 169.6s of wall time —
+**0.71 cores on a 10-core machine**, with 92% of that CPU in the kernel.
+
+This is the largest remaining headroom in the tool, and it only becomes worth
+attacking after S2/S3 stop the serial path from being syscall-bound.
+
+Acceptance:
+
+- A decision is recorded on whether pack-side file reading and unpack-side
+  member writing are parallelized, or explicitly kept serial
+- If kept serial, `--threads` help text and `--explain` say plainly that it
+  controls codec workers only
+- If parallelized, output remains byte-identical for a given input and level
+  (the reproducibility promise in A12 is not weakened)
+
+---
+
+## E9 — First-ten-minutes polish
+
+### S8 — Fix `xc info` formatting · P2 · S
+
+**As a** user inspecting an archive
+**I want** aligned, human-readable output
+**so that** `info` looks like a finished tool.
+
+Current output:
+
+```
+regular files:    4
+links:             0
+logical size:      1073741824
+mtime range:       1788293156..1788293157
+```
+
+Three defects, all in `src/archive/info.rs:219-235`:
+
+1. **Columns are misaligned by one.** Padding is hardcoded per line, so
+   `links:`, `logical size:`, `compressed size:`, and `mtime range:` sit one
+   column right of `regular files:` and `directories:`.
+2. **Raw byte counts.** `1073741824` should read `1.00 GiB`. `indicatif`'s
+   `HumanBytes` is already a dependency and already used in `src/progress.rs`.
+3. **Raw epoch seconds.** `1788293156..1788293157` should be dates; the `time`
+   crate is already a dependency.
+
+Acceptance:
+
+- Labels and values are aligned from a single width constant, not per-line literals
+- Sizes render human-readable, with exact bytes still available under `--json`
+- Timestamps render as dates in a stable format
+- A test asserts alignment so it cannot silently drift again
+
+### S9 — Errors that name the archive and the next step · P2 · S
+
+**As a** user hitting a bad archive
+**I want** the message to say which file and what to do
+**so that** the error teaches the next command, as A45 promises elsewhere.
+
+```
+$ xc check corrupt.tar.zst
+xc: incomplete frame                       # which file? what now?
+
+$ xc unpack /nope/missing.tar.zst
+xc: /nope: No such file or directory       # names the parent, not the argument
+```
+
+Acceptance:
+
+- Decode failures name the archive path and the offset or member where decoding
+  stopped
+- A truncated archive is distinguished from a corrupt one, and suggests
+  `xc check` / `--partial` where those help
+- Not-found errors name the path the user actually typed
+- Exit codes stay as they are (3 = I/O, 4 = format/limit); only messages change
+
+### S10 — Get the tree to zero warnings and green tests · P2 · M
+
+**As a** contributor
+**I want** a clean build and a passing suite
+**so that** a new warning or failure is a signal instead of noise.
+
+- `readme_documents_e0_shorthand_reference` fails: README is missing the
+  `### E0 shorthand reference` section (plus `#### NAME`, `#### SYNOPSIS`,
+  `#### COMMANDS`, `xc pack SOURCE... [ARCHIVE]`) that `tests/documentation.rs:42`
+  requires. Either restore the section or retire the assertion — but not leave
+  a red suite.
+- 32 rustc dead-code warnings, concentrated in `src/external.rs`, `src/stats.rs`,
+  `src/bench.rs`, and `src/profile.rs`. **`src/external.rs` is 719 lines with
+  zero `external::` references anywhere outside itself**, yet is still compiled
+  in via `mod external;` (`src/main.rs:10`) — it is an external-tool comparison
+  harness that nothing calls. Delete it, or feature-gate it behind `bench` if
+  BENCHMARKS-BACKLOG work still needs it.
+- `src/stats.rs` carries a similar unused cluster (`ChildSnapshot`,
+  `child_cpu_times`, `child_peak_rss_bytes`) that only the dead harness would
+  have used.
+- 64 clippy warnings, all style-level (`collapsible_if`, `obfuscated_if_else`,
+  `derivable_impls`).
+
+Acceptance:
+
+- `cargo test` is green
+- `cargo build` and `cargo clippy --all-targets` are warning-free
+- CI fails on new warnings (`-D warnings`) so the tree stays clean
+
+### S11 — Tune the release profile · P3 · S
+
+**As a** user installing `xc`
+**I want** a smaller, faster binary
+**so that** distribution is cheap.
+
+`Cargo.toml` has no `[profile.release]`, so the build uses `codegen-units=16`,
+no LTO, and no symbol stripping. Measured: adding `lto = "fat"`,
+`codegen-units = 1`, `strip = true` takes the binary from **7,211,696 to
+4,429,136 bytes (−38.6%)**, at a cost of ~1m30s of clean release build time.
+
+Acceptance:
+
+- `[profile.release]` sets LTO, `codegen-units = 1`, and `strip`
+- `panic` strategy is a deliberate choice, recorded — note `panic = "abort"`
+  interacts with the SIGINT temp-file cleanup contract in `ctrlc`
+- A `dist` profile is used for tagged builds if clean-build time becomes a
+  problem for routine development
+
+### S12 — Wire up the release artifacts · P3 · M
+
+**As a** user who wants to install `xc`
+**I want** a real release
+**so that** `cargo install --path .` is not the only option.
+
+The man page and bash/zsh/fish completions already generate into
+`docs/generated/`, which is most of the work. What is missing is delivery.
+
+Acceptance:
+
+- Tagged builds publish binaries for macOS (arm64, x86_64) and Linux
+  (x86_64, arm64), with checksums
+- `xc --version` reports the tag and commit
+- Install docs cover the completions and man page, and where they go
+- A published `CHANGELOG.md` covers the v2 surface
+
+---
+
+## Ship gate
+
+`xc` is shippable when:
+
+1. **S13 is closed.** `HEAD` builds, but it is an older `xc`: 16 source files,
+   the vendored fork, and every recent feature live only in one working tree.
+   Nothing else on this list is real until the code is in git.
+2. **S1 is closed.** Until then `xc` produces archives it cannot read, which no
+   amount of polish compensates for.
+3. **S2–S4 are closed** and the baseline table is re-measured against both
+   corpora: bulk pack within 20% of `tar | zstd`, unpack on `corpora/split`
+   within 15%, and the existing 2.0× metadata-heavy pack win preserved or
+   improved. No row may regress. Comparisons must be like-for-like
+   (`--format=ustar --no-xattrs -n`, sorted input) or the numbers mean nothing.
+4. **S10 is closed.** Green suite, no warnings.
+5. **S8, S9, S11 are closed.** The tool looks and reads like a finished product.
+
+S5–S7 and S12 are strongly desirable but not blocking.
+
+## Sequencing
+
+| Slice | Items | Why this order |
+|---|---|---|
+| 0 — In version control | S13 | The current `xc` exists only in one working tree; do this first, it is an afternoon |
+| 1 — Unblock | S1 | The only correctness blocker; also removes the double-decode that S4 would otherwise be measured against |
+| 2 — Pack throughput | S2, S3 | Same code path; S3's single-handle refactor is what makes S2's direct streaming clean |
+| 3 — Restore throughput | S4, S5 | Both in the extract commit path, both pure system-time wins |
+| 4 — Finish | S8, S9, S10, S11 | Independent, parallelizable, low risk |
+| 5 — Deliver | S6, S7, S12 | S7's decision may reopen S2/S4; do it after the serial path is fast |
+
+## Cross-cutting rules
+
+- Every performance item states its measurement command and its target ratio.
+  "Faster" without a number does not close an item.
+- No performance change may weaken A1–A4 (conflict policy, transactional
+  extraction, validate-before-materialize, race-resistant writes). Where a
+  guarantee is preserved by a different mechanism, the item says which.
+- Re-measure the baseline table on the same corpus after each slice and record
+  it, so regressions are visible.

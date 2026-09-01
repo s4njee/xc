@@ -1,28 +1,26 @@
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "xc",
     version,
-    about = "A uniform front end for zstd, tar, and 7z",
+    about = "Pack, inspect, check, and safely unpack archives",
     arg_required_else_help = true,
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true,
     after_help = "\
-Examples:
-  xc --zstd -19 -T0 folder file.tar.zst
-  xc folder out.tar.zst
-  xc -x backup.tar.zst ./restore
-  xc -l backup.tar.zst
-  xc --zstd -19 bigfile.bin bigfile.bin.zst
-  xc bench --help
+Core jobs:
+  xc pack photos/                  pack with a safe derived destination
+  xc list photos.tar.zst           see what is inside
+  xc check photos.tar.zst          decode and validate without writing
+  xc unpack photos.tar.zst         restore into an isolated directory
+  xc -x --member path ARCHIVE DIR  restore one selected member
 
-Compression level is -N (e.g. -19). Threads are -TN (e.g. -T0 for all cores).
-A file named -19 is reachable as ./-19 or after --.
-A single argument that looks like an archive is extracted into the current directory.
-Benchmarking: measurement in Rust via `xc bench`, orchestration optional
-(`scripts/bench.py` shells out to it).
+Run `xc help examples` for copyable examples, profiles, and SSH streaming.
+Advanced codec switches remain available: --zstd, --gzip, --xz, --bzip2,
+--tar, --zip, --7z, --level, and --threads. A filename beginning with '-' is
+reachable after `--`.
 "
 )]
 pub struct Cli {
@@ -50,6 +48,10 @@ pub struct Cli {
     #[arg(long, group = "codec")]
     pub gzip: bool,
 
+    /// bzip2 codec
+    #[arg(long = "bzip2", alias = "bz2", group = "codec")]
+    pub bzip2: bool,
+
     /// xz/LZMA2 codec
     #[arg(long, group = "codec")]
     pub xz: bool,
@@ -57,6 +59,34 @@ pub struct Cli {
     /// 7z container
     #[arg(long = "7z", group = "codec")]
     pub seven_z: bool,
+
+    /// ZIP container
+    #[arg(long, group = "codec")]
+    pub zip: bool,
+
+    /// Read an archive password from a file (the final line ending is ignored)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["password_env", "password_fd", "password_prompt"])]
+    pub password_file: Option<PathBuf>,
+
+    /// Read an archive password from an environment variable
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["password_file", "password_fd", "password_prompt"])]
+    pub password_env: Option<String>,
+
+    /// Read an archive password from an inherited file descriptor
+    #[arg(long, value_name = "FD", conflicts_with_all = ["password_file", "password_env", "password_prompt"])]
+    pub password_fd: Option<u32>,
+
+    /// Prompt for an archive password without echoing it
+    #[arg(long, conflicts_with_all = ["password_file", "password_env", "password_fd"])]
+    pub password_prompt: bool,
+
+    /// Explicit archive format, primarily for stdin where extension inference is unavailable
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["zstd", "gzip", "bzip2", "xz", "seven_z", "zip", "tar"]
+    )]
+    pub format: Option<ArchiveFormat>,
 
     /// tar with no compression
     #[arg(long, group = "codec")]
@@ -84,6 +114,10 @@ pub struct Cli {
     #[arg(long)]
     pub ultra: bool,
 
+    /// XZ extreme mode (like xz -e)
+    #[arg(short = 'e', long)]
+    pub extreme: bool,
+
     /// zstd negative levels
     #[arg(
         long,
@@ -98,6 +132,42 @@ pub struct Cli {
     #[arg(short, long)]
     pub force: bool,
 
+    /// Keep existing extracted paths (the default)
+    #[arg(long, group = "extract-conflict")]
+    pub keep_existing: bool,
+
+    /// Replace existing extracted files and links; never removes a non-empty directory
+    #[arg(long, group = "extract-conflict")]
+    pub overwrite: bool,
+
+    /// Replace an extracted path only when the archive member is newer
+    #[arg(long, group = "extract-conflict")]
+    pub overwrite_if_newer: bool,
+
+    /// Stop extraction at the first existing-path conflict
+    #[arg(long, group = "extract-conflict")]
+    pub fail_on_conflict: bool,
+
+    /// Write directly into the extraction destination instead of staging first
+    #[arg(long)]
+    pub in_place: bool,
+
+    /// Treat an extract destination as a raw-stream output file rather than a directory
+    #[arg(long, hide = true)]
+    pub raw_output_file: bool,
+
+    /// Restore metadata group: mode, times, ownership, xattrs, acls, security, or all (repeatable)
+    #[arg(long, value_name = "GROUP", value_delimiter = ',', action = ArgAction::Append)]
+    pub preserve: Vec<String>,
+
+    /// Do not restore metadata group: mode, times, ownership, xattrs, acls, security, or all (repeatable)
+    #[arg(long = "no-preserve", value_name = "GROUP", value_delimiter = ',', action = ArgAction::Append)]
+    pub no_preserve: Vec<String>,
+
+    /// Fail if extended metadata cannot be stored or restored
+    #[arg(long)]
+    pub strict_metadata: bool,
+
     /// Keep sources (default; present for muscle memory)
     #[arg(short = 'k', long, conflicts_with = "remove")]
     pub keep: bool,
@@ -105,6 +175,10 @@ pub struct Cli {
     /// Delete sources after a successful create (requires --force if not a TTY)
     #[arg(long, conflicts_with = "keep")]
     pub remove: bool,
+
+    /// Commit an archive with unreadable or changed sources omitted
+    #[arg(long)]
+    pub allow_partial: bool,
 
     /// Per-entry logging; repeat for sizes
     #[arg(short, long, action = ArgAction::Count)]
@@ -118,6 +192,30 @@ pub struct Cli {
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
     pub exclude: Vec<String>,
 
+    /// Include archive members matching a glob (repeatable; list/test/extract)
+    #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
+    pub include: Vec<String>,
+
+    /// Select an exact archive member (repeatable; list/test/extract)
+    #[arg(long, value_name = "NAME", action = ArgAction::Append)]
+    pub member: Vec<String>,
+
+    /// Read exact archive member names from a file (repeatable)
+    #[arg(long, value_name = "FILE", action = ArgAction::Append)]
+    pub members_from: Vec<PathBuf>,
+
+    /// Read create sources from a file (repeatable; use - for stdin)
+    #[arg(long, value_name = "FILE", action = ArgAction::Append)]
+    pub files_from: Vec<PathBuf>,
+
+    /// Treat --files-from records as literal paths, including leading dashes
+    #[arg(long)]
+    pub verbatim_files_from: bool,
+
+    /// Read --members-from or --files-from records as NUL-delimited
+    #[arg(long)]
+    pub null: bool,
+
     /// File of exclude globs, one per line
     #[arg(long, value_name = "FILE", action = ArgAction::Append)]
     pub exclude_from: Vec<PathBuf>,
@@ -130,6 +228,11 @@ pub struct Cli {
     #[arg(long)]
     pub dereference: bool,
 
+    /// How to handle symlinks and hard links the container cannot store
+    /// (ZIP hard links, 7z links, ...): fail, skip, or dereference
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub links: Option<LinksPolicy>,
+
     /// Extract-side path stripping
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub strip_components: u32,
@@ -138,9 +241,33 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Emit stable versioned JSON: a dry-run plan, or a test verification result
+    #[arg(long)]
+    pub json: bool,
+
     /// I/O buffer size (e.g. 64k, 256k, 1M, 4M); overrides XC_BUF_SIZE (B23)
     #[arg(long, value_name = "BYTES")]
     pub buf_size: Option<String>,
+
+    /// Split the completed archive into numbered parts (e.g. 700M, 4G)
+    #[arg(long, value_name = "BYTES")]
+    pub volume_size: Option<String>,
+
+    /// Embed a versioned SHA-256 content and metadata manifest
+    #[arg(long)]
+    pub manifest: bool,
+
+    /// Sign the embedded manifest with an unencrypted Minisign secret key
+    #[arg(long, value_name = "FILE")]
+    pub manifest_signing_key: Option<PathBuf>,
+
+    /// Minisign public key used to verify an embedded manifest signature
+    #[arg(long, value_name = "FILE")]
+    pub manifest_public_key: Option<PathBuf>,
+
+    /// Require a valid embedded Minisign signature when testing or extracting
+    #[arg(long)]
+    pub require_signature: bool,
 
     /// Show wall, user, sys CPU time and CPU efficiency (B1). Goes to stderr.
     #[arg(
@@ -162,8 +289,462 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Pack SOURCE... into a tar.zst archive
+    #[command(
+        long_about = "Pack SOURCE... into a tar.zst archive.\n\nExamples:\n  xc pack photos/\n  xc pack photos/ backup.tar.zst\n  xc pack photos/ notes/ --output backup.tar.zst"
+    )]
+    Pack(PackCli),
+    /// Unpack an archive into an isolated directory
+    #[command(
+        long_about = "Unpack an archive into an isolated directory.\n\nExamples:\n  xc unpack photos.tar.zst\n  xc unpack photos.tar.zst --here"
+    )]
+    Unpack(UnpackCli),
+    /// Check an archive without writing files
+    #[command(
+        after_help = "Examples:\n  xc check photos.tar.zst\n  xc check photos.tar.zst --json"
+    )]
+    Check(CheckCli),
     /// Benchmark compression (measurement in Rust, orchestration optional)
     Bench(BenchCli),
+    /// Inspect archive contents and metadata without extracting
+    #[command(after_help = "Examples:\n  xc info photos.tar.zst\n  xc info --json photos.tar.zst")]
+    Info(InfoCli),
+    /// List archive members in names, long, or JSON form
+    #[command(
+        after_help = "Examples:\n  xc list photos.tar.zst\n  xc list photos.tar.zst --format long"
+    )]
+    List(ListCli),
+    /// Create and manage named backup records
+    Backup(BackupCli),
+    /// Restore a named backup record
+    Restore(RestoreCli),
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct PackCli {
+    /// Files or directories to archive; a final archive-suffixed path is the destination
+    #[arg(value_name = "SOURCE", required = true)]
+    pub sources: Vec<PathBuf>,
+
+    /// Archive destination; use this for a name without a recognized archive suffix
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Goal-oriented compression choice: fast, balanced, small, or portable
+    #[arg(long, default_value = "balanced", value_name = "PROFILE")]
+    pub profile: String,
+
+    /// Explicit archive format; otherwise the output suffix or profile selects it
+    #[arg(long, value_enum)]
+    pub format: Option<ArchiveFormat>,
+
+    /// Explain the resolved profile, format, level, threads, and metadata policy
+    #[arg(long)]
+    pub explain: bool,
+
+    /// Permit replacing an existing explicit output archive
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Compression level
+    #[arg(long, value_name = "N")]
+    pub level: Option<u32>,
+
+    /// Worker threads; 0 = one per logical core
+    #[arg(long, value_name = "N")]
+    pub threads: Option<u32>,
+
+    /// Exclude glob (repeatable)
+    #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
+    pub exclude: Vec<String>,
+
+    /// Print the inferred plan without writing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Errors only, no progress bar
+    #[arg(short, long)]
+    pub quiet: bool,
+
+    /// Per-entry logging; repeat for sizes
+    #[arg(short, long, action = ArgAction::Count)]
+    pub verbose: u8,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct UnpackCli {
+    /// Archive to unpack
+    #[arg(value_name = "ARCHIVE", required = true)]
+    pub archive: PathBuf,
+
+    /// Restore destination; defaults to an isolated directory beside ARCHIVE
+    #[arg(long, value_name = "DIR", conflicts_with = "here")]
+    pub output: Option<PathBuf>,
+
+    /// Restore into the current directory
+    #[arg(long, conflicts_with = "output")]
+    pub here: bool,
+
+    /// Print the inferred plan without writing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Errors only, no progress bar
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct CheckCli {
+    /// Archive to decode and validate
+    #[arg(value_name = "ARCHIVE", required = true)]
+    pub archive: PathBuf,
+
+    /// Emit the stable verification result as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Errors only, no progress bar
+    #[arg(short, long)]
+    pub quiet: bool,
+}
+
+#[derive(Debug, Parser, Clone)]
+pub struct BackupCli {
+    /// Create a backup from SOURCE... into DEST; with a subcommand, manage DEST
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Human-readable label stored in the backup descriptor
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Archive format for the record (defaults to tar.zst)
+    #[arg(long, value_enum, default_value = "tar.zst")]
+    pub format: ArchiveFormat,
+
+    /// Compression level passed to the archive writer
+    #[arg(long, value_name = "N")]
+    pub level: Option<u32>,
+
+    /// Worker threads passed to the archive writer
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub threads: u32,
+
+    /// Read an archive password from a file without storing it in the descriptor
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["password_env", "password_fd", "password_prompt"])]
+    pub password_file: Option<PathBuf>,
+
+    /// Read an archive password from an environment variable
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["password_file", "password_fd", "password_prompt"])]
+    pub password_env: Option<String>,
+
+    /// Read an archive password from an inherited file descriptor
+    #[arg(long, value_name = "FD", conflicts_with_all = ["password_file", "password_env", "password_prompt"])]
+    pub password_fd: Option<u32>,
+
+    /// Prompt for an archive password without echoing it
+    #[arg(long, conflicts_with_all = ["password_file", "password_env", "password_fd"])]
+    pub password_prompt: bool,
+
+    /// Sign the embedded manifest with an unencrypted Minisign secret key
+    #[arg(long, value_name = "FILE")]
+    pub manifest_signing_key: Option<PathBuf>,
+
+    /// Exclude matching source paths
+    #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
+    pub exclude: Vec<String>,
+
+    /// Read exclude globs from a file
+    #[arg(long, value_name = "FILE", action = ArgAction::Append)]
+    pub exclude_from: Vec<PathBuf>,
+
+    /// Capture policy: auto falls back to live filesystems, required refuses fallback
+    #[arg(long, value_enum, default_value = "off")]
+    pub snapshot: SnapshotMode,
+
+    /// Execute a pre-hook as a JSON argv array, for example ["sqlite3","db",".backup"]
+    #[arg(long = "pre-hook", value_name = "JSON_ARGV", action = ArgAction::Append)]
+    pub pre_hook: Vec<String>,
+
+    /// Execute a post-hook as a JSON argv array without invoking a shell
+    #[arg(long = "post-hook", value_name = "JSON_ARGV", action = ArgAction::Append)]
+    pub post_hook: Vec<String>,
+
+    /// Explicitly permit hooks to mutate live source trees
+    #[arg(long)]
+    pub allow_hook_mutation: bool,
+
+    /// Validate the sources and record plan without creating a backup
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit the versioned descriptor or dry-run schema as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Use a verified backup descriptor as the parent of an incremental record
+    #[arg(long, value_name = "BASE", conflicts_with = "full")]
+    pub incremental: Option<PathBuf>,
+
+    /// Force a complete archive even when a backup workflow normally selects a delta
+    #[arg(long)]
+    pub full: bool,
+
+    #[command(subcommand)]
+    pub command: Option<BackupCommand>,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum BackupCommand {
+    /// Remove old backup records from a backup root
+    Prune(BackupPruneCli),
+    /// List validated backup records
+    List(BackupListCli),
+    /// Find members across validated backup records
+    Find(BackupFindCli),
+    /// Verify a backup record and its dependencies
+    Verify(BackupVerifyCli),
+    /// Restore a backup into an isolated temporary destination and compare it
+    Drill(BackupDrillCli),
+    /// Transfer a complete backup record to an explicit file:// or ssh:// store
+    Push(BackupPushCli),
+    /// Compare local and remote backup inventories without deleting either side
+    Reconcile(BackupReconcileCli),
+    /// Import a validated backup chain into an explicit content-addressed store
+    Store(BackupStoreCli),
+    /// Garbage-collect unreferenced objects from a content-addressed store
+    StoreGc(BackupStoreGcCli),
+    /// Transactionally migrate a content-addressed store to a new store root
+    StoreMigrate(BackupStoreMigrateCli),
+    /// Restore a record from a content-addressed store after validating objects
+    StoreRestore(BackupStoreRestoreCli),
+    /// Compact referenced objects into a verified content-addressed pack
+    StoreCompact(BackupStoreCompactCli),
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupPruneCli {
+    #[arg(value_name = "ROOT")]
+    pub root: PathBuf,
+    #[arg(long, value_name = "N")]
+    pub keep_last: Option<usize>,
+    #[arg(long, value_name = "N")]
+    pub daily: Option<usize>,
+    #[arg(long, value_name = "N")]
+    pub weekly: Option<usize>,
+    #[arg(long, value_name = "N")]
+    pub monthly: Option<usize>,
+    #[arg(long, value_name = "SECONDS")]
+    pub older_than: Option<i64>,
+    #[arg(long, value_name = "LABEL")]
+    pub label: Option<String>,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
+    pub break_lock: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupListCli {
+    #[arg(value_name = "ROOT")]
+    pub root: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupFindCli {
+    #[arg(value_name = "ROOT")]
+    pub root: PathBuf,
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupVerifyCli {
+    #[arg(value_name = "BACKUP")]
+    pub backup: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupDrillCli {
+    #[arg(value_name = "BACKUP")]
+    pub backup: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupPushCli {
+    #[arg(value_name = "BACKUP")]
+    pub backup: PathBuf,
+    #[arg(value_name = "DESTINATION")]
+    pub destination: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupReconcileCli {
+    #[arg(value_name = "LOCAL_ROOT")]
+    pub local_root: PathBuf,
+    #[arg(value_name = "DESTINATION")]
+    pub destination: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupStoreCli {
+    #[arg(value_name = "BACKUP")]
+    pub backup: PathBuf,
+    #[arg(value_name = "STORE_ROOT")]
+    pub store_root: PathBuf,
+    /// Fixed chunk size in bytes; the value is part of the store format
+    #[arg(long, default_value_t = 4 * 1024 * 1024, value_name = "BYTES")]
+    pub chunk_size: u64,
+    /// Read an optional 32-byte-or-arbitrary secret used for AES-256-GCM objects
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupStoreGcCli {
+    #[arg(value_name = "STORE_ROOT")]
+    pub store_root: PathBuf,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupStoreMigrateCli {
+    #[arg(value_name = "SOURCE_STORE")]
+    pub source_store: PathBuf,
+    #[arg(value_name = "DEST_STORE")]
+    pub dest_store: PathBuf,
+    /// Rechunk while migrating; omitted means preserve the source chunking
+    #[arg(long, value_name = "BYTES")]
+    pub chunk_size: Option<u64>,
+    #[arg(long, value_name = "FILE")]
+    pub source_key_file: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupStoreRestoreCli {
+    #[arg(value_name = "STORE_RECORD")]
+    pub record: PathBuf,
+    #[arg(value_name = "STORE_ROOT")]
+    pub store_root: PathBuf,
+    #[arg(value_name = "DEST_DIR")]
+    pub dest_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub require_verified: bool,
+    #[arg(long)]
+    pub preview: bool,
+    #[arg(long = "map", value_name = "ROOT=DEST", action = ArgAction::Append)]
+    pub map: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct BackupStoreCompactCli {
+    #[arg(value_name = "STORE_ROOT")]
+    pub store_root: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Parser, Clone)]
+pub struct RestoreCli {
+    /// Backup record directory or descriptor path
+    #[arg(value_name = "BACKUP")]
+    pub backup: PathBuf,
+
+    /// Destination directory
+    #[arg(value_name = "DEST_DIR")]
+    pub dest_dir: Option<PathBuf>,
+
+    /// Require the backup descriptor and archive manifest to verify first
+    #[arg(long)]
+    pub require_verified: bool,
+
+    /// Show the resolved restore chain, targets, and conflicts without writing
+    #[arg(long)]
+    pub preview: bool,
+
+    /// Remap an archived source root, for example source=restored-source
+    #[arg(long = "map", value_name = "ROOT=DEST", action = ArgAction::Append)]
+    pub map: Vec<String>,
+
+    /// Emit the versioned restore result
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SnapshotMode {
+    Auto,
+    Required,
+    Off,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct InfoCli {
+    /// Archive path, or - for stdin
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
+
+    /// Explicit archive format for stdin or extensionless input
+    #[arg(long, value_enum)]
+    pub format: Option<ArchiveFormat>,
+
+    /// Emit the versioned machine-readable schema
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Parser, Clone)]
+pub struct ListCli {
+    /// Archive path
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = ListOutputFormat::Names)]
+    pub format: ListOutputFormat,
+
+    /// Explicit archive format for stdin or extensionless input
+    #[arg(long, value_enum)]
+    pub archive_format: Option<ArchiveFormat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListOutputFormat {
+    Names,
+    Long,
+    Json,
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -204,6 +785,10 @@ pub struct BenchCli {
     #[arg(long, group = "bench-codec")]
     pub gzip: bool,
 
+    /// bzip2 codec
+    #[arg(long = "bzip2", alias = "bz2", group = "bench-codec")]
+    pub bzip2: bool,
+
     /// xz/LZMA2 codec
     #[arg(long, group = "bench-codec")]
     pub xz: bool,
@@ -232,6 +817,10 @@ pub struct BenchCli {
     #[arg(long, value_name = "LIST")]
     pub codecs: Option<String>,
 
+    /// Compare external binaries: zstd,tar+zstd,7zz,xz
+    #[arg(long, value_name = "LIST")]
+    pub compare: Option<String>,
+
     /// zstd long-distance matching (default window log 27 when bare)
     #[arg(
         long,
@@ -245,6 +834,10 @@ pub struct BenchCli {
     /// Unlock zstd levels 20–22
     #[arg(long)]
     pub ultra: bool,
+
+    /// XZ extreme mode (like xz -e)
+    #[arg(short = 'e', long)]
+    pub extreme: bool,
 
     /// zstd negative levels
     #[arg(
@@ -308,6 +901,10 @@ pub struct BenchCli {
     #[arg(long, value_name = "LIST")]
     pub buf_sizes: Option<String>,
 
+    /// Disable the automatic first/last control arms for a quick sweep (B26)
+    #[arg(long)]
+    pub no_bracket: bool,
+
     /// Discard output while counting bytes and checksumming the write stream
     #[arg(long, value_name = "SINK")]
     pub sink: Option<String>,
@@ -329,6 +926,16 @@ pub struct BenchCli {
         default_missing_value = ""
     )]
     pub stats: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LinksPolicy {
+    /// Refuse to create an archive when a link cannot be stored (default)
+    Fail,
+    /// Omit links the format cannot store
+    Skip,
+    /// Store the target content in place of the link
+    Dereference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -383,6 +990,8 @@ impl BenchCli {
             Some(CodecFlag::Zstd)
         } else if self.gzip {
             Some(CodecFlag::Gzip)
+        } else if self.bzip2 {
+            Some(CodecFlag::Bzip2)
         } else if self.xz {
             Some(CodecFlag::Xz)
         } else if self.seven_z {
@@ -401,10 +1010,14 @@ impl Cli {
             Some(CodecFlag::Zstd)
         } else if self.gzip {
             Some(CodecFlag::Gzip)
+        } else if self.bzip2 {
+            Some(CodecFlag::Bzip2)
         } else if self.xz {
             Some(CodecFlag::Xz)
         } else if self.seven_z {
             Some(CodecFlag::SevenZ)
+        } else if self.zip {
+            None
         } else if self.tar {
             Some(CodecFlag::Tar)
         } else {
@@ -417,7 +1030,54 @@ impl Cli {
 pub enum CodecFlag {
     Zstd,
     Gzip,
+    Bzip2,
     Xz,
     SevenZ,
     Tar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ArchiveFormat {
+    Tar,
+    #[value(name = "tar.zst")]
+    TarZstd,
+    #[value(name = "tar.gz")]
+    TarGzip,
+    #[value(name = "tar.xz")]
+    TarXz,
+    #[value(name = "tar.bz2", alias = "tbz2", alias = "tbz")]
+    TarBzip2,
+    #[value(name = "tar.lz4", alias = "tlz4")]
+    TarLz4,
+    Zstd,
+    Gzip,
+    #[value(name = "bz2", alias = "bzip2")]
+    Bzip2,
+    #[value(name = "lz4")]
+    Lz4,
+    Xz,
+    #[value(name = "7z")]
+    SevenZ,
+    Zip,
+}
+
+impl ArchiveFormat {
+    pub fn format(self) -> (crate::format::Container, crate::format::Codec) {
+        use crate::format::{Codec, Container};
+        match self {
+            Self::Tar => (Container::Tar, Codec::None),
+            Self::TarZstd => (Container::Tar, Codec::Zstd),
+            Self::TarGzip => (Container::Tar, Codec::Gzip),
+            Self::TarXz => (Container::Tar, Codec::Xz),
+            Self::TarBzip2 => (Container::Tar, Codec::Bzip2),
+            Self::TarLz4 => (Container::Tar, Codec::Lz4),
+            Self::Zstd => (Container::Raw, Codec::Zstd),
+            Self::Gzip => (Container::Raw, Codec::Gzip),
+            Self::Bzip2 => (Container::Raw, Codec::Bzip2),
+            Self::Lz4 => (Container::Raw, Codec::Lz4),
+            Self::Xz => (Container::Raw, Codec::Xz),
+            Self::SevenZ => (Container::SevenZ, Codec::None),
+            Self::Zip => (Container::Zip, Codec::None),
+        }
+    }
 }

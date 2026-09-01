@@ -6,7 +6,7 @@ use crate::source::{self, SourceEntry, WalkOptions, Walked};
 use crate::stats::Phases;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,13 @@ pub fn create(
     io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     note_gzip_threads(job);
+    if !job.manifest {
+        return create_streaming(job, sources, dest, phases, io_summary);
+    }
     let phased = phases.is_some();
     let walk_start = phased.then(Instant::now);
+    let progress = crate::progress::Progress::compression(job);
+    progress.set_phase("Scanning");
 
     let walked = source::walk(
         sources,
@@ -27,6 +32,7 @@ pub fn create(
             dereference: job.dereference,
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
+            allow_partial: job.allow_partial,
         },
     )?;
 
@@ -36,7 +42,16 @@ pub fn create(
     }
 
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
+    progress.set_phase("Compressing");
     let encode_start = phased.then(Instant::now);
+    let manifest = job
+        .manifest
+        .then(|| crate::manifest::build(&walked.entries, job.dereference))
+        .transpose()?;
+    let manifest_signature = match (&manifest, &job.manifest_signing_key) {
+        (Some(bytes), Some(key)) => Some(crate::manifest::sign(bytes, key)?),
+        _ => None,
+    };
 
     let memory_cache = job.memory_cache.as_deref();
 
@@ -44,16 +59,24 @@ pub fn create(
     let is_null = job.sink == Sink::Null;
     let (outcome, output) = if is_null {
         let null_sink = NullSink::default();
-        let buf = BufWriter::with_capacity(job.buf_size, null_sink);
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(null_sink));
         let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
             .map_err(|e| Error::io_path(dest, e))?;
-        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
-        let (enc, skipped) = write_tar(enc, job, &walked, &progress, memory_cache)?;
+        let (enc, skipped) = write_tar(
+            enc,
+            job,
+            &walked,
+            &progress,
+            memory_cache,
+            manifest.as_deref(),
+            manifest_signature.as_deref(),
+        )?;
         let mut buf = enc.finish().map_err(|e| Error::io_path(dest, e))?;
         buf.flush().map_err(|e| Error::io_path(dest, e))?;
         let null_sink = buf
             .into_inner()
-            .map_err(|e| Error::io_path(dest, e.into_error()))?;
+            .map_err(|e| Error::io_path(dest, e.into_error()))?
+            .into_inner();
         // No file sync or rename for null sink
         let outcome = if skipped > 0 {
             Outcome::Partial { skipped }
@@ -64,11 +87,18 @@ pub fn create(
     } else {
         let (temp_path, guard) = open_temp(dest)?;
         let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
-        let buf = BufWriter::with_capacity(job.buf_size, file);
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(file));
         let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
             .map_err(|e| Error::io_path(&temp_path, e))?;
-        let progress = crate::progress::Progress::entries(job, walked.entries.len() as u64);
-        let (enc, skipped) = write_tar(enc, job, &walked, &progress, memory_cache)?;
+        let (enc, skipped) = write_tar(
+            enc,
+            job,
+            &walked,
+            &progress,
+            memory_cache,
+            manifest.as_deref(),
+            manifest_signature.as_deref(),
+        )?;
         let buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
         let encode_dur = encode_start.map(|t| t.elapsed()).unwrap_or_default();
         let write_start = phased.then(Instant::now);
@@ -113,11 +143,199 @@ pub fn create(
     Ok((outcome, output))
 }
 
-fn finish_file(mut buf: BufWriter<File>, temp_path: &Path) -> Result<(), Error> {
+/// Normal tar creation writes entries as `WalkDir` discovers them. Embedded
+/// manifests intentionally use the collected path above because their digest
+/// is defined over the complete member set.
+fn create_streaming(
+    job: &Job,
+    sources: &[PathBuf],
+    dest: &Path,
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+) -> Result<(Outcome, OutputSummary), Error> {
+    let started = phases.is_some().then(Instant::now);
+    let progress = crate::progress::Progress::compression(job);
+    let memory_cache = job.memory_cache.as_deref();
+    let (skipped, summary, output) = if job.sink == Sink::Null {
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(NullSink::default()));
+        let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+            .map_err(|e| Error::io_path(dest, e))?;
+        let (enc, skipped, summary) =
+            write_tar_streaming(enc, job, sources, &progress, memory_cache)?;
+        let mut buf = enc.finish().map_err(|e| Error::io_path(dest, e))?;
+        buf.flush().map_err(|e| Error::io_path(dest, e))?;
+        let sink = buf
+            .into_inner()
+            .map_err(|e| Error::io_path(dest, e.into_error()))?
+            .into_inner();
+        (skipped, summary, sink.finish())
+    } else {
+        let (temp_path, guard) = open_temp(dest)?;
+        let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(file));
+        let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+            .map_err(|e| Error::io_path(&temp_path, e))?;
+        let (enc, skipped, summary) =
+            write_tar_streaming(enc, job, sources, &progress, memory_cache)?;
+        let buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
+        finish_file(buf, &temp_path)?;
+        let bytes = fs::metadata(&temp_path).map(|meta| meta.len()).unwrap_or(0);
+        commit_temp(&temp_path, dest, &guard)?;
+        (
+            skipped,
+            summary,
+            OutputSummary {
+                bytes,
+                checksum_crc32: None,
+            },
+        )
+    };
+    if let Some(slot) = io_summary {
+        *slot = Some(summary);
+    }
+    if let Some(phases) = phases {
+        phases.encode = started.map(|time| time.elapsed()).unwrap_or_default();
+        phases.read = phases.encode;
+    }
+    Ok((
+        if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        },
+        output,
+    ))
+}
+
+/// Stream tar output directly to stdout.  This path intentionally has no
+/// temporary destination or rename, so callers can compose it with pipes.
+pub fn create_stdout(
+    job: &Job,
+    sources: &[PathBuf],
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+) -> Result<(Outcome, OutputSummary), Error> {
+    note_gzip_threads(job);
+    if !job.manifest {
+        return create_streaming_stdout(job, sources, phases, io_summary);
+    }
+    let walk_start = phases.is_some().then(Instant::now);
+    let progress = crate::progress::Progress::compression(job);
+    progress.set_phase("Scanning");
+    let walked = source::walk(
+        sources,
+        &WalkOptions {
+            dereference: job.dereference,
+            exclude: &job.exclude,
+            exclude_from: &job.exclude_from,
+            allow_partial: job.allow_partial,
+        },
+    )?;
+    if let Some(slot) = io_summary {
+        *slot = Some(source::summarize_walked(&walked));
+    }
+    let walk_dur = walk_start
+        .map(|started| started.elapsed())
+        .unwrap_or_default();
+    progress.set_phase("Compressing");
+    let encode_start = phases.is_some().then(Instant::now);
+    let counted = super::CountingWriter::new(io::stdout());
+    let buf = BufWriter::with_capacity(job.buf_size, progress.writer(counted));
+    let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+        .map_err(|e| Error::io_path("-", e))?;
+    let manifest = job
+        .manifest
+        .then(|| crate::manifest::build(&walked.entries, job.dereference))
+        .transpose()?;
+    let manifest_signature = match (&manifest, &job.manifest_signing_key) {
+        (Some(bytes), Some(key)) => Some(crate::manifest::sign(bytes, key)?),
+        _ => None,
+    };
+    let (enc, skipped) = write_tar(
+        enc,
+        job,
+        &walked,
+        &progress,
+        job.memory_cache.as_deref(),
+        manifest.as_deref(),
+        manifest_signature.as_deref(),
+    )?;
+    let mut buf = enc.finish().map_err(|e| Error::io_path("-", e))?;
+    buf.flush().map_err(|e| Error::io_path("-", e))?;
+    let counted = buf
+        .into_inner()
+        .map_err(|e| Error::io_path("-", e.into_error()))?
+        .into_inner();
+    if let Some(phases) = phases {
+        phases.walk = walk_dur;
+        phases.encode = encode_start
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        phases.read = phases.encode;
+    }
+    let outcome = if skipped > 0 {
+        Outcome::Partial { skipped }
+    } else {
+        Outcome::Success
+    };
+    Ok((
+        outcome,
+        OutputSummary {
+            bytes: counted.bytes,
+            checksum_crc32: None,
+        },
+    ))
+}
+
+fn create_streaming_stdout(
+    job: &Job,
+    sources: &[PathBuf],
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+) -> Result<(Outcome, OutputSummary), Error> {
+    let started = phases.is_some().then(Instant::now);
+    let progress = crate::progress::Progress::compression(job);
+    let counted = super::CountingWriter::new(io::stdout());
+    let buf = BufWriter::with_capacity(job.buf_size, progress.writer(counted));
+    let enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+        .map_err(|e| Error::io_path("-", e))?;
+    let (enc, skipped, summary) =
+        write_tar_streaming(enc, job, sources, &progress, job.memory_cache.as_deref())?;
+    let mut buf = enc.finish().map_err(|e| Error::io_path("-", e))?;
+    buf.flush().map_err(|e| Error::io_path("-", e))?;
+    let counted = buf
+        .into_inner()
+        .map_err(|e| Error::io_path("-", e.into_error()))?
+        .into_inner();
+    if let Some(slot) = io_summary {
+        *slot = Some(summary);
+    }
+    if let Some(phases) = phases {
+        phases.encode = started.map(|time| time.elapsed()).unwrap_or_default();
+        phases.read = phases.encode;
+    }
+    Ok((
+        if skipped > 0 {
+            Outcome::Partial { skipped }
+        } else {
+            Outcome::Success
+        },
+        OutputSummary {
+            bytes: counted.bytes,
+            checksum_crc32: None,
+        },
+    ))
+}
+
+fn finish_file(
+    mut buf: BufWriter<crate::progress::ProgressWriter<File>>,
+    temp_path: &Path,
+) -> Result<(), Error> {
     buf.flush().map_err(|e| Error::io_path(temp_path, e))?;
     let file = buf
         .into_inner()
-        .map_err(|e| Error::io_path(temp_path, e.into_error()))?;
+        .map_err(|e| Error::io_path(temp_path, e.into_error()))?
+        .into_inner();
     file.sync_all().map_err(|e| Error::io_path(temp_path, e))?;
     Ok(())
 }
@@ -128,35 +346,136 @@ fn write_tar<W: Write>(
     walked: &Walked,
     progress: &crate::progress::Progress,
     memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
+    manifest: Option<&[u8]>,
+    manifest_signature: Option<&[u8]>,
 ) -> Result<(W, u32), Error> {
     let mut builder = ::tar::Builder::new(writer);
     builder.follow_symlinks(job.dereference);
     builder.sparse(false);
 
     let mut skipped = walked.skipped;
+    if skipped > 0 && !job.allow_partial {
+        return Err(Error::io_path(
+            "source walk",
+            io::Error::other("a source could not be walked"),
+        ));
+    }
     let mut seen_inos: HashMap<(u64, u64), PathBuf> = HashMap::new();
 
     for entry in &walked.entries {
-        match append_entry(&mut builder, job, entry, &mut seen_inos, memory_cache) {
-            Ok(()) => {
-                let size = fs::symlink_metadata(&entry.src)
-                    .ok()
-                    .map(|m| if m.is_file() { m.len() } else { 0 });
-                crate::progress::log_entry(job, entry.name.display(), size);
-                progress.set_message(entry.name.display().to_string());
-                progress.inc(1);
-            }
+        let size = fs::symlink_metadata(&entry.src)
+            .ok()
+            .map(|m| if m.is_file() { m.len() } else { 0 });
+        progress.log_entry(job, entry.name.display(), size);
+        progress.set_message(entry.name.display().to_string());
+        match append_entry(
+            &mut builder,
+            job,
+            entry,
+            &mut seen_inos,
+            memory_cache,
+            progress,
+        ) {
+            Ok(()) => {}
             Err(e) => {
+                if !job.allow_partial {
+                    return Err(e);
+                }
                 eprintln!("xc: {}: {e}", entry.src.display());
                 skipped += 1;
-                progress.inc(1);
             }
         }
+    }
+
+    if let Some(manifest) = manifest {
+        let mut header = ::tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o600);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, crate::manifest::MEMBER_NAME, manifest)
+            .map_err(|e| Error::io_path(crate::manifest::MEMBER_NAME, e))?;
+    }
+    if let Some(signature) = manifest_signature {
+        let mut header = ::tar::Header::new_gnu();
+        header.set_size(signature.len() as u64);
+        header.set_mode(0o600);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder
+            .append_data(
+                &mut header,
+                crate::manifest::SIGNATURE_MEMBER_NAME,
+                signature,
+            )
+            .map_err(|e| Error::io_path(crate::manifest::SIGNATURE_MEMBER_NAME, e))?;
     }
 
     builder.finish()?;
     let inner = builder.into_inner()?;
     Ok((inner, skipped))
+}
+
+fn write_tar_streaming<W: Write>(
+    writer: W,
+    job: &Job,
+    sources: &[PathBuf],
+    progress: &crate::progress::Progress,
+    memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
+) -> Result<(W, u32, (u64, crate::source::EntryCounts)), Error> {
+    let mut builder = ::tar::Builder::new(writer);
+    builder.follow_symlinks(job.dereference);
+    builder.sparse(false);
+    let mut seen_inos = HashMap::new();
+    let mut skipped = 0u32;
+    let mut logical = 0u64;
+    let mut counts = crate::source::EntryCounts::default();
+    let (walk_skipped, _) = source::walk_stream(
+        sources,
+        &WalkOptions {
+            dereference: job.dereference,
+            exclude: &job.exclude,
+            exclude_from: &job.exclude_from,
+            allow_partial: job.allow_partial,
+        },
+        |entry| {
+            let meta =
+                fs::symlink_metadata(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+            counts.total += 1;
+            if meta.is_dir() {
+                counts.dirs += 1;
+            } else if meta.file_type().is_symlink() {
+                counts.symlinks += 1;
+            } else {
+                counts.files += 1;
+                if meta.is_file() {
+                    logical += meta.len();
+                }
+            }
+            let size = meta.is_file().then_some(meta.len()).unwrap_or(0);
+            progress.log_entry(job, entry.name.display(), Some(size));
+            progress.set_message(entry.name.display());
+            match append_entry(
+                &mut builder,
+                job,
+                &entry,
+                &mut seen_inos,
+                memory_cache,
+                progress,
+            ) {
+                Ok(()) => Ok(()),
+                Err(error) if job.allow_partial => {
+                    eprintln!("xc: {}: {error}", entry.src.display());
+                    skipped += 1;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        },
+    )?;
+    skipped += walk_skipped;
+    builder.finish()?;
+    Ok((builder.into_inner()?, skipped, (logical, counts)))
 }
 
 fn append_entry<W: Write>(
@@ -165,7 +484,9 @@ fn append_entry<W: Write>(
     entry: &SourceEntry,
     seen_inos: &mut HashMap<(u64, u64), PathBuf>,
     memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
-) -> io::Result<()> {
+    progress: &crate::progress::Progress,
+) -> Result<(), Error> {
+    entry.snapshot.verify(&entry.src)?;
     let meta = fs::symlink_metadata(&entry.src)?;
 
     #[cfg(unix)]
@@ -182,6 +503,7 @@ fn append_entry<W: Write>(
                 header.set_uid(meta.uid() as u64);
                 header.set_gid(meta.gid() as u64);
                 builder.append_link(&mut header, &entry.name, first)?;
+                entry.snapshot.verify(&entry.src)?;
                 return Ok(());
             }
             seen_inos.insert(key, entry.name.clone());
@@ -190,6 +512,8 @@ fn append_entry<W: Write>(
     #[cfg(not(unix))]
     let _ = (job, seen_inos, &meta);
 
+    append_extended_metadata(builder, &entry.src, job.dereference)?;
+
     // B7: if memory cache is present, use it for file data
     if let Some(cache) = memory_cache
         && meta.is_file()
@@ -197,11 +521,135 @@ fn append_entry<W: Write>(
     {
         let mut header = ::tar::Header::new_gnu();
         header.set_metadata(&meta);
-        builder.append_data(&mut header, &entry.name, data.as_slice())?;
+        builder.append_data(&mut header, &entry.name, progress.reader(data.as_slice()))?;
+        entry.snapshot.verify(&entry.src)?;
         return Ok(());
     }
 
-    builder.append_path_with_name(&entry.src, &entry.name)
+    if meta.is_file() {
+        // A10: preserve holes when the filesystem exposes them. Detection never
+        // reads hole bytes; the dense fallback covers filesystems without
+        // SEEK_HOLE/SEEK_DATA support.
+        if let Some(sparse_map) = crate::sparse::detect_sparse(&entry.src)? {
+            return append_sparse_file(builder, entry, &meta, &sparse_map, progress);
+        }
+        let spool = source::spool_regular_file(&entry.src, &entry.snapshot)?;
+        let mut header = ::tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        builder.append_data(&mut header, &entry.name, progress.reader(spool))?;
+        return Ok(());
+    }
+
+    builder.append_path_with_name(&entry.src, &entry.name)?;
+    entry.snapshot.verify(&entry.src)
+}
+
+/// Largest sparse map that fits in the GNU main header.
+const GNU_SPARSE_HEADER_ENTRIES: usize = 4;
+
+/// Append a regular file whose holes were detected (A10).
+///
+/// Uses the documented GNU sparse layout (typeflag `S`): the main header holds
+/// the file's metadata, the on-archive (packed) byte count in its size field,
+/// the logical size in the GNU `real_size` field, and the first map entries.
+/// Extra entries go in chained 512-byte extension headers, and only real data
+/// blocks are copied into the archive. `append_data` still handles path
+/// encoding (including GNU long names) and 512-byte zero padding, so the data
+/// reader it copies is the extension headers followed by the packed extent
+/// bytes. GNU tar and bsdtar read this representation; if nothing detects
+/// holes, the dense fallback in `append_entry` writes a plain file instead.
+fn append_sparse_file<W: Write>(
+    builder: &mut ::tar::Builder<W>,
+    entry: &SourceEntry,
+    meta: &fs::Metadata,
+    sparse_map: &crate::sparse::SparseMap,
+    progress: &crate::progress::Progress,
+) -> Result<(), Error> {
+    // Read only the data runs into a private spool; holes are never read.
+    // This keeps the same well-formedness contract as dense files: the member
+    // starts only after the source snapshot of every extent succeeds.
+    let mut spool = crate::sparse::spool_sparse_extents(&entry.src, sparse_map, &entry.snapshot)?;
+
+    let encoded = sparse_map.encoded_blocks();
+    let mut header = ::tar::Header::new_gnu();
+    header.set_metadata(meta);
+    header.set_entry_type(::tar::EntryType::GNUSparse);
+    // The header size field carries the packed bytes stored below; the logical
+    // size goes into the GNU real_size field (Header::size() reports that on
+    // read for sparse entries).
+    header.set_size(sparse_map.on_disk_size);
+    {
+        let gnu = header
+            .as_gnu_mut()
+            .ok_or_else(|| Error::usage("internal error: GNU sparse header has no GNU magic"))?;
+        gnu.set_real_size(sparse_map.logical_size);
+        for (i, block) in encoded.iter().take(GNU_SPARSE_HEADER_ENTRIES).enumerate() {
+            gnu.sparse[i].set_offset(block.offset);
+            gnu.sparse[i].set_length(block.len);
+        }
+        gnu.set_is_extended(encoded.len() > GNU_SPARSE_HEADER_ENTRIES);
+    }
+
+    let data = if encoded.len() > GNU_SPARSE_HEADER_ENTRIES {
+        let mut stream = tempfile::tempfile().map_err(Error::Io)?;
+        write_sparse_ext_headers(&mut stream, &encoded)?;
+        // Extension headers must precede the packed data in the archive, so
+        // they go at the front of the stream `append_data` copies.
+        spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+        io::copy(&mut spool, &mut stream).map_err(Error::Io)?;
+        stream.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+        stream
+    } else {
+        spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+        spool
+    };
+
+    builder
+        .append_data(&mut header, &entry.name, progress.reader(data))
+        .map_err(|e| Error::io_path(&entry.src, e))?;
+    entry.snapshot.verify(&entry.src)?;
+    Ok(())
+}
+
+fn write_sparse_ext_headers<W: Write>(
+    mut writer: W,
+    encoded: &[crate::sparse::SparseBlock],
+) -> Result<(), Error> {
+    let mut iter = encoded.iter().skip(GNU_SPARSE_HEADER_ENTRIES).peekable();
+    while iter.peek().is_some() {
+        let mut ext = ::tar::GnuExtSparseHeader::new();
+        for slot in ext.sparse.iter_mut() {
+            match iter.next() {
+                Some(block) => {
+                    slot.set_offset(block.offset);
+                    slot.set_length(block.len);
+                }
+                None => break,
+            }
+        }
+        ext.set_is_extended(iter.peek().is_some());
+        writer.write_all(ext.as_bytes()).map_err(Error::Io)?;
+    }
+    Ok(())
+}
+
+fn append_extended_metadata<W: Write>(
+    builder: &mut ::tar::Builder<W>,
+    path: &Path,
+    follow: bool,
+) -> Result<(), Error> {
+    let attrs = super::attrs::collect(path, follow)?;
+    let records = super::attrs::pax_records(&attrs);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<(&str, &[u8])> = records
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_slice()))
+        .collect();
+    builder
+        .append_pax_extensions(refs)
+        .map_err(|e| Error::io_path(path, e))
 }
 
 fn note_gzip_threads(job: &Job) {

@@ -1,0 +1,19 @@
+xc — safe archive jobs
+
+Pack, inspect, check, and safely unpack archives without choosing a codec first.
+
+Core jobs:
+  xc pack project/ project.tar.zst           Pack a folder
+  xc list project.tar.zst                    See what is inside
+  xc check project.tar.zst                   Check an archive
+  xc unpack project.tar.zst                  Restore safely
+  xc -x --member project/config.yml project.tar.zst ./restore Restore one file
+
+Safe defaults: unpack restores beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk.
+
+Examples and profiles: `xc help examples`.
+
+Send over SSH:
+  xc --format tar.zst project - | ssh host 'xc -x --format tar.zst - /restore'
+
+Advanced: Codec switches, compression levels, thread counts, metadata policy, and compatibility formats remain available when a job has a specific interoperability requirement.

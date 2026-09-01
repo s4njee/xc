@@ -1,14 +1,22 @@
-use super::Outcome;
 use super::open::{self, Opened};
 use super::sanitize;
+use super::{Outcome, TempGuard, set_transaction_committing};
 use crate::error::Error;
 use crate::format::{Codec, Format};
-use crate::plan::{Job, Kind};
+use crate::plan::{ConflictPolicy, Job, Kind, MetadataPolicy};
+use crate::selection::Decision;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use tempfile::TempDir;
 
+#[cfg(unix)]
+use std::ffi::CString;
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
@@ -19,15 +27,26 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
         ));
     };
     chdir(job)?;
+    if job.require_signature || job.manifest_public_key.is_some() {
+        // Verify the complete archive before any extraction path is allowed to
+        // commit staged output. The format-specific extract pass then decodes
+        // the archive a second time for the actual restore.
+        let _ = test_archive(job)?;
+    }
     let hint = Some(Format {
         container: job.container,
         codec: job.codec,
     });
     let (format, opened) = open::open(archive, hint)?;
     match opened {
-        Opened::Tar(reader) => extract_tar(reader, dest_dir, job),
-        Opened::Raw(reader) => extract_raw(reader, archive, dest_dir, format, job),
-        Opened::SevenZ => super::sevenzip::extract(job, archive, dest_dir),
+        Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job),
+        Opened::Raw(reader, _volume) => extract_raw(reader, archive, dest_dir, format, job),
+        Opened::SevenZ(spool) => {
+            super::sevenzip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+        }
+        Opened::Zip(spool) => {
+            super::zip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+        }
     }
 }
 
@@ -45,8 +64,8 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
     });
     let (format, opened) = open::open(archive, hint)?;
     match opened {
-        Opened::Tar(reader) => list_tar(reader, job, /*discard*/ false),
-        Opened::Raw(_) => {
+        Opened::Tar(reader, _volume) => list_tar(reader, job),
+        Opened::Raw(_, _volume) => {
             writeln!(
                 io::stdout(),
                 "{}",
@@ -54,7 +73,8 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
             )?;
             Ok(Outcome::Success)
         }
-        Opened::SevenZ => super::sevenzip::list(archive, job.verbosity()),
+        Opened::SevenZ(spool) => super::sevenzip::list(spool.as_deref().unwrap_or(archive), job),
+        Opened::Zip(spool) => super::zip::list(spool.as_deref().unwrap_or(archive), job),
     }
 }
 
@@ -72,14 +92,17 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
     });
     let (format, opened) = open::open(archive, hint)?;
     match opened {
-        Opened::Tar(reader) => list_tar(reader, job, /*discard*/ true),
-        Opened::Raw(mut reader) => {
+        Opened::Tar(reader, _volume) => test_tar(reader, job),
+        Opened::Raw(mut reader, _volume) => {
             io::copy(&mut reader, &mut io::sink())
                 .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
             let _ = format;
             Ok(Outcome::Success)
         }
-        Opened::SevenZ => super::sevenzip::test_archive(archive, job.threads),
+        Opened::SevenZ(spool) => {
+            super::sevenzip::test_archive(spool.as_deref().unwrap_or(archive), job)
+        }
+        Opened::Zip(spool) => super::zip::test_archive(spool.as_deref().unwrap_or(archive), job),
     }
 }
 
@@ -91,56 +114,640 @@ fn chdir(job: &Job) -> Result<(), Error> {
 }
 
 fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome, Error> {
-    if dest_dir.exists() && !dest_dir.is_dir() {
-        return Err(Error::usage(format!(
-            "destination '{}' is not a directory",
-            dest_dir.display()
-        )));
-    }
-    fs::create_dir_all(dest_dir).map_err(|e| Error::io_path(dest_dir, e))?;
-    let dest_canon = dest_dir
-        .canonicalize()
-        .map_err(|e| Error::io_path(dest_dir, e))?;
+    let mut target = TreeTarget::new(dest_dir, job.in_place)?;
 
-    let mut archive = ::tar::Archive::new(reader);
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_mtime(true);
-    archive.set_overwrite(true);
+    // Tar is forward-only once decoded. Spool to a bounded temporary file so
+    // a complete metadata pass can reject a late malicious member before any
+    // restore member is materialized.
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    copy_bounded(reader, &mut spool)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let members = validate_tar(&mut spool, target.final_root())?;
+    job.selection.validate_exact_requests(&members)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
 
-    let excludes = crate::source::exclude_set(&job.exclude, &job.exclude_from)?;
+    let mut archive = ::tar::Archive::new(spool);
+    // Metadata is applied by `restore_metadata` so xattrs/ACLs follow the
+    // same policy engine as ZIP/7z and security labels are not restored
+    // implicitly by the tar crate.
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_mtime(false);
+    archive.set_preserve_ownerships(false);
+    // `apply_conflict_policy` owns all replacement decisions. Leaving tar's
+    // automatic overwrite disabled makes an accidental missed policy check
+    // fail rather than silently clobbering a destination path.
+    archive.set_overwrite(false);
+
     let progress = crate::progress::Progress::spinner(job);
     let mut skipped = 0u32;
+    let mut directories = Vec::new();
+    let mut pending_hardlinks = Vec::new();
     for entry in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
         let raw_path = path_from_bytes(&entry.path_bytes());
-        let Some(stripped) = sanitize::strip_components(&raw_path, job.strip_components) else {
+        let pax_sparse = pax_sparse_member(&mut entry)?;
+        let member_rel = match &pax_sparse {
+            Some(sparse) => sparse.name.clone(),
+            None => raw_path,
+        };
+        let normalized = sanitize::normalize_member(&member_rel)?;
+        if job.selection.decision(&normalized) != Decision::Include {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+            continue;
+        }
+        let Some(stripped) = sanitize::strip_components(&normalized, job.strip_components) else {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
         };
-        if crate::source::path_excluded(&excludes, &stripped) {
-            continue;
+        // A10: resolve sparse wrappers to the logical member name. Selection
+        // was evaluated against the normalized pre-strip name.
+        let rel = sanitize::normalize_member(&stripped)?;
+        check_link_target(&entry, target.final_root(), &rel)?;
+        let incoming = incoming_kind(entry.header().entry_type());
+        if incoming != IncomingKind::File && pax_sparse.is_some() {
+            return Err(Error::corrupt(format!(
+                "{}: PAX sparse member is not a regular file",
+                rel.display()
+            )));
         }
-        let rel = sanitize::sanitize_member(&stripped)?;
-        check_link_target(&entry, &dest_canon, &rel)?;
-        let out = prepare_output_path(&dest_canon, &rel)?;
-        crate::progress::log_entry(job, rel.display(), Some(entry.size()));
+        let metadata = tar_restore_metadata(&mut entry);
+        let display_size = pax_sparse.as_ref().map_or(entry.size(), |s| s.realsize);
+        let out =
+            match target.prepare_member(&rel, incoming, tar_mtime(&entry), job.conflict_policy)? {
+                PreparedMember::Write(out) => out,
+                PreparedMember::Skip { reason } => {
+                    eprintln!("xc: {}: {reason}", rel.display());
+                    skipped += 1;
+                    io::copy(&mut entry, &mut io::sink())
+                        .map_err(|e| Error::corrupt(e.to_string()))?;
+                    continue;
+                }
+            };
+        progress.log_entry(job, rel.display(), Some(display_size));
         progress.set_message(rel.display().to_string());
         progress.inc(1);
-        match entry.unpack(&out) {
-            Ok(_) => {}
-            Err(e) => {
+        let ty = entry.header().entry_type();
+        if ty.is_hard_link() {
+            // A11: hard-link targets may appear later in the archive, so the
+            // link is staged first and materialized after every real file has
+            // been written (like a symlink it carries no payload).
+            let Some(bytes) = entry.link_name_bytes() else {
+                return Err(Error::corrupt(format!(
+                    "{}: hard link is missing a target",
+                    rel.display()
+                )));
+            };
+            let target_rel = sanitize::normalize_member(&path_from_bytes(&bytes))?;
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
+            }
+            pending_hardlinks.push(PendingHardLink {
+                path: out,
+                target: target.write_root().join(target_rel),
+                metadata,
+            });
+            continue;
+        }
+        if let Err(e) = materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref()) {
+            if job.in_place {
                 eprintln!("xc: {}: {e}", rel.display());
                 skipped += 1;
+                continue;
+            } else {
+                return Err(Error::io_path(&out, e));
             }
         }
+        if incoming == IncomingKind::Directory {
+            directories.push(DirectoryMetadata {
+                path: target.final_root().join(&rel),
+                metadata,
+            });
+        } else if restore_metadata(&out, &metadata, job.metadata, job.strict_metadata)? {
+            skipped += 1;
+        }
+    }
+    // A11: hard links are resolved after all their target members exist, so
+    // forward-referencing archives restore correctly too. Runs before commit
+    // so the staged paths are still valid in transactional mode.
+    for pending in &pending_hardlinks {
+        if let Err(e) = fs::hard_link(&pending.target, &pending.path) {
+            return Err(Error::io_path(&pending.target, e));
+        }
+        if restore_metadata(
+            &pending.path,
+            &pending.metadata,
+            job.metadata,
+            job.strict_metadata,
+        )? {
+            skipped += 1;
+        }
+    }
+    if !job.in_place {
+        target.commit()?;
+    }
+    if apply_directory_metadata(&mut directories, job.metadata, job.strict_metadata)? {
+        skipped += 1;
     }
     if skipped > 0 {
         Ok(Outcome::Partial { skipped })
     } else {
         Ok(Outcome::Success)
     }
+}
+
+/// Metadata that can be safely restored for all current filesystem targets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RestoreMetadata {
+    pub mode: Option<u32>,
+    pub modified: Option<SystemTime>,
+    pub uid: Option<u64>,
+    pub gid: Option<u64>,
+    pub extended: super::attrs::ExtendedAttrs,
+}
+
+pub(crate) struct DirectoryMetadata {
+    pub path: PathBuf,
+    pub metadata: RestoreMetadata,
+}
+
+/// A tar hard-link member whose target may not have been materialized yet
+/// (A11). Created after all regular members so forward references resolve.
+struct PendingHardLink {
+    /// Staged path where the link appears.
+    path: PathBuf,
+    /// Staged path of the target member within `write_root`.
+    target: PathBuf,
+    metadata: RestoreMetadata,
+}
+
+pub(crate) fn restore_metadata(
+    path: &Path,
+    metadata: &RestoreMetadata,
+    policy: MetadataPolicy,
+    strict: bool,
+) -> Result<bool, Error> {
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+
+    #[cfg(unix)]
+    if policy.mode && !is_symlink {
+        if let Some(mode) = metadata.mode {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| Error::io_path(path, e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = policy;
+
+    if policy.ownership {
+        restore_ownership(path, metadata.uid, metadata.gid, is_symlink)?;
+    }
+    let dropped = super::attrs::apply(path, &metadata.extended, policy, strict)?;
+    if policy.times {
+        if let Some(modified) = metadata.modified {
+            set_mtime(path, modified, is_symlink)?;
+        }
+    }
+    Ok(dropped)
+}
+
+#[cfg(unix)]
+fn restore_ownership(
+    path: &Path,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    is_symlink: bool,
+) -> Result<(), Error> {
+    let (Some(uid), Some(gid)) = (uid, gid) else {
+        return Ok(());
+    };
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        Error::io_path(
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"),
+        )
+    })?;
+    // This is intentionally strict. An ownership restore was explicitly
+    // requested, and silently continuing would misrepresent the result.
+    let rc = if is_symlink {
+        unsafe { libc::lchown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) }
+    } else {
+        unsafe { libc::chown(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) }
+    };
+    if rc != 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restore_ownership(
+    path: &Path,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    _is_symlink: bool,
+) -> Result<(), Error> {
+    if uid.is_some() || gid.is_some() {
+        return Err(Error::usage(format!(
+            "{}: ownership restoration is not supported on this platform",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn set_mtime(path: &Path, modified: SystemTime, is_symlink: bool) -> Result<(), Error> {
+    if is_symlink {
+        #[cfg(unix)]
+        {
+            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                Error::io_path(
+                    path,
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"),
+                )
+            })?;
+            let Ok(mtime) = modified.duration_since(SystemTime::UNIX_EPOCH) else {
+                return Ok(());
+            };
+            let times = [
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                },
+                libc::timespec {
+                    tv_sec: mtime.as_secs() as libc::time_t,
+                    tv_nsec: mtime.subsec_nanos() as libc::c_long,
+                },
+            ];
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::io_path(path, io::Error::last_os_error()));
+            }
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(());
+        }
+    }
+    let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    file.set_times(fs::FileTimes::new().set_modified(modified))
+        .map_err(|e| Error::io_path(path, e))
+}
+
+pub(crate) fn apply_directory_metadata(
+    directories: &mut [DirectoryMetadata],
+    policy: MetadataPolicy,
+    strict: bool,
+) -> Result<bool, Error> {
+    // Children are fully created before their parent mode/mtime is restored.
+    directories.sort_by_key(|directory| std::cmp::Reverse(directory.path.components().count()));
+    let mut dropped = false;
+    for directory in directories {
+        dropped |= restore_metadata(&directory.path, &directory.metadata, policy, strict)?;
+    }
+    Ok(dropped)
+}
+
+/// A libarchive/GNU-tar PAX sparse member (A10).
+///
+/// bsdtar stores sparse files as a regular member named `GNUSparseFile.0/<name>`
+/// with `GNU.sparse.*` PAX records and (in the 1.0 layout this codebase reads)
+/// an in-band decimal map followed by the packed data. GNU tar's
+/// `--sparse-version 1.0` uses the same wrapper but puts the map in a
+/// `GNU.sparse.map` PAX record instead of inline.
+struct PaxSparseMember {
+    /// Real member path from `GNU.sparse.name` (or the stripped wrapper name).
+    name: PathBuf,
+    /// Logical (restored) file size.
+    realsize: u64,
+    /// `Some` when the map comes from a `GNU.sparse.map` PAX record; `None`
+    /// when the map is inline at the start of the member data.
+    map_record: Option<String>,
+}
+
+/// Resolve a member to its real name when it is a PAX sparse wrapper.
+///
+/// Returns an error for a member that looks like a sparse wrapper (wrapper
+/// name or any `GNU.sparse.*` record) but cannot be decoded, so an unsupported
+/// or corrupt sparse archive fails instead of restoring junk.
+fn pax_sparse_member<R: Read>(
+    entry: &mut ::tar::Entry<'_, R>,
+) -> Result<Option<PaxSparseMember>, Error> {
+    let raw_name = path_from_bytes(&entry.path_bytes());
+
+    let mut major: Option<&str> = None;
+    let mut name: Option<PathBuf> = None;
+    let mut realsize: Option<u64> = None;
+    let mut map_record: Option<String> = None;
+    let mut recognized = false;
+    if let Ok(Some(extensions)) = entry.pax_extensions() {
+        for ext in extensions {
+            let ext = match ext {
+                Ok(ext) => ext,
+                Err(e) => {
+                    return Err(Error::corrupt(format!(
+                        "{}: malformed PAX sparse record: {e}",
+                        raw_name.display()
+                    )));
+                }
+            };
+            let key = match ext.key() {
+                Ok(key) => key,
+                Err(e) => {
+                    return Err(Error::corrupt(format!(
+                        "{}: malformed PAX record key: {e}",
+                        raw_name.display()
+                    )));
+                }
+            };
+            match key {
+                "GNU.sparse.major"
+                | "GNU.sparse.minor"
+                | "GNU.sparse.numblocks"
+                | "GNU.sparse.offset"
+                | "GNU.sparse.numbytes" => {
+                    recognized = true;
+                    if key == "GNU.sparse.major" {
+                        major = ext.value().ok();
+                    }
+                }
+                "GNU.sparse.name" => {
+                    recognized = true;
+                    name = ext.value().ok().map(|v| path_from_bytes(v.as_bytes()));
+                }
+                "GNU.sparse.realsize" => {
+                    recognized = true;
+                    realsize = ext.value().ok().and_then(|v| v.parse().ok());
+                }
+                "GNU.sparse.map" => {
+                    recognized = true;
+                    map_record = ext.value().ok().map(|v| v.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !recognized {
+        // No GNU.sparse.* records: an ordinary member named
+        // `GNUSparseFile.0/...` is just a file, not a sparse wrapper.
+        return Ok(None);
+    }
+
+    // A wrapper must carry enough to reconstruct a map.
+    if major != Some("1") || realsize.is_none() {
+        return Err(Error::corrupt(format!(
+            "{}: unsupported PAX sparse member (missing GNU.sparse.major=1 or GNU.sparse.realsize)",
+            raw_name.display()
+        )));
+    }
+    let name = name.unwrap_or_else(|| {
+        let mut stripped = raw_name.clone();
+        // Strip a GNUSparseFile.0/ wrapper prefix.
+        if raw_name
+            .components()
+            .next()
+            .is_some_and(|c| c.as_os_str() == "GNUSparseFile.0")
+        {
+            let mut p = PathBuf::new();
+            for c in raw_name.components().skip(1) {
+                p.push(c);
+            }
+            stripped = p;
+        }
+        stripped
+    });
+    Ok(Some(PaxSparseMember {
+        name,
+        realsize: realsize.expect("checked above"),
+        map_record,
+    }))
+}
+
+fn tar_restore_metadata<R: Read>(entry: &mut ::tar::Entry<'_, R>) -> RestoreMetadata {
+    let mode = entry.header().mode().ok();
+    let modified = tar_mtime(entry);
+    let uid = entry.header().uid().ok();
+    let gid = entry.header().gid().ok();
+    let extended = match entry.pax_extensions() {
+        Ok(Some(exts)) => super::attrs::parse_pax(exts),
+        _ => super::attrs::ExtendedAttrs::default(),
+    };
+    RestoreMetadata {
+        mode,
+        modified,
+        uid,
+        gid,
+        extended,
+    }
+}
+
+fn materialize_tar_entry<R: Read>(
+    entry: &mut ::tar::Entry<'_, R>,
+    out: &Path,
+    pax_sparse: Option<&PaxSparseMember>,
+) -> Result<(), io::Error> {
+    let ty = entry.header().entry_type();
+    if ty.is_dir() {
+        fs::create_dir_all(out)?;
+        return Ok(());
+    }
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if ty.is_symlink() {
+        let Some(bytes) = entry.link_name_bytes() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink is missing a target",
+            ));
+        };
+        let target = path_from_bytes(&bytes);
+        crate::links::create_link(&target, out)?;
+        return Ok(());
+    }
+    let mut file = File::create(out)?;
+    if let Some(sparse) = pax_sparse {
+        // A10: libarchive/GNU PAX sparse member — replay its in-band map and
+        // packed data, rejecting impossible maps before trust.
+        return if let Some(map) = &sparse.map_record {
+            crate::sparse::copy_pax_sparse_map(entry, &mut file, sparse.realsize, map)
+        } else {
+            crate::sparse::copy_pax_sparse(entry, &mut file, sparse.realsize)
+        };
+    }
+    if ty.is_gnu_sparse() {
+        // A10: GNU old-format sparse member. Replay the logical stream but
+        // leave all-zero runs unwritten so holes are recreated.
+        crate::sparse::copy_sparse(entry, &mut file, entry.size())?;
+        return Ok(());
+    }
+    io::copy(entry, &mut file)?;
+    Ok(())
+}
+
+const MAX_TAR_VALIDATION_SPOOL: u64 = 8 * 1024 * 1024 * 1024;
+
+pub(crate) fn copy_bounded<R: Read, W: Write>(mut reader: R, mut writer: W) -> Result<(), Error> {
+    let mut limited = reader.by_ref().take(MAX_TAR_VALIDATION_SPOOL + 1);
+    let copied = io::copy(&mut limited, &mut writer)?;
+    if copied > MAX_TAR_VALIDATION_SPOOL {
+        return Err(Error::corrupt(format!(
+            "decoded tar exceeds the {} GiB validation-spool limit",
+            MAX_TAR_VALIDATION_SPOOL / (1024 * 1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<PathBuf>, Error> {
+    let mut plan = sanitize::MemberPlan::new();
+    let mut members = HashSet::new();
+    let mut archive = ::tar::Archive::new(reader);
+    for entry in archive
+        .entries()
+        .map_err(|e| Error::corrupt(e.to_string()))?
+    {
+        let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        let raw_path = path_from_bytes(&entry.path_bytes());
+        // Resolve PAX sparse wrappers to their real member so the validated
+        // member plan matches what extraction materializes.
+        let member_rel = match pax_sparse_member(&mut entry)? {
+            Some(sparse) => sparse.name,
+            None => raw_path,
+        };
+        let rel = sanitize::normalize_member(&member_rel)?;
+        plan.add(&rel)?;
+        check_link_target(&entry, root, &rel)?;
+        members.insert(rel);
+    }
+    Ok(members)
+}
+
+fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    copy_bounded(reader, &mut spool)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let root = std::env::current_dir().map_err(Error::Io)?;
+    let members = validate_tar(&mut spool, &root)?;
+    job.selection.validate_exact_requests(&members)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let mut archive = ::tar::Archive::new(spool);
+    let mut manifest_bytes = None;
+    let mut signature_bytes = None;
+    let mut observed = Vec::new();
+    let mut hard_links = Vec::new();
+    for entry in archive
+        .entries()
+        .map_err(|e| Error::corrupt(e.to_string()))?
+    {
+        let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        let raw_path = path_from_bytes(&entry.path_bytes());
+        let pax_sparse = pax_sparse_member(&mut entry)?;
+        let path = match &pax_sparse {
+            Some(sparse) => sparse.name.clone(),
+            None => raw_path,
+        };
+        let path = sanitize::normalize_member(&path)?;
+        if path == Path::new(crate::manifest::MEMBER_NAME) {
+            manifest_bytes = Some(crate::manifest::read_member(&mut entry)?);
+        } else if path == Path::new(crate::manifest::SIGNATURE_MEMBER_NAME) {
+            signature_bytes = Some(crate::manifest::read_member(&mut entry)?);
+        } else if entry.header().entry_type().is_hard_link() {
+            let target = entry
+                .link_name_bytes()
+                .map(|bytes| sanitize::normalize_member(&path_from_bytes(&bytes)))
+                .transpose()?;
+            if let Some(target) = target {
+                hard_links.push((
+                    path.to_string_lossy().into_owned(),
+                    target.to_string_lossy().into_owned(),
+                    entry.header().mode().ok(),
+                    entry
+                        .header()
+                        .mtime()
+                        .ok()
+                        .and_then(|value| i64::try_from(value).ok()),
+                ));
+            }
+        } else if entry.header().entry_type().is_file()
+            || entry.header().entry_type().is_gnu_sparse()
+        {
+            let mode = entry.header().mode().ok();
+            let mtime = entry
+                .header()
+                .mtime()
+                .ok()
+                .and_then(|value| i64::try_from(value).ok());
+            observed.push(crate::manifest::observed(
+                &path.to_string_lossy(),
+                match &pax_sparse {
+                    Some(sparse) => sparse.realsize,
+                    None => entry.size(),
+                },
+                mode,
+                mtime,
+                &mut entry,
+            )?);
+        } else {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+        }
+    }
+    if let Some(manifest) = manifest_bytes {
+        let mut by_path: HashMap<_, _> = observed
+            .iter()
+            .map(|actual| (actual.path.clone(), actual.clone()))
+            .collect();
+        let pending = hard_links.clone();
+        for (path, target, mode, mtime) in pending {
+            let mut current = target;
+            let mut visited = HashSet::new();
+            while !by_path.contains_key(&current) {
+                let Some((_, next, _, _)) = hard_links.iter().find(|(name, ..)| name == &current)
+                else {
+                    break;
+                };
+                if !visited.insert(current.clone()) {
+                    break;
+                }
+                current = next.clone();
+            }
+            if let Some(base) = by_path.get(&current) {
+                let actual = crate::manifest::Observed {
+                    path: path.clone(),
+                    size: base.size,
+                    sha256: base.sha256.clone(),
+                    mode,
+                    mtime,
+                };
+                by_path.insert(path, actual.clone());
+                observed.push(actual);
+            }
+        }
+        crate::manifest::verify(&manifest, observed)?;
+        crate::manifest::verify_signature(
+            &manifest,
+            signature_bytes.as_deref(),
+            job.manifest_public_key.as_deref(),
+            job.require_signature,
+        )?;
+    } else if job.require_signature || job.manifest_public_key.is_some() {
+        return Err(Error::corrupt("required embedded manifest is missing"));
+    }
+    Ok(Outcome::Success)
 }
 
 fn check_link_target<R: Read>(
@@ -157,11 +764,12 @@ fn check_link_target<R: Read>(
     };
     let target = path_from_bytes(&bytes);
     if ty.is_hard_link() {
-        let sanitized = sanitize::sanitize_member(&target)?;
+        let sanitized = sanitize::normalize_member(&target)?;
         sanitize::ensure_inside(dest_canon, &dest_canon.join(sanitized))?;
         return Ok(());
     }
     let parent = dest_canon.join(rel.parent().unwrap_or(Path::new("")));
+    let target = sanitize::normalize_link_target(&target)?;
     sanitize::resolve_link_inside(dest_canon, &parent, &target)?;
     Ok(())
 }
@@ -178,8 +786,9 @@ pub(crate) fn prepare_output_path(dest_canon: &Path, rel: &Path) -> Result<PathB
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.is_symlink() => {
                 if last {
-                    // Replace the symlink (don't follow it).
-                    fs::remove_file(&cur).map_err(|e| Error::io_path(&cur, e))?;
+                    // Do not follow or remove a final symlink here. The
+                    // conflict policy decides whether it is kept, replaced,
+                    // or reported before any destructive write happens.
                 } else {
                     let real = fs::canonicalize(&cur).map_err(|e| Error::io_path(&cur, e))?;
                     sanitize::ensure_inside(dest_canon, &real)?;
@@ -208,19 +817,720 @@ pub(crate) fn prepare_output_path(dest_canon: &Path, rel: &Path) -> Result<PathB
     Ok(cur)
 }
 
-fn list_tar<R: Read>(reader: R, job: &Job, discard: bool) -> Result<Outcome, Error> {
-    let mut archive = ::tar::Archive::new(reader);
+/// A destination for tree extraction. By default it writes into a sibling
+/// staging directory and leaves the real destination untouched until decoding
+/// completes. `--in-place` retains the old direct-write behavior for callers
+/// that cannot afford the staging space.
+pub(crate) struct TreeTarget {
+    final_root: PathBuf,
+    write_root: PathBuf,
+    transaction: Option<TreeTransaction>,
+}
+
+struct TreeTransaction {
+    stage: TempDir,
+    _guard: TempGuard,
+    final_root: PathBuf,
+    entries: Vec<StagedEntry>,
+}
+
+struct StagedEntry {
+    rel: PathBuf,
+    incoming: IncomingKind,
+    action: ConflictAction,
+}
+
+pub(crate) enum PreparedMember {
+    Write(PathBuf),
+    Skip { reason: String },
+}
+
+impl TreeTarget {
+    pub(crate) fn new(dest_dir: &Path, in_place: bool) -> Result<Self, Error> {
+        if dest_dir.exists() && !dest_dir.is_dir() {
+            return Err(Error::usage(format!(
+                "destination '{}' is not a directory",
+                dest_dir.display()
+            )));
+        }
+        let final_root = canonical_future_path(dest_dir)?;
+        if in_place {
+            fs::create_dir_all(&final_root).map_err(|e| Error::io_path(&final_root, e))?;
+            let write_root = final_root
+                .canonicalize()
+                .map_err(|e| Error::io_path(&final_root, e))?;
+            return Ok(Self {
+                final_root: write_root.clone(),
+                write_root,
+                transaction: None,
+            });
+        }
+
+        let stage_parent = nearest_existing_dir(&final_root)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".xc-stage-")
+            .tempdir_in(&stage_parent)
+            .map_err(|e| Error::io_path(&stage_parent, e))?;
+        let guard = TempGuard::new(stage.path().to_path_buf());
+        let write_root = stage.path().to_path_buf();
+        Ok(Self {
+            final_root: final_root.clone(),
+            write_root,
+            transaction: Some(TreeTransaction {
+                stage,
+                _guard: guard,
+                final_root,
+                entries: Vec::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn final_root(&self) -> &Path {
+        &self.final_root
+    }
+
+    pub(crate) fn write_root(&self) -> &Path {
+        &self.write_root
+    }
+
+    pub(crate) fn prepare_member(
+        &mut self,
+        rel: &Path,
+        incoming: IncomingKind,
+        incoming_mtime: Option<SystemTime>,
+        policy: ConflictPolicy,
+    ) -> Result<PreparedMember, Error> {
+        let final_path = self.final_root.join(rel);
+        let action = if self.transaction.is_some() {
+            decide_conflict_policy(&final_path, incoming, incoming_mtime, policy)?
+        } else {
+            apply_conflict_policy(&final_path, incoming, incoming_mtime, policy)?
+        };
+        let ConflictAction::Skip { reason } = action else {
+            let out = prepare_output_path(&self.write_root, rel)?;
+            if let Some(txn) = &mut self.transaction {
+                txn.entries.push(StagedEntry {
+                    rel: rel.to_path_buf(),
+                    incoming,
+                    action,
+                });
+            }
+            return Ok(PreparedMember::Write(out));
+        };
+        Ok(PreparedMember::Skip { reason })
+    }
+
+    pub(crate) fn commit(mut self) -> Result<(), Error> {
+        if let Some(txn) = &mut self.transaction {
+            txn.commit()?;
+        }
+        Ok(())
+    }
+}
+
+impl TreeTransaction {
+    fn commit(&mut self) -> Result<(), Error> {
+        let mut journal = CommitJournal::default();
+        set_transaction_committing(true);
+        let result = self.commit_inner(&mut journal);
+        set_transaction_committing(false);
+        if result.is_err() || super::was_interrupted() {
+            journal.rollback();
+            if super::was_interrupted() {
+                return Err(Error::Interrupted);
+            }
+            return result;
+        }
+        self._guard.commit();
+        Ok(())
+    }
+
+    fn commit_inner(&mut self, journal: &mut CommitJournal) -> Result<(), Error> {
+        // `final_root` may legitimately be a new destination. Establish it
+        // once, then all member operations below reopen it with O_NOFOLLOW.
+        if !self.final_root.exists() {
+            fs::create_dir_all(&self.final_root)
+                .map_err(|e| Error::io_path(&self.final_root, e))?;
+            journal.created_dirs.push(self.final_root.clone());
+        }
+        // Move leaves first. Directories are created afterwards, which avoids
+        // moving a staged directory out from underneath its staged children.
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.incoming != IncomingKind::Directory)
+        {
+            self.commit_leaf(entry, journal)?;
+            if super::was_interrupted() {
+                return Err(Error::Interrupted);
+            }
+        }
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.incoming == IncomingKind::Directory)
+        {
+            self.commit_directory(entry, journal)?;
+            if super::was_interrupted() {
+                return Err(Error::Interrupted);
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_leaf(&self, entry: &StagedEntry, journal: &mut CommitJournal) -> Result<(), Error> {
+        let final_path = self.final_root.join(&entry.rel);
+        ensure_directory_relative(
+            &self.final_root,
+            entry.rel.parent().unwrap_or(Path::new("")),
+            journal,
+        )?;
+        if entry.action == ConflictAction::Replace {
+            backup_existing(
+                &self.final_root,
+                &final_path,
+                &self.stage,
+                &entry.rel,
+                journal,
+            )?;
+        } else if final_path.exists() {
+            return Err(Error::conflict(
+                &final_path,
+                "destination changed while extraction was staged",
+            ));
+        }
+        let staged = self.stage.path().join(&entry.rel);
+        move_staged_leaf(&self.final_root, &staged, &entry.rel)
+            .map_err(|e| Error::io_path(&final_path, e))?;
+        journal.created_files.push(final_path);
+        Ok(())
+    }
+
+    fn commit_directory(
+        &self,
+        entry: &StagedEntry,
+        journal: &mut CommitJournal,
+    ) -> Result<(), Error> {
+        let final_path = self.final_root.join(&entry.rel);
+        if entry.action == ConflictAction::Replace {
+            backup_existing(
+                &self.final_root,
+                &final_path,
+                &self.stage,
+                &entry.rel,
+                journal,
+            )?;
+        }
+        ensure_directory_relative(&self.final_root, &entry.rel, journal)
+    }
+}
+
+#[derive(Default)]
+struct CommitJournal {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    backups: Vec<(PathBuf, PathBuf)>,
+}
+
+impl CommitJournal {
+    fn rollback(&mut self) {
+        for path in self.created_files.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        for (backup, original) in self.backups.iter().rev() {
+            let _ = fs::rename(backup, original);
+        }
+        for path in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+fn backup_existing(
+    root: &Path,
+    final_path: &Path,
+    stage: &TempDir,
+    rel: &Path,
+    journal: &mut CommitJournal,
+) -> Result<(), Error> {
+    let backup = stage.path().join(".xc-backup").join(rel);
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
+    }
+    move_existing_to_backup(root, rel, &backup).map_err(|e| Error::io_path(final_path, e))?;
+    journal.backups.push((backup, final_path.to_path_buf()));
+    Ok(())
+}
+
+/// Create destination directories relative to a no-follow root handle. The
+/// fallback is intentionally conservative: it rechecks each existing parent
+/// and rejects a symlink rather than traversing it.
+fn ensure_directory_relative(
+    root: &Path,
+    rel: &Path,
+    journal: &mut CommitJournal,
+) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        let mut dir = open_directory_no_follow(root)?;
+        let mut assembled = PathBuf::new();
+        for component in rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::unsafe_path(rel, "invalid destination component"));
+            };
+            assembled.push(name);
+            match mkdir_at(&dir, name) {
+                Ok(()) => journal.created_dirs.push(root.join(&assembled)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(Error::io_path(root.join(&assembled), err)),
+            }
+            dir = open_child_directory_no_follow(&dir, name)
+                .map_err(|e| Error::io_path(root.join(&assembled), e))?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        let path = root.join(rel);
+        ensure_directory(&path, journal)
+    }
+}
+
+#[cfg(unix)]
+fn open_directory_no_follow(path: &Path) -> Result<File, Error> {
+    let c = c_path(path).map_err(Error::Io)?;
+    // SAFETY: c is NUL-terminated and remains alive for this syscall.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::io_path(path, io::Error::last_os_error()));
+    }
+    // SAFETY: open returned a new owned file descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_child_directory_no_follow(parent: &File, name: &OsStr) -> io::Result<File> {
+    let c = c_name(name)?;
+    // SAFETY: parent fd and component are valid for openat.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn mkdir_at(parent: &File, name: &OsStr) -> io::Result<()> {
+    let c = c_name(name)?;
+    // SAFETY: parent fd and component are valid for mkdirat.
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) };
+    if rc != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn c_name(name: &OsStr) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+}
+
+#[cfg(unix)]
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    c_name(path.as_os_str())
+}
+
+fn move_staged_leaf(root: &Path, staged: &Path, rel: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        let leaf = rel
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing member name"))?;
+        let mut parent = open_directory_no_follow(root).map_err(|e| match e {
+            Error::IoPath { source, .. } => source,
+            other => io::Error::other(other.to_string()),
+        })?;
+        for component in parent_rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid member path",
+                ));
+            };
+            parent = open_child_directory_no_follow(&parent, name)?;
+        }
+        let from = c_path(staged)?;
+        let to = c_name(leaf)?;
+        // linkat is an atomic no-replace install: an attacker creating the
+        // destination wins with EEXIST instead of being overwritten.
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                parent.as_raw_fd(),
+                to.as_ptr(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fs::remove_file(staged)?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(staged, root.join(rel))
+    }
+}
+
+fn move_existing_to_backup(root: &Path, rel: &Path, backup: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        let leaf = rel
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing member name"))?;
+        let mut parent = open_directory_no_follow(root).map_err(|e| match e {
+            Error::IoPath { source, .. } => source,
+            other => io::Error::other(other.to_string()),
+        })?;
+        for component in parent_rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid member path",
+                ));
+            };
+            parent = open_child_directory_no_follow(&parent, name)?;
+        }
+        let from = c_name(leaf)?;
+        let to = c_path(backup)?;
+        let rc = unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(root.join(rel), backup)
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_directory(path: &Path, journal: &mut CommitJournal) -> Result<(), Error> {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                return Err(Error::io_path(
+                    cursor,
+                    io::Error::new(io::ErrorKind::AlreadyExists, "not a directory"),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                cursor = cursor.parent().ok_or_else(|| {
+                    Error::io_path(
+                        path,
+                        io::Error::new(io::ErrorKind::NotFound, "no existing parent"),
+                    )
+                })?;
+            }
+            Err(err) => return Err(Error::io_path(cursor, err)),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir).map_err(|e| Error::io_path(&dir, e))?;
+        journal.created_dirs.push(dir);
+    }
+    Ok(())
+}
+
+fn canonical_future_path(path: &Path) -> Result<PathBuf, Error> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(Error::Io)?.join(path)
+    };
+    let mut cursor = absolute.as_path();
+    let mut missing = Vec::new();
+    while !cursor.exists() {
+        let name = cursor.file_name().ok_or_else(|| {
+            Error::io_path(
+                path,
+                io::Error::new(io::ErrorKind::NotFound, "no existing parent"),
+            )
+        })?;
+        missing.push(name.to_os_string());
+        cursor = cursor.parent().ok_or_else(|| {
+            Error::io_path(
+                path,
+                io::Error::new(io::ErrorKind::NotFound, "no existing parent"),
+            )
+        })?;
+    }
+    let mut canonical = cursor
+        .canonicalize()
+        .map_err(|e| Error::io_path(cursor, e))?;
+    for part in missing.iter().rev() {
+        canonical.push(part);
+    }
+    Ok(canonical)
+}
+
+fn nearest_existing_dir(path: &Path) -> Result<PathBuf, Error> {
+    let mut cursor = path.parent().ok_or_else(|| {
+        Error::io_path(
+            path,
+            io::Error::new(io::ErrorKind::NotFound, "no parent directory"),
+        )
+    })?;
+    loop {
+        match fs::metadata(cursor) {
+            Ok(meta) if meta.is_dir() => {
+                return cursor.canonicalize().map_err(|e| Error::io_path(cursor, e));
+            }
+            Ok(_) => {
+                return Err(Error::io_path(
+                    cursor,
+                    io::Error::new(io::ErrorKind::AlreadyExists, "not a directory"),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                cursor = cursor.parent().ok_or_else(|| Error::io_path(path, err))?;
+            }
+            Err(err) => return Err(Error::io_path(cursor, err)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncomingKind {
+    File,
+    Directory,
+    Link,
+    Other,
+}
+
+impl IncomingKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Link => "link",
+            Self::Other => "special entry",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConflictAction {
+    Write,
+    Replace,
+    Skip { reason: String },
+}
+
+fn incoming_kind(entry_type: ::tar::EntryType) -> IncomingKind {
+    if entry_type.is_dir() {
+        IncomingKind::Directory
+    } else if entry_type.is_symlink() || entry_type.is_hard_link() {
+        IncomingKind::Link
+    } else if entry_type.is_file() || entry_type.is_gnu_sparse() {
+        IncomingKind::File
+    } else {
+        IncomingKind::Other
+    }
+}
+
+fn tar_mtime<R: Read>(entry: &::tar::Entry<'_, R>) -> Option<SystemTime> {
+    entry.header().mtime().ok().and_then(|seconds| {
+        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+    })
+}
+
+/// Decide whether an existing destination may be changed. This function never
+/// mutates the destination, so transactional extraction can make the decision
+/// before data is staged.
+pub(crate) fn decide_conflict_policy(
+    out: &Path,
+    incoming: IncomingKind,
+    incoming_mtime: Option<SystemTime>,
+    policy: ConflictPolicy,
+) -> Result<ConflictAction, Error> {
+    let existing = match fs::symlink_metadata(out) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ConflictAction::Write),
+        Err(err) => return Err(Error::io_path(out, err)),
+    };
+    let existing_is_dir = existing.file_type().is_dir();
+
+    // Existing directories are containers, not conflicting leaf paths. This
+    // permits a normal archive restore to add children below an existing root.
+    if incoming == IncomingKind::Directory && existing_is_dir {
+        return Ok(ConflictAction::Write);
+    }
+
+    let existing_kind = if existing_is_dir {
+        "directory"
+    } else if existing.file_type().is_symlink() {
+        "link"
+    } else {
+        "file"
+    };
+    let reason = format!(
+        "existing {existing_kind} kept; archive contains {} (use --overwrite to replace eligible paths)",
+        incoming.as_str()
+    );
+
+    match policy {
+        ConflictPolicy::KeepExisting => Ok(ConflictAction::Skip { reason }),
+        ConflictPolicy::FailOnConflict => Err(Error::conflict(out, reason)),
+        ConflictPolicy::OverwriteIfNewer => {
+            let Some(incoming_mtime) = incoming_mtime else {
+                return Ok(ConflictAction::Skip {
+                    reason: format!(
+                        "existing {existing_kind} kept; archive member has no usable modification time"
+                    ),
+                });
+            };
+            match existing.modified() {
+                Ok(existing_mtime) if incoming_mtime <= existing_mtime => {
+                    return Ok(ConflictAction::Skip {
+                        reason: format!(
+                            "existing {existing_kind} kept; it is as new or newer than the archive member"
+                        ),
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Ok(ConflictAction::Skip {
+                        reason: format!(
+                            "existing {existing_kind} kept; its modification time is unavailable"
+                        ),
+                    });
+                }
+            }
+            replacement_action(out, existing_is_dir, incoming)
+        }
+        ConflictPolicy::Overwrite => replacement_action(out, existing_is_dir, incoming),
+    }
+}
+
+/// Apply a previously evaluated conflict policy for in-place extraction.
+pub(crate) fn apply_conflict_policy(
+    out: &Path,
+    incoming: IncomingKind,
+    incoming_mtime: Option<SystemTime>,
+    policy: ConflictPolicy,
+) -> Result<ConflictAction, Error> {
+    let action = decide_conflict_policy(out, incoming, incoming_mtime, policy)?;
+    if action == ConflictAction::Replace {
+        remove_existing(out)?;
+    }
+    Ok(action)
+}
+
+fn replacement_action(
+    out: &Path,
+    existing_is_dir: bool,
+    incoming: IncomingKind,
+) -> Result<ConflictAction, Error> {
+    if existing_is_dir {
+        let mut children = fs::read_dir(out).map_err(|e| Error::io_path(out, e))?;
+        if children.next().is_some() {
+            return Ok(ConflictAction::Skip {
+                reason: format!(
+                    "existing non-empty directory kept; refusing to replace it with {}",
+                    incoming.as_str()
+                ),
+            });
+        }
+    }
+    Ok(ConflictAction::Replace)
+}
+
+fn remove_existing(out: &Path) -> Result<(), Error> {
+    let meta = fs::symlink_metadata(out).map_err(|e| Error::io_path(out, e))?;
+    if meta.file_type().is_dir() {
+        fs::remove_dir(out).map_err(|e| Error::io_path(out, e))
+    } else {
+        fs::remove_file(out).map_err(|e| Error::io_path(out, e))
+    }
+}
+
+fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    copy_bounded(reader, &mut spool)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let root = std::env::current_dir().map_err(Error::Io)?;
+    let members = validate_tar(&mut spool, &root)?;
+    job.selection.validate_exact_requests(&members)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let mut archive = ::tar::Archive::new(spool);
     for entry in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
-        let path = path_from_bytes(&entry.path_bytes());
-        if discard {
+        let raw_path = path_from_bytes(&entry.path_bytes());
+        // A10: resolve libarchive PAX sparse wrappers to the real member and
+        // report the logical size against the stored (packed) size.
+        let pax_sparse = pax_sparse_member(&mut entry)?;
+        let path = match &pax_sparse {
+            Some(sparse) => sparse.name.clone(),
+            None => raw_path,
+        };
+        let path = sanitize::normalize_member(&path)?;
+        if job.selection.decision(&path) != Decision::Include {
             io::copy(&mut entry, &mut io::sink())
                 .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
         } else if job.verbosity() >= 2 {
-            writeln!(io::stdout(), "{}\t{}", entry.size(), path.display())?;
+            // A10: verbose listing shows both the logical file size and the
+            // number of bytes actually stored (allocated) for the member. For
+            // dense members these are identical; sparse members differ and are
+            // marked so the savings are visible.
+            let logical = match &pax_sparse {
+                Some(sparse) => sparse.realsize,
+                None => entry.size(),
+            };
+            let allocated = entry.header().entry_size().unwrap_or(logical);
+            let sparse = pax_sparse.is_some() || entry.header().entry_type().is_gnu_sparse();
+            if sparse {
+                writeln!(
+                    io::stdout(),
+                    "{logical}\t{allocated}\t{}\t(sparse)",
+                    path.display()
+                )?;
+            } else {
+                writeln!(io::stdout(), "{logical}\t{allocated}\t{}", path.display())?;
+            }
         } else {
             writeln!(io::stdout(), "{}", path.display())?;
         }
@@ -229,49 +1539,62 @@ fn list_tar<R: Read>(reader: R, job: &Job, discard: bool) -> Result<Outcome, Err
 }
 
 fn extract_raw<R: Read>(
-    reader: R,
+    mut reader: R,
     archive: &Path,
     dest_dir: &Path,
     format: Format,
     job: &Job,
 ) -> Result<Outcome, Error> {
-    if dest_dir.exists() && !dest_dir.is_dir() {
-        // `xc -x file.zst outfile` — dest is a file path, not a directory.
-        return extract_raw_to_file(reader, dest_dir, job);
-    }
-    fs::create_dir_all(dest_dir).map_err(|e| Error::io_path(dest_dir, e))?;
-    let name = raw_output_name(archive, format);
-    let out = dest_dir.join(name);
-    extract_raw_to_file(reader, &out, job)
-}
-
-fn extract_raw_to_file<R: Read>(mut reader: R, dest: &Path, job: &Job) -> Result<Outcome, Error> {
-    if dest.exists() && dest.is_dir() {
-        return Err(Error::usage(format!(
-            "destination '{}' is a directory",
-            dest.display()
-        )));
-    }
-    if dest.exists() && !job.force {
-        return Err(Error::usage(format!(
-            "destination '{}' already exists (pass --force to overwrite)",
-            dest.display()
-        )));
-    }
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
+    let stdin_file_destination =
+        archive == Path::new("-") && dest_dir != Path::new(".") && !dest_dir.exists();
+    let (root, name) = if job.raw_output_file
+        || (dest_dir.exists() && !dest_dir.is_dir())
+        || stdin_file_destination
     {
-        fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
-    }
-    let mut file = File::create(dest).map_err(|e| Error::io_path(dest, e))?;
+        // `xc -x file.zst outfile` — dest is a file path, not a directory.
+        let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+        let name = dest_dir.file_name().ok_or_else(|| {
+            Error::usage(format!(
+                "destination '{}' has no file name",
+                dest_dir.display()
+            ))
+        })?;
+        (parent, PathBuf::from(name))
+    } else {
+        (dest_dir, raw_output_name(archive, format))
+    };
+    let archive_mtime = fs::metadata(archive).ok().and_then(|m| m.modified().ok());
+    let mut target = TreeTarget::new(root, job.in_place)?;
+    let out = match target.prepare_member(
+        &name,
+        IncomingKind::File,
+        archive_mtime,
+        job.conflict_policy,
+    )? {
+        PreparedMember::Write(out) => out,
+        PreparedMember::Skip { reason } => {
+            eprintln!(
+                "xc: {}: {reason}",
+                target.final_root().join(&name).display()
+            );
+            return Ok(Outcome::Partial { skipped: 1 });
+        }
+    };
+    let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
     io::copy(&mut reader, &mut file)
-        .map_err(|e| Error::corrupt(format!("{}: {e}", dest.display())))?;
-    file.sync_all().map_err(|e| Error::io_path(dest, e))?;
+        .map_err(|e| Error::corrupt(format!("{}: {e}", out.display())))?;
+    file.sync_all().map_err(|e| Error::io_path(&out, e))?;
+    drop(file);
+    if !job.in_place {
+        target.commit()?;
+    }
     Ok(Outcome::Success)
 }
 
 fn raw_output_name(archive: &Path, format: Format) -> PathBuf {
+    if archive == Path::new("-") {
+        return PathBuf::from("data");
+    }
     let name = archive.file_name().unwrap_or_else(|| OsStr::new("data"));
     let s = name.to_string_lossy();
     let stripped = match format.codec {
@@ -281,6 +1604,14 @@ fn raw_output_name(archive: &Path, format: Format) -> PathBuf {
             .or_else(|| s.strip_suffix(".tgz"))
             .unwrap_or(&s),
         Codec::Xz => s.strip_suffix(".xz").unwrap_or(&s),
+        Codec::Bzip2 => s
+            .strip_suffix(".bz2")
+            .or_else(|| s.strip_suffix(".tbz2"))
+            .unwrap_or(&s),
+        Codec::Lz4 => s
+            .strip_suffix(".lz4")
+            .or_else(|| s.strip_suffix(".tlz4"))
+            .unwrap_or(&s),
         Codec::None => &s,
     };
     PathBuf::from(stripped)

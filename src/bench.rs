@@ -127,6 +127,7 @@ fn prepare_source(job: &Job) -> Result<(), Error> {
             dereference: job.dereference,
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
+            allow_partial: false,
         },
     )?;
     let mut buf = vec![0u8; job.buf_size];
@@ -181,6 +182,7 @@ struct RecordContext<'a> {
     status: &'a str,
     environment_json: &'a str,
     corpus_json: &'a str,
+    session_json: &'a str,
 }
 
 fn json_run_record(
@@ -190,7 +192,7 @@ fn json_run_record(
     rep: usize,
 ) -> String {
     format!(
-        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}","environment":{},"corpus":{}}}"#,
+        r#"{{"schema_version":1,"record_type":"run","run_id":{},"config":{},"codec":"{}","level":{},"threads":{},"buf_size":{},"sink":"{}","source_mode":"{}","direction":"{}","warmup":{warmup},"rep":{rep},"wall_ms":{:.3},"user_ms":{:.3},"sys_ms":{:.3},"cpu":{:.3},"peak_rss":{},"input_bytes":{},"archive_bytes":{},"ratio":{:.3},"mib_per_s":{:.1},"output_checksum_crc32":{},"status":"{}","environment":{},"corpus":{},"session":{}}}"#,
         json_string(context.run_id),
         json_string(context.config),
         codec_label(context.job),
@@ -212,7 +214,8 @@ fn json_run_record(
         checksum_json(sample.checksum_crc32),
         context.status,
         context.environment_json,
-        context.corpus_json
+        context.corpus_json,
+        context.session_json
     )
 }
 
@@ -224,7 +227,7 @@ fn csv_escape(value: &str) -> String {
     }
 }
 
-const CSV_HEADER: &str = "schema_version,record_type,run_id,config,codec,level,threads,buf_size,sink,source_mode,direction,warmup,rep,wall_ms,user_ms,sys_ms,cpu,peak_rss,input_bytes,archive_bytes,ratio,mib_per_s,output_checksum_crc32,status,environment,corpus";
+const CSV_HEADER: &str = "schema_version,record_type,run_id,config,codec,level,threads,buf_size,sink,source_mode,direction,warmup,rep,wall_ms,user_ms,sys_ms,cpu,peak_rss,input_bytes,archive_bytes,ratio,mib_per_s,output_checksum_crc32,status,environment,corpus,session";
 
 fn csv_run_record(
     context: &RecordContext<'_>,
@@ -233,7 +236,7 @@ fn csv_run_record(
     rep: usize,
 ) -> String {
     format!(
-        "1,run,{},{},{},{},{},{},{},{},{},{warmup},{rep},{:.3},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.1},{},{},{},{}",
+        "1,run,{},{},{},{},{},{},{},{},{},{warmup},{rep},{:.3},{:.3},{:.3},{:.3},{},{},{},{:.3},{:.1},{},{},{},{},{}",
         csv_escape(context.run_id),
         csv_escape(context.config),
         codec_label(context.job),
@@ -258,7 +261,8 @@ fn csv_run_record(
             .unwrap_or_default(),
         context.status,
         csv_escape(context.environment_json),
-        csv_escape(context.corpus_json)
+        csv_escape(context.corpus_json),
+        csv_escape(context.session_json)
     )
 }
 
@@ -547,6 +551,16 @@ fn render_html_report(
     corpus: &crate::corpus::CorpusMetadata,
     direction: BenchDirection,
 ) -> String {
+    render_html_report_with_session(rows, environment, corpus, direction, None)
+}
+
+fn render_html_report_with_session(
+    rows: &[ComparisonRow],
+    environment: &crate::environment::Environment,
+    corpus: &crate::corpus::CorpusMetadata,
+    direction: BenchDirection,
+    session: Option<&SessionMetadata>,
+) -> String {
     const WIDTH: f64 = 920.0;
     const HEIGHT: f64 = 520.0;
     const LEFT: f64 = 82.0;
@@ -581,6 +595,12 @@ fn render_html_report(
         "<p>Direction: <strong>{}</strong>. Median values; ★ marks the Pareto frontier.</p>\n",
         direction_str(direction)
     ));
+    if let Some(session) = session {
+        output.push_str(&format!(
+            "<section class=\"card\"><h2>Session</h2><p>{}</p></section>\n",
+            html_escape(&session.header_text())
+        ));
+    }
     output.push_str("<section class=\"card\"><h2>Ratio vs throughput</h2>\n");
     output.push_str(&format!(
         "<svg class=\"plot\" viewBox=\"0 0 {WIDTH:.0} {HEIGHT:.0}\" role=\"img\" aria-labelledby=\"plot-title plot-desc\"><title id=\"plot-title\">Compression ratio versus throughput</title><desc id=\"plot-desc\">One series per codec. Dashed line connects Pareto-frontier configurations.</desc>\n"
@@ -1001,6 +1021,7 @@ fn hash_paths(
             dereference,
             exclude,
             exclude_from,
+            allow_partial: false,
         },
     )?;
     let mut hasher = Sha256::new();
@@ -1190,12 +1211,13 @@ fn parse_codecs(s: &str) -> Result<Vec<crate::cli::CodecFlag>, Error> {
         let flag = match p.as_str() {
             "zstd" => crate::cli::CodecFlag::Zstd,
             "gzip" => crate::cli::CodecFlag::Gzip,
+            "bzip2" | "bz2" => crate::cli::CodecFlag::Bzip2,
             "xz" => crate::cli::CodecFlag::Xz,
             "7z" | "7zz" | "sevenz" => crate::cli::CodecFlag::SevenZ,
             "tar" => crate::cli::CodecFlag::Tar,
             _ => {
                 return Err(Error::usage(format!(
-                    "--codecs '{part}' unknown codec; use zstd,xz,gzip,7z,tar"
+                    "--codecs '{part}' unknown codec; use zstd,xz,gzip,bzip2,7z,tar"
                 )));
             }
         };
@@ -1248,6 +1270,9 @@ fn invalid_sweep_config(
             return Some("--long is only valid with zstd".to_string());
         }
     }
+    if codec != CodecFlag::Xz && bench.extreme {
+        return Some("--extreme is only valid with xz".to_string());
+    }
 
     match codec {
         CodecFlag::Zstd => {
@@ -1262,13 +1287,23 @@ fn invalid_sweep_config(
                 return Some(format!("zstd level {level} is outside 1..={max}"));
             }
         }
-        CodecFlag::Gzip => {
+        CodecFlag::Gzip | CodecFlag::Bzip2 => {
             if !(1..=9).contains(&level) {
-                return Some(format!("gzip level {level} is outside 1..=9"));
+                let name = if codec == CodecFlag::Gzip {
+                    "gzip"
+                } else {
+                    "bzip2"
+                };
+                return Some(format!("{name} level {level} is outside 1..=9"));
             }
             if threads != 1 {
                 return Some(format!(
-                    "gzip is single-threaded; -T{threads} is invalid in a sweep"
+                    "{} is single-threaded; -T{threads} is invalid in a sweep",
+                    if codec == CodecFlag::Gzip {
+                        "gzip"
+                    } else {
+                        "bzip2"
+                    }
                 ));
             }
         }
@@ -1403,6 +1438,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
         let codec_flag = bench.codec_flag();
         let suffix = match codec_flag {
             Some(crate::cli::CodecFlag::Gzip) => "bench.tar.gz",
+            Some(crate::cli::CodecFlag::Bzip2) => "bench.tar.bz2",
             Some(crate::cli::CodecFlag::Xz) => "bench.tar.xz",
             Some(crate::cli::CodecFlag::SevenZ) => "bench.7z",
             Some(crate::cli::CodecFlag::Tar) => "bench.tar",
@@ -1417,6 +1453,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
                 {
                     match codec_flag {
                         Some(crate::cli::CodecFlag::Gzip) => "bench.gz",
+                        Some(crate::cli::CodecFlag::Bzip2) => "bench.bz2",
                         Some(crate::cli::CodecFlag::Xz) => "bench.xz",
                         _ => "bench.zst",
                     }
@@ -1442,6 +1479,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
             dereference: job.dereference,
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
+            allow_partial: false,
         },
     )?;
     let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
@@ -1451,6 +1489,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
     });
     corpus_metadata.shape = Some(workload_shape);
     let corpus_json = corpus_metadata.to_json();
+    let session_json = SessionMetadata::unbracketed().json();
 
     if direction == BenchDirection::Decompress {
         eprintln!("setup: building one reusable decompression artifact (excluded from timing)");
@@ -1758,6 +1797,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
             status,
             environment_json: &environment_json,
             corpus_json: &corpus_json,
+            session_json: &session_json,
         };
         let mut machine_output = format!(
             r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":1,"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{},"corpus":{}}}"#,
@@ -2066,6 +2106,7 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
             status,
             environment_json: &environment_json,
             corpus_json: &corpus_json,
+            session_json: &session_json,
         };
         let mut machine_output = String::new();
         if csv_needs_header(output_path.as_deref())? {
@@ -2370,6 +2411,202 @@ struct SweepSkipped {
     reason: String,
 }
 
+const BRACKET_DRIFT_THRESHOLD: f64 = 1.10;
+// Sub-50 ms controls are dominated by process/filesystem noise on the small
+// fixtures used for smoke runs. Record their drift, but do not void a session
+// on that coarse a clock signal.
+const BRACKET_MIN_CONTROL_MS: f64 = 50.0;
+
+#[derive(Debug, Clone)]
+struct SessionMetadata {
+    bracketed: bool,
+    bracket_complete: bool,
+    control_config: Option<String>,
+    control_first_median_ms: Option<f64>,
+    control_last_median_ms: Option<f64>,
+    drift_ratio: Option<f64>,
+    drift_threshold: f64,
+    voided: bool,
+}
+
+impl SessionMetadata {
+    fn unbracketed() -> Self {
+        Self {
+            bracketed: false,
+            bracket_complete: false,
+            control_config: None,
+            control_first_median_ms: None,
+            control_last_median_ms: None,
+            drift_ratio: None,
+            drift_threshold: BRACKET_DRIFT_THRESHOLD,
+            voided: false,
+        }
+    }
+
+    fn json(&self) -> String {
+        let optional_number = |value: Option<f64>| {
+            value
+                .map(|value| format!("{value:.3}"))
+                .unwrap_or_else(|| "null".to_string())
+        };
+        let control = self
+            .control_config
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string());
+        format!(
+            r#"{{"bracketed":{},"bracket_complete":{},"control_config":{},"control_first_median_ms":{},"control_last_median_ms":{},"drift_ratio":{},"drift_threshold":{:.3},"drift_min_control_ms":{:.1},"voided":{}}}"#,
+            self.bracketed,
+            self.bracket_complete,
+            control,
+            optional_number(self.control_first_median_ms),
+            optional_number(self.control_last_median_ms),
+            optional_number(self.drift_ratio),
+            self.drift_threshold,
+            BRACKET_MIN_CONTROL_MS,
+            self.voided
+        )
+    }
+
+    fn top_level_json_fields(&self) -> String {
+        let object = self.json();
+        format!(
+            "\"bracketed\":{},\"bracket_complete\":{},\"control_config\":{},\"control_first_median_ms\":{},\"control_last_median_ms\":{},\"drift_ratio\":{},\"drift_threshold\":{:.3},\"drift_min_control_ms\":{:.1},\"voided\":{},\"session\":{}",
+            self.bracketed,
+            self.bracket_complete,
+            self.control_config
+                .as_deref()
+                .map(json_string)
+                .unwrap_or_else(|| "null".to_string()),
+            self.control_first_median_ms
+                .map(|value| format!("{value:.3}"))
+                .unwrap_or_else(|| "null".to_string()),
+            self.control_last_median_ms
+                .map(|value| format!("{value:.3}"))
+                .unwrap_or_else(|| "null".to_string()),
+            self.drift_ratio
+                .map(|value| format!("{value:.3}"))
+                .unwrap_or_else(|| "null".to_string()),
+            self.drift_threshold,
+            BRACKET_MIN_CONTROL_MS,
+            self.voided,
+            object
+        )
+    }
+
+    fn header_text(&self) -> String {
+        if !self.bracketed {
+            return "session: unbracketed (--no-bracket)".to_string();
+        }
+        let first = self
+            .control_first_median_ms
+            .map(|value| format!("{value:.3} ms"))
+            .unwrap_or_else(|| "unavailable".to_string());
+        let last = self
+            .control_last_median_ms
+            .map(|value| format!("{value:.3} ms"))
+            .unwrap_or_else(|| "unavailable".to_string());
+        let drift = self
+            .drift_ratio
+            .map(|value| format!("{value:.3}x"))
+            .unwrap_or_else(|| "unavailable".to_string());
+        let state = if self.voided {
+            "VOIDED"
+        } else if !self.bracket_complete {
+            "incomplete"
+        } else {
+            "valid"
+        };
+        format!(
+            "session: bracketed control; first {first}, last {last}, drift {drift} (threshold {:.2}x; controls >= {:.0} ms); {state}",
+            self.drift_threshold, BRACKET_MIN_CONTROL_MS
+        )
+    }
+}
+
+fn median_wall_ms(samples: &[Sample]) -> Option<f64> {
+    let walls: Vec<Duration> = samples.iter().map(|sample| sample.wall).collect();
+    stats::summary_duration(&walls).map(|summary| summary.median.as_secs_f64() * 1000.0)
+}
+
+fn finish_session(
+    bracketed: bool,
+    control_config: Option<String>,
+    first_control: &[Sample],
+    last_control: &[Sample],
+    interrupted: bool,
+) -> SessionMetadata {
+    let first_median = median_wall_ms(first_control);
+    let last_median = median_wall_ms(last_control);
+    let drift_ratio = match (first_median, last_median) {
+        (Some(first), Some(last)) if first > 0.0 && last > 0.0 => {
+            Some((first / last).max(last / first))
+        }
+        _ => None,
+    };
+    let bracket_complete =
+        bracketed && !interrupted && first_median.is_some() && last_median.is_some();
+    let voided = bracket_complete
+        && first_median.is_some_and(|value| value >= BRACKET_MIN_CONTROL_MS)
+        && last_median.is_some_and(|value| value >= BRACKET_MIN_CONTROL_MS)
+        && drift_ratio.is_some_and(|ratio| ratio > BRACKET_DRIFT_THRESHOLD);
+    SessionMetadata {
+        bracketed,
+        bracket_complete,
+        control_config,
+        control_first_median_ms: first_median,
+        control_last_median_ms: last_median,
+        drift_ratio,
+        drift_threshold: BRACKET_DRIFT_THRESHOLD,
+        voided,
+    }
+}
+
+fn run_bracket_arm(
+    job: &Job,
+    operation: Operation,
+    input_bytes: u64,
+    want_stats: bool,
+    want_phases: bool,
+    warmup_requested: u32,
+    reps_requested: u32,
+    time_budget: Option<Duration>,
+    sweep_start: Instant,
+    label: &str,
+) -> Result<Vec<Sample>, Error> {
+    let mut samples = Vec::new();
+    for index in 0..warmup_requested {
+        if crate::archive::was_interrupted()
+            || time_budget.is_some_and(|budget| sweep_start.elapsed() >= budget)
+        {
+            return Ok(samples);
+        }
+        let sample = run_sample(job, operation, input_bytes, want_stats, want_phases)?;
+        eprintln!(
+            "bracket {label} warmup {}/{}: wall {}",
+            index + 1,
+            warmup_requested,
+            stats::fmt_duration(sample.wall).trim()
+        );
+    }
+    for index in 0..reps_requested {
+        if crate::archive::was_interrupted()
+            || time_budget.is_some_and(|budget| sweep_start.elapsed() >= budget)
+        {
+            break;
+        }
+        let sample = run_sample(job, operation, input_bytes, want_stats, want_phases)?;
+        eprintln!(
+            "bracket {label} sample {}/{}: wall {}",
+            index + 1,
+            reps_requested,
+            stats::fmt_duration(sample.wall).trim()
+        );
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
 #[derive(Debug)]
 struct SweepResult {
     config: SweepConfig,
@@ -2403,12 +2640,14 @@ fn make_job_for_config(
     // set codec flags
     b.zstd = false;
     b.gzip = false;
+    b.bzip2 = false;
     b.xz = false;
     b.seven_z = false;
     b.tar = false;
     match codec {
         crate::cli::CodecFlag::Zstd => b.zstd = true,
         crate::cli::CodecFlag::Gzip => b.gzip = true,
+        crate::cli::CodecFlag::Bzip2 => b.bzip2 = true,
         crate::cli::CodecFlag::Xz => b.xz = true,
         crate::cli::CodecFlag::SevenZ => b.seven_z = true,
         crate::cli::CodecFlag::Tar => b.tar = true,
@@ -2490,6 +2729,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                     let codec_str = match codec {
                         crate::cli::CodecFlag::Zstd => "zstd",
                         crate::cli::CodecFlag::Gzip => "gzip",
+                        crate::cli::CodecFlag::Bzip2 => "bzip2",
                         crate::cli::CodecFlag::Xz => "xz",
                         crate::cli::CodecFlag::SevenZ => "7z",
                         crate::cli::CodecFlag::Tar => "tar",
@@ -2504,10 +2744,15 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                         continue;
                     }
                     let buf_label = crate::stats::fmt_bytes(buf_size as u64);
-                    let label = if buf_sizes_vec.len() > 1 {
-                        format!("{codec_str} -{level} -T{threads} buf {buf_label}")
+                    let extreme = if codec == crate::cli::CodecFlag::Xz && bench.extreme {
+                        " -e"
                     } else {
-                        format!("{codec_str} -{level} -T{threads}")
+                        ""
+                    };
+                    let label = if buf_sizes_vec.len() > 1 {
+                        format!("{codec_str}{extreme} -{level} -T{threads} buf {buf_label}")
+                    } else {
+                        format!("{codec_str}{extreme} -{level} -T{threads}")
                     };
                     configs.push(SweepConfig {
                         codec,
@@ -2534,6 +2779,11 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     };
     let total_runs =
         total_configs * (warmup_requested as usize + reps_requested as usize) * directions;
+    let bracket_runs = if bench.no_bracket {
+        0
+    } else {
+        2 * (warmup_requested as usize + reps_requested as usize)
+    };
     let skipped_count = skipped.len();
     if buf_sizes_vec.len() > 1 {
         eprintln!(
@@ -2569,12 +2819,19 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     }
     // Estimated duration: unknown per-run time, so just report count; could estimate 0.1s per run
     let est_per_run = Duration::from_millis(100);
-    let est_total = est_per_run * total_runs as u32;
     eprintln!(
         "sweep: estimated duration ~{} ({} ms per run est)",
-        stats::fmt_duration(est_total).trim(),
+        stats::fmt_duration(est_per_run * (total_runs + bracket_runs) as u32).trim(),
         est_per_run.as_millis()
     );
+    if bench.no_bracket {
+        eprintln!("sweep: bracket controls disabled (--no-bracket)");
+    } else {
+        eprintln!(
+            "sweep: {} measured runs + {} bracket control runs",
+            total_runs, bracket_runs
+        );
+    }
 
     // Prepare scratch dir and input info (same for all configs)
     let tmp = tempfile::tempdir().map_err(Error::Io)?;
@@ -2589,6 +2846,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             dereference: bench.dereference,
             exclude: &bench.exclude,
             exclude_from: &bench.exclude_from,
+            allow_partial: false,
         },
     )?;
     let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
@@ -2664,6 +2922,30 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     crate::archive::clear_interrupted();
     let sweep_start = Instant::now();
     let mut global_interrupted = false;
+    let bracketed = !bench.no_bracket;
+    let control_config = bracketed.then(|| sweep_results[0].config.label.clone());
+    let first_control_samples = if bracketed {
+        let control = &sweep_results[0];
+        eprintln!("bracket: first control arm {}", control.config.label);
+        let samples = run_bracket_arm(
+            &control.job,
+            primary_operation,
+            input_bytes,
+            want_stats,
+            want_phases,
+            warmup_requested,
+            reps_requested,
+            time_budget,
+            sweep_start,
+            "first",
+        )?;
+        if crate::archive::was_interrupted() {
+            global_interrupted = true;
+        }
+        samples
+    } else {
+        Vec::new()
+    };
 
     // Warmup: per config sequential (could also interleave, but sequential is fine)
     for res in &mut sweep_results {
@@ -2869,11 +3151,51 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
         }
     }
 
+    let last_control_samples = if bracketed && !global_interrupted {
+        let control = &sweep_results[0];
+        eprintln!("bracket: last control arm {}", control.config.label);
+        let samples = run_bracket_arm(
+            &control.job,
+            primary_operation,
+            input_bytes,
+            want_stats,
+            want_phases,
+            warmup_requested,
+            reps_requested,
+            time_budget,
+            sweep_start,
+            "last",
+        )?;
+        if crate::archive::was_interrupted() {
+            global_interrupted = true;
+        }
+        samples
+    } else {
+        Vec::new()
+    };
+
     crate::archive::bench_set_active(false);
     let was_interrupted = crate::archive::was_interrupted() || global_interrupted;
     if was_interrupted {
         eprintln!("xc: bench sweep interrupted — printing results collected so far");
     }
+    let session = finish_session(
+        bracketed,
+        control_config,
+        &first_control_samples,
+        &last_control_samples,
+        was_interrupted,
+    );
+    if session.bracketed {
+        eprintln!("{}", session.header_text());
+    }
+    if session.voided {
+        eprintln!(
+            "xc: bench sweep VOIDED: bracket control drift exceeded {:.2}×",
+            session.drift_threshold
+        );
+    }
+    let session_json = session.json();
 
     // Prepare sorted comparison rows. Higher ratio and higher throughput are
     // better; peak RSS sorts in the opposite direction.
@@ -2898,6 +3220,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
         let codec_str = match res.config.codec {
             crate::cli::CodecFlag::Zstd => "zstd",
             crate::cli::CodecFlag::Gzip => "gzip",
+            crate::cli::CodecFlag::Bzip2 => "bzip2",
             crate::cli::CodecFlag::Xz => "xz",
             crate::cli::CodecFlag::SevenZ => "7z",
             crate::cli::CodecFlag::Tar => "tar",
@@ -2926,11 +3249,14 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                 },
                 peak_rss: rss_sum.map(|summary| summary.median).unwrap_or(0),
             },
-            status: res
-                .verification
-                .as_ref()
-                .map(|verification| verification.status().to_string())
-                .unwrap_or_else(|| "-".to_string()),
+            status: if session.voided {
+                "VOIDED".to_string()
+            } else {
+                res.verification
+                    .as_ref()
+                    .map(|verification| verification.status().to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            },
             budget_note: res.budget_note.clone(),
             frontier: false,
             baseline: None,
@@ -2946,7 +3272,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             "compress"
         };
         let mut machine_output = format!(
-            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{},"corpus":{}}}"#,
+            r#"{{"schema_version":1,"record_type":"header","run_id":{},"direction":"{}","configs":{},"configs_skipped":{},"reps_requested":{},"warmup_requested":{},"input_bytes":{},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"environment":{},"corpus":{},{} }}"#,
             json_string(&run_id),
             direction_str(direction),
             sweep_results.len(),
@@ -2959,15 +3285,20 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             entry_counts.dirs,
             entry_counts.symlinks,
             environment_json,
-            corpus_json
+            corpus_json,
+            session.top_level_json_fields()
         );
         machine_output.push('\n');
         for result in &sweep_results {
-            let status = result
-                .verification
-                .as_ref()
-                .map(Verification::status)
-                .unwrap_or("UNVERIFIED");
+            let status = if session.voided {
+                "VOIDED"
+            } else {
+                result
+                    .verification
+                    .as_ref()
+                    .map(Verification::status)
+                    .unwrap_or("UNVERIFIED")
+            };
             let primary_context = RecordContext {
                 run_id: &run_id,
                 config: &result.config.label,
@@ -2977,6 +3308,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                 status,
                 environment_json: &environment_json,
                 corpus_json: &corpus_json,
+                session_json: &session_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&json_run_record(
@@ -3006,6 +3338,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                     status,
                     environment_json: &environment_json,
                     corpus_json: &corpus_json,
+                    session_json: &session_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&json_run_record(
@@ -3062,6 +3395,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             let codec_str = match res.config.codec {
                 crate::cli::CodecFlag::Zstd => "zstd",
                 crate::cli::CodecFlag::Gzip => "gzip",
+                crate::cli::CodecFlag::Bzip2 => "bzip2",
                 crate::cli::CodecFlag::Xz => "xz",
                 crate::cli::CodecFlag::SevenZ => "7z",
                 crate::cli::CodecFlag::Tar => "tar",
@@ -3128,8 +3462,16 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             } else {
                 "null".to_string()
             };
+            let result_status = if session.voided {
+                "VOIDED"
+            } else {
+                res.verification
+                    .as_ref()
+                    .map(Verification::status)
+                    .unwrap_or("UNVERIFIED")
+            };
             results_json.push_str(&format!(
-                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json},"environment":{environment_json},"corpus":{corpus_json}}}"#,
+                r#"{{"config":"{cfg_label}","codec":"{codec_str}","level":{},"threads":{},"buf_size":{},"buf_size_human":"{}","sink":"{}","source_mode":"{}","direction":"{}","status":"{}","reps_actual":{},"wall_median_ms":{:.3},{wall_obj},"archive_bytes":{},"output_checksum_crc32":{},"ratio":{:.3},"samples":{samples_json},"decompression":{decompression_json},"roundtrip":{roundtrip_json},"environment":{environment_json},"corpus":{corpus_json},"session":{session_json}}}"#,
                 res.config.level.unwrap_or(0),
                 res.config.threads,
                 res.config.buf_size,
@@ -3137,6 +3479,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                 res.job.sink.as_str(),
                 res.job.source_mode.as_str(),
                 direction_str(direction),
+                result_status,
                 res.samples.len(),
                 wall_median_ms,
                 archive_bytes_median,
@@ -3166,7 +3509,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             s
         };
         let out = format!(
-            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{},"environment":{environment_json},"corpus":{corpus_json}}}"#,
+            r#"{{"schema_version":1,"record_type":"summary","run_id":{},"sweep":true,"direction":"{}","input_bytes":{input_bytes},"entries":{},"entries_files":{},"entries_dirs":{},"entries_links":{},"reps_requested":{},"warmup":{},"time_budget":{},"results":{results_json},"skipped":{skipped_json},"interrupted":{},"environment":{environment_json},"corpus":{corpus_json},{} }}"#,
             json_string(&run_id),
             direction_str(direction),
             entry_counts.total,
@@ -3179,7 +3522,8 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                 .as_ref()
                 .map(|s| format!("\"{s}\""))
                 .unwrap_or("null".to_string()),
-            was_interrupted
+            was_interrupted,
+            session.top_level_json_fields()
         );
         machine_output.push_str(&out);
         append_output(output_path.as_deref(), &machine_output)?;
@@ -3215,11 +3559,15 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             machine_output.push('\n');
         }
         for result in &sweep_results {
-            let status = result
-                .verification
-                .as_ref()
-                .map(Verification::status)
-                .unwrap_or("UNVERIFIED");
+            let status = if session.voided {
+                "VOIDED"
+            } else {
+                result
+                    .verification
+                    .as_ref()
+                    .map(Verification::status)
+                    .unwrap_or("UNVERIFIED")
+            };
             let primary_context = RecordContext {
                 run_id: &run_id,
                 config: &result.config.label,
@@ -3229,6 +3577,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                 status,
                 environment_json: &environment_json,
                 corpus_json: &corpus_json,
+                session_json: &session_json,
             };
             for (index, sample) in result.warmup_samples.iter().enumerate() {
                 machine_output.push_str(&csv_run_record(&primary_context, sample, true, index + 1));
@@ -3253,6 +3602,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
                     status,
                     environment_json: &environment_json,
                     corpus_json: &corpus_json,
+                    session_json: &session_json,
                 };
                 for (index, sample) in result.decompression_warmups.iter().enumerate() {
                     machine_output.push_str(&csv_run_record(
@@ -3284,7 +3634,11 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             }
         }
     } else if markdown {
-        println!("{}", render_markdown_table(&rows));
+        println!(
+            "{}\n\nSession: {}",
+            render_markdown_table(&rows),
+            session.header_text()
+        );
         eprintln!("corpus: {}", corpus_description(&corpus_metadata));
         for row in &rows {
             if let Some(note) = &row.budget_note {
@@ -3297,7 +3651,13 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     } else if html {
         print!(
             "{}",
-            render_html_report(&rows, &environment, &corpus_metadata, direction)
+            render_html_report_with_session(
+                &rows,
+                &environment,
+                &corpus_metadata,
+                direction,
+                Some(&session),
+            )
         );
         for row in &rows {
             if let Some(note) = &row.budget_note {
@@ -3313,6 +3673,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             direction_str(direction),
             bench.sort
         );
+        println!("{}", session.header_text());
         println!("corpus: {}", corpus_description(&corpus_metadata));
         if std::io::stdout().is_terminal() {
             println!("{}", render_unicode_table(&rows));
@@ -3415,6 +3776,47 @@ mod tests {
         let verification = verification_from_hashes("source".into(), "decoded".into());
         assert!(!verification.valid);
         assert_eq!(verification.status(), "INVALID");
+    }
+
+    fn sample_with_wall(milliseconds: u64) -> Sample {
+        Sample {
+            wall: Duration::from_millis(milliseconds),
+            user: Duration::ZERO,
+            sys: Duration::ZERO,
+            cpu: 0.0,
+            peak_rss: 0,
+            archive_bytes: 0,
+            checksum_crc32: None,
+            ratio: 0.0,
+            read_mib: 0.0,
+            write_mib: 0.0,
+            phases: None,
+            skipped: None,
+        }
+    }
+
+    #[test]
+    fn bracket_drift_is_symmetric_and_voids_large_controls() {
+        let first = vec![sample_with_wall(100), sample_with_wall(110)];
+        let last = vec![sample_with_wall(130), sample_with_wall(140)];
+        let session = finish_session(true, Some("zstd -3 -T1".to_string()), &first, &last, false);
+
+        assert_eq!(session.control_first_median_ms, Some(105.0));
+        assert_eq!(session.control_last_median_ms, Some(135.0));
+        assert!((session.drift_ratio.unwrap() - 135.0 / 105.0).abs() < 1e-9);
+        assert!(session.voided);
+        assert!(session.json().contains("\"voided\":true"));
+    }
+
+    #[test]
+    fn short_bracket_controls_record_drift_without_voiding() {
+        let first = vec![sample_with_wall(10)];
+        let last = vec![sample_with_wall(20)];
+        let session = finish_session(true, None, &first, &last, false);
+
+        assert_eq!(session.drift_ratio, Some(2.0));
+        assert!(!session.voided);
+        assert!(session.header_text().contains("valid"));
     }
 
     #[test]

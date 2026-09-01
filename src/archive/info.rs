@@ -1,0 +1,497 @@
+use super::Outcome;
+use super::open::{self, Opened};
+use super::sanitize;
+use crate::cli::ListOutputFormat;
+use crate::error::Error;
+use crate::format::Format;
+use serde::Serialize;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize)]
+pub struct InfoReport {
+    pub schema_version: &'static str,
+    pub archive: String,
+    pub format: String,
+    pub container: String,
+    pub codec: String,
+    pub encrypted: bool,
+    pub members: u64,
+    pub regular_files: u64,
+    pub directories: u64,
+    pub links: u64,
+    pub special_files: u64,
+    pub logical_size: u64,
+    pub compressed_size: Option<u64>,
+    pub oldest_mtime: Option<i64>,
+    pub newest_mtime: Option<i64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListMember {
+    name: String,
+    #[serde(rename = "type")]
+    member_type: String,
+    logical_size: u64,
+    compressed_size: Option<u64>,
+    mode: Option<u32>,
+    owner_uid: Option<u64>,
+    owner_gid: Option<u64>,
+    mtime: Option<i64>,
+    link_target: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListDocument {
+    schema_version: &'static str,
+    members: Vec<ListMember>,
+}
+
+impl InfoReport {
+    fn new(path: &Path, format: Format, compressed_size: Option<u64>) -> Self {
+        Self {
+            schema_version: "xc.info.v1",
+            archive: path.display().to_string(),
+            format: format.describe().to_string(),
+            container: format.container.as_str().to_string(),
+            codec: format.codec.as_str().to_string(),
+            encrypted: false,
+            members: 0,
+            regular_files: 0,
+            directories: 0,
+            links: 0,
+            special_files: 0,
+            logical_size: 0,
+            compressed_size,
+            oldest_mtime: None,
+            newest_mtime: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn add_mtime(&mut self, seconds: i64) {
+        self.oldest_mtime = Some(self.oldest_mtime.map_or(seconds, |old| old.min(seconds)));
+        self.newest_mtime = Some(self.newest_mtime.map_or(seconds, |new| new.max(seconds)));
+    }
+}
+
+pub fn run(path: &Path, hint: Option<Format>, json: bool) -> Result<Outcome, Error> {
+    let compressed_size = (path != Path::new("-"))
+        .then(|| std::fs::metadata(path).ok().map(|meta| meta.len()))
+        .flatten();
+    let (format, opened) = open::open(path, hint)?;
+    let mut report = InfoReport::new(path, format, compressed_size);
+    match opened {
+        Opened::Tar(reader, _volume) => inspect_tar(reader, &mut report)?,
+        Opened::Raw(mut reader, _volume) => {
+            report.members = 1;
+            report.regular_files = 1;
+            report.logical_size = io::copy(&mut reader, &mut io::sink())
+                .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+        }
+        Opened::Zip(spool) => inspect_zip(spool.as_deref().unwrap_or(path), &mut report)?,
+        Opened::SevenZ(spool) => inspect_sevenz(spool.as_deref().unwrap_or(path), &mut report)?,
+    }
+    if report.compressed_size.is_none() {
+        report
+            .warnings
+            .push("compressed size is unavailable for stdin input".to_string());
+    }
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+        writeln!(io::stdout(), "{text}")?;
+    } else {
+        write_human(&report)?;
+    }
+    Ok(Outcome::Success)
+}
+
+pub fn list_format(
+    path: &Path,
+    hint: Option<Format>,
+    output_format: ListOutputFormat,
+) -> Result<Outcome, Error> {
+    let (format, opened) = open::open(path, hint)?;
+    let mut members = Vec::new();
+    match opened {
+        Opened::Tar(reader, _volume) => collect_tar(reader, &mut members)?,
+        Opened::Raw(mut reader, _volume) => {
+            let size = io::copy(&mut reader, &mut io::sink())
+                .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+            members.push(ListMember {
+                name: "data".to_string(),
+                member_type: "file".to_string(),
+                logical_size: size,
+                compressed_size: None,
+                mode: None,
+                owner_uid: None,
+                owner_gid: None,
+                mtime: None,
+                link_target: None,
+            });
+        }
+        Opened::Zip(spool) => collect_zip(spool.as_deref().unwrap_or(path), &mut members)?,
+        Opened::SevenZ(spool) => collect_sevenz(spool.as_deref().unwrap_or(path), &mut members)?,
+    }
+    match output_format {
+        ListOutputFormat::Names => {
+            for member in &members {
+                writeln!(io::stdout(), "{}", member.name)?;
+            }
+        }
+        ListOutputFormat::Long => {
+            for member in &members {
+                writeln!(
+                    io::stdout(),
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    member.member_type,
+                    member.logical_size,
+                    member
+                        .compressed_size
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    member
+                        .mode
+                        .map_or_else(|| "-".to_string(), |n| format!("{n:o}")),
+                    member
+                        .owner_uid
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    member
+                        .owner_gid
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    member
+                        .mtime
+                        .map_or_else(|| "-".to_string(), |n| n.to_string()),
+                    member.link_target.as_deref().unwrap_or("-"),
+                    member.name
+                )?;
+            }
+        }
+        ListOutputFormat::Json => {
+            let document = ListDocument {
+                schema_version: "xc.list.v1",
+                members,
+            };
+            let text = serde_json::to_string_pretty(&document)
+                .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+            writeln!(io::stdout(), "{text}")?;
+        }
+    }
+    let _ = format;
+    Ok(Outcome::Success)
+}
+
+/// Collect archive member names for higher-level catalog operations without
+/// coupling those operations to the human/JSON list renderer.
+pub fn member_names(path: &Path) -> Result<Vec<String>, Error> {
+    let (_, opened) = open::open(path, None)?;
+    let mut members = Vec::new();
+    match opened {
+        Opened::Tar(reader, _volume) => collect_tar(reader, &mut members)?,
+        Opened::Raw(mut reader, _volume) => {
+            let _ = io::copy(&mut reader, &mut io::sink())
+                .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+            members.push(ListMember {
+                name: "data".to_string(),
+                member_type: "file".to_string(),
+                logical_size: 0,
+                compressed_size: None,
+                mode: None,
+                owner_uid: None,
+                owner_gid: None,
+                mtime: None,
+                link_target: None,
+            });
+        }
+        Opened::Zip(spool) => collect_zip(spool.as_deref().unwrap_or(path), &mut members)?,
+        Opened::SevenZ(spool) => collect_sevenz(spool.as_deref().unwrap_or(path), &mut members)?,
+    }
+    Ok(members.into_iter().map(|member| member.name).collect())
+}
+
+fn write_human(report: &InfoReport) -> Result<(), Error> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "archive:          {}", report.archive)?;
+    writeln!(out, "format:           {}", report.format)?;
+    writeln!(out, "members:          {}", report.members)?;
+    writeln!(out, "regular files:    {}", report.regular_files)?;
+    writeln!(out, "directories:      {}", report.directories)?;
+    writeln!(out, "links:             {}", report.links)?;
+    writeln!(out, "special files:    {}", report.special_files)?;
+    writeln!(out, "logical size:      {}", report.logical_size)?;
+    writeln!(
+        out,
+        "compressed size:   {}",
+        report
+            .compressed_size
+            .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+    )?;
+    writeln!(out, "encrypted:         {}", report.encrypted)?;
+    if let Some(oldest) = report.oldest_mtime {
+        writeln!(
+            out,
+            "mtime range:       {oldest}..{}",
+            report.newest_mtime.unwrap_or(oldest)
+        )?;
+    }
+    for warning in &report.warnings {
+        writeln!(out, "warning:           {warning}")?;
+    }
+    Ok(())
+}
+
+fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error> {
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    super::extract::copy_bounded(reader, &mut spool)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let root = std::env::current_dir().map_err(Error::Io)?;
+    super::extract::validate_tar(&mut spool, &root)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let mut archive = ::tar::Archive::new(spool);
+    for item in archive
+        .entries()
+        .map_err(|e| Error::corrupt(e.to_string()))?
+    {
+        let entry = item.map_err(|e| Error::corrupt(e.to_string()))?;
+        report.members += 1;
+        let ty = entry.header().entry_type();
+        if ty.is_dir() {
+            report.directories += 1;
+        } else if ty.is_symlink() || ty.is_hard_link() {
+            report.links += 1;
+        } else if ty.is_file() || ty.is_gnu_sparse() {
+            report.regular_files += 1;
+            report.logical_size = report.logical_size.saturating_add(entry.size());
+        } else {
+            report.special_files += 1;
+        }
+        if let Ok(mtime) = entry.header().mtime()
+            && let Ok(mtime) = i64::try_from(mtime)
+        {
+            report.add_mtime(mtime);
+        }
+    }
+    Ok(())
+}
+
+fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), Error> {
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    super::extract::copy_bounded(reader, &mut spool)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let root = std::env::current_dir().map_err(Error::Io)?;
+    super::extract::validate_tar(&mut spool, &root)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    let mut archive = ::tar::Archive::new(spool);
+    for item in archive
+        .entries()
+        .map_err(|e| Error::corrupt(e.to_string()))?
+    {
+        let entry = item.map_err(|e| Error::corrupt(e.to_string()))?;
+        let ty = entry.header().entry_type();
+        let (member_type, link_target) = if ty.is_dir() {
+            ("directory", None)
+        } else if ty.is_symlink() {
+            ("symlink", Some(entry_link_target(&entry)?))
+        } else if ty.is_hard_link() {
+            ("hardlink", Some(entry_link_target(&entry)?))
+        } else if ty.is_file() || ty.is_gnu_sparse() {
+            ("file", None)
+        } else {
+            ("special", None)
+        };
+        let name = normalize_tar_name(&entry)?;
+        members.push(ListMember {
+            name,
+            member_type: member_type.to_string(),
+            logical_size: entry.size(),
+            compressed_size: None,
+            mode: entry.header().mode().ok(),
+            owner_uid: entry.header().uid().ok(),
+            owner_gid: entry.header().gid().ok(),
+            mtime: entry
+                .header()
+                .mtime()
+                .ok()
+                .and_then(|mtime| i64::try_from(mtime).ok()),
+            link_target,
+        });
+    }
+    Ok(())
+}
+
+fn inspect_zip(path: &Path, report: &mut InfoReport) -> Result<(), Error> {
+    let input = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let mut reader = ::zip::ZipArchive::new(input)
+        .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+    super::zip::validate_archive(path, Path::new("xc-validation-root"), None)?;
+    for index in 0..reader.len() {
+        let entry = reader
+            .by_index(index)
+            .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+        report.members += 1;
+        report.encrypted |= entry.encrypted();
+        if entry.is_dir() {
+            report.directories += 1;
+        } else if entry.is_symlink() {
+            report.links += 1;
+        } else {
+            report.regular_files += 1;
+            report.logical_size = report.logical_size.saturating_add(entry.size());
+        }
+        if let Some(time) = entry.last_modified()
+            && let Ok(system_time) =
+                time::OffsetDateTime::try_from(time).map(std::time::SystemTime::from)
+            && let Ok(duration) = system_time.duration_since(std::time::SystemTime::UNIX_EPOCH)
+        {
+            report.add_mtime(duration.as_secs() as i64);
+        }
+    }
+    if report.encrypted {
+        report.warnings.push(
+            "one or more ZIP members are encrypted; decryption is not attempted by info"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn collect_zip(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Error> {
+    let input = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let mut reader = ::zip::ZipArchive::new(input)
+        .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+    super::zip::validate_archive(path, Path::new("xc-validation-root"), None)?;
+    for index in 0..reader.len() {
+        let mut entry = reader
+            .by_index(index)
+            .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+        let path = sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/")))?;
+        let is_dir = entry.is_dir();
+        let is_link = entry.is_symlink();
+        let link_target = if is_link {
+            let mut target = String::new();
+            entry
+                .read_to_string(&mut target)
+                .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+            Some(target)
+        } else {
+            None
+        };
+        let mtime = entry
+            .last_modified()
+            .and_then(|time| time::OffsetDateTime::try_from(time).ok())
+            .and_then(|time| time.unix_timestamp().try_into().ok());
+        members.push(ListMember {
+            name: path.display().to_string(),
+            member_type: if is_dir {
+                "directory"
+            } else if is_link {
+                "symlink"
+            } else {
+                "file"
+            }
+            .to_string(),
+            logical_size: entry.size(),
+            compressed_size: Some(entry.compressed_size()),
+            mode: entry.unix_mode(),
+            owner_uid: None,
+            owner_gid: None,
+            mtime,
+            link_target,
+        });
+    }
+    Ok(())
+}
+
+fn inspect_sevenz(path: &Path, report: &mut InfoReport) -> Result<(), Error> {
+    let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+    super::sevenzip::validate_archive(&reader)?;
+    for entry in &reader.archive().files {
+        if entry.is_anti_item {
+            report
+                .warnings
+                .push("7z anti-item omitted from totals".to_string());
+            continue;
+        }
+        report.members += 1;
+        if entry.is_directory {
+            report.directories += 1;
+        } else {
+            report.regular_files += 1;
+            report.logical_size = report.logical_size.saturating_add(entry.size);
+        }
+        if entry.has_last_modified_date {
+            let modified: std::time::SystemTime = entry.last_modified_date.into();
+            if let Ok(seconds) = modified.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                report.add_mtime(seconds.as_secs() as i64);
+            }
+        }
+    }
+    report.warnings.push(
+        "7z owner IDs, special files, and native links are not portable metadata in this report"
+            .to_string(),
+    );
+    Ok(())
+}
+
+fn collect_sevenz(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Error> {
+    let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+    super::sevenzip::validate_archive(&reader)?;
+    for entry in &reader.archive().files {
+        if entry.is_anti_item {
+            continue;
+        }
+        members.push(ListMember {
+            name: entry.name.replace('\\', "/"),
+            member_type: if entry.is_directory {
+                "directory"
+            } else {
+                "file"
+            }
+            .to_string(),
+            logical_size: entry.size,
+            compressed_size: Some(entry.compressed_size),
+            mode: None,
+            owner_uid: None,
+            owner_gid: None,
+            mtime: if entry.has_last_modified_date {
+                let modified: std::time::SystemTime = entry.last_modified_date.into();
+                modified
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs() as i64)
+            } else {
+                None
+            },
+            link_target: None,
+        });
+    }
+    Ok(())
+}
+
+fn normalize_tar_name<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<String, Error> {
+    let raw = path_from_bytes(&entry.path_bytes());
+    Ok(sanitize::normalize_member(&raw)?.display().to_string())
+}
+
+fn entry_link_target<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<String, Error> {
+    Ok(entry
+        .link_name_bytes()
+        .map(|bytes| path_from_bytes(&bytes).display().to_string())
+        .unwrap_or_default())
+}
+
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}

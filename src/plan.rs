@@ -1,6 +1,8 @@
-use crate::cli::{Cli, CodecFlag};
+use crate::cli::{ArchiveFormat, Cli, CodecFlag, LinksPolicy};
 use crate::error::Error;
 use crate::format::{Codec, Container, Format};
+use crate::selection::Selection;
+use crate::source;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
@@ -58,6 +60,100 @@ pub enum SourceMode {
     Memory,
 }
 
+/// What extraction does when an archive member already has a destination path.
+///
+/// This is deliberately separate from `--force`: force controls replacing the
+/// archive output during create (and remains the compatibility spelling for a
+/// raw-stream output file), while tree extraction has an explicit policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    KeepExisting,
+    Overwrite,
+    OverwriteIfNewer,
+    FailOnConflict,
+}
+
+/// Portable extraction metadata defaults. `times` means modification time:
+/// atime and birth time are neither portable archive fields nor restored.
+/// `security` labels (SELinux, capabilities, trusted.*) stay opt-in even when
+/// `all` is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataPolicy {
+    pub mode: bool,
+    pub times: bool,
+    /// Ownership is intentionally opt-in and strict: requesting it asks the
+    /// platform to apply archive uid/gid and any failure aborts extraction.
+    pub ownership: bool,
+    pub xattrs: bool,
+    pub acls: bool,
+    pub security: bool,
+}
+
+impl Default for MetadataPolicy {
+    fn default() -> Self {
+        Self {
+            mode: true,
+            times: true,
+            ownership: false,
+            xattrs: true,
+            acls: true,
+            security: false,
+        }
+    }
+}
+
+impl MetadataPolicy {
+    fn from_flags(preserve: &[String], no_preserve: &[String]) -> Result<Self, Error> {
+        let mut policy = Self::default();
+        for group in preserve {
+            policy.set(group, true)?;
+        }
+        // Explicit denial wins if a group appears in both lists.
+        for group in no_preserve {
+            policy.set(group, false)?;
+        }
+        Ok(policy)
+    }
+
+    fn set(&mut self, group: &str, value: bool) -> Result<(), Error> {
+        match group {
+            "mode" => self.mode = value,
+            "times" => self.times = value,
+            "ownership" => self.ownership = value,
+            "xattrs" => self.xattrs = value,
+            "acls" => self.acls = value,
+            "security" => self.security = value,
+            "all" => {
+                self.mode = value;
+                self.times = value;
+                self.ownership = value;
+                self.xattrs = value;
+                self.acls = value;
+                if !value {
+                    self.security = false;
+                }
+            }
+            _ => {
+                return Err(Error::usage(format!(
+                    "unknown metadata group '{group}'; use mode,times,ownership,xattrs,acls,security,all"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ConflictPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepExisting => "keep-existing",
+            Self::Overwrite => "overwrite",
+            Self::OverwriteIfNewer => "overwrite-if-newer",
+            Self::FailOnConflict => "fail-on-conflict",
+        }
+    }
+}
+
 impl Sink {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -88,29 +184,57 @@ pub struct Job {
     pub threads_requested: u32,
     pub long: Option<u32>,
     pub ultra: bool,
+    pub extreme: bool,
     pub force: bool,
+    pub conflict_policy: ConflictPolicy,
+    pub in_place: bool,
+    pub raw_output_file: bool,
+    pub metadata: MetadataPolicy,
+    pub strict_metadata: bool,
     pub verbose: u8,
     pub quiet: bool,
     pub exclude: Vec<String>,
     pub exclude_from: Vec<PathBuf>,
+    pub selection: Selection,
     pub directory: Option<PathBuf>,
     pub dereference: bool,
+    /// Explicit policy for links the container cannot represent (A11).
+    pub links: LinksPolicy,
     pub strip_components: u32,
     pub dry_run: bool,
+    pub dry_run_json: bool,
     pub remove: bool,
+    pub allow_partial: bool,
     pub stats: Option<String>,
     pub warnings: Vec<String>,
     pub entry_count: Option<u64>,
     pub normalized_argv: Vec<OsString>,
     pub buf_size: usize,
+    pub volume_size: Option<u64>,
+    pub manifest: bool,
+    pub manifest_signing_key: Option<PathBuf>,
+    pub manifest_public_key: Option<PathBuf>,
+    pub require_signature: bool,
     pub sink: Sink,
     pub source_mode: SourceMode,
     pub memory_cache: Option<Arc<HashMap<PathBuf, Vec<u8>>>>,
+    pub password_source: Option<crate::password::Source>,
+}
+
+impl Job {
+    /// Resolve secret input only when the selected archive implementation needs
+    /// it. The source itself is safe to retain in plans and diagnostics.
+    pub fn password(&self) -> Result<Option<crate::password::Secret>, Error> {
+        self.password_source
+            .as_ref()
+            .map(crate::password::read)
+            .transpose()
+    }
 }
 
 impl Job {
     pub fn from_cli(cli: Cli, normalized_argv: Vec<OsString>) -> Result<Self, Error> {
-        let mut mode = if cli.extract {
+        let mode = if cli.extract {
             Mode::Extract
         } else if cli.list {
             Mode::List
@@ -120,40 +244,124 @@ impl Job {
             Mode::Create
         };
         let codec_flag = cli.codec_flag();
-
-        // unar-style: a lone positional that looks like an archive is extract,
-        // unless the user passed -c explicitly.
-        if mode == Mode::Create
-            && !cli.create
-            && cli.paths.len() == 1
-            && Format::looks_like_archive(&cli.paths[0])
-        {
-            mode = Mode::Extract;
-        }
+        let explicit_format = cli.format;
+        let zip = cli.zip;
+        let password_source = if let Some(path) = cli.password_file {
+            Some(crate::password::Source::File(path))
+        } else if let Some(name) = cli.password_env {
+            Some(crate::password::Source::Environment(name))
+        } else if let Some(fd) = cli.password_fd {
+            Some(crate::password::Source::FileDescriptor(fd))
+        } else if cli.password_prompt {
+            Some(crate::password::Source::Prompt)
+        } else {
+            None
+        };
+        let files_from = cli.files_from.clone();
+        let verbatim_files_from = cli.verbatim_files_from;
+        let null_delimited = cli.null;
+        // Capture these before create mode moves `cli.paths` out of the parsed
+        // struct. They are all plain booleans, so the rest of `Cli` can still
+        // be consumed normally below.
+        let conflict_flags = (
+            cli.force,
+            cli.keep_existing,
+            cli.overwrite,
+            cli.overwrite_if_newer,
+            cli.fail_on_conflict,
+        );
 
         if cli.remove && mode != Mode::Create {
             return Err(Error::usage(
                 "--remove is only valid when creating an archive",
             ));
         }
+        if cli.allow_partial && mode != Mode::Create {
+            return Err(Error::usage(
+                "--allow-partial is only valid when creating an archive",
+            ));
+        }
+        if cli.allow_partial && cli.remove {
+            return Err(Error::usage("--allow-partial cannot be used with --remove"));
+        }
+        if cli.links == Some(crate::cli::LinksPolicy::Skip) && cli.remove {
+            return Err(Error::usage(
+                "--links skip cannot be used with --remove (skipped sources would be deleted)",
+            ));
+        }
+        if cli.in_place && mode != Mode::Extract {
+            return Err(Error::usage("--in-place is only valid when extracting"));
+        }
+        if cli.raw_output_file && mode != Mode::Extract {
+            return Err(Error::usage(
+                "--raw-output-file is only valid when extracting",
+            ));
+        }
+        if cli.json && !cli.dry_run && mode != Mode::Test {
+            return Err(Error::usage("--json is only valid with --dry-run or -t"));
+        }
+        if cli.links.is_some() && mode != Mode::Create {
+            return Err(Error::usage(
+                "--links is only valid when creating an archive",
+            ));
+        }
+        if !files_from.is_empty() && mode != Mode::Create {
+            return Err(Error::usage(
+                "--files-from is only valid when creating an archive",
+            ));
+        }
+        if verbatim_files_from && files_from.is_empty() {
+            return Err(Error::usage(
+                "--verbatim-files-from requires --files-from FILE",
+            ));
+        }
+        let metadata = MetadataPolicy::from_flags(&cli.preserve, &cli.no_preserve)?;
+        if (!cli.preserve.is_empty() || !cli.no_preserve.is_empty()) && mode != Mode::Extract {
+            return Err(Error::usage(
+                "--preserve and --no-preserve are only valid when extracting",
+            ));
+        }
 
         let kind = match mode {
             Mode::Create => {
-                if cli.paths.len() < 2 {
-                    if cli.paths.len() == 1 {
-                        return Err(Error::usage(format!(
-                            "missing destination (the last argument is the archive to write)\n  \
-                             did you mean `xc -x {}` to extract?",
-                            cli.paths[0].display()
-                        )));
-                    }
+                if cli.paths.is_empty() {
                     return Err(Error::usage(
-                        "create requires SOURCE... DEST (the last argument is the archive)",
+                        "create requires SOURCE... DEST or --files-from FILE DEST",
                     ));
                 }
+                if cli.paths.len() == 1 && files_from.is_empty() {
+                    if !cli.create && Format::looks_like_archive(&cli.paths[0]) {
+                        return Err(Error::usage(format!(
+                            "ambiguous one-path invocation '{}': it could be an archive to unpack or a source to pack\n  \
+                             unpack: `xc unpack {}`\n  \
+                             pack:   `xc pack {} --output {}-copy.tar.zst`",
+                            cli.paths[0].display(),
+                            cli.paths[0].display(),
+                            cli.paths[0].display(),
+                            cli.paths[0].display(),
+                        )));
+                    }
+                    return Err(Error::usage(format!(
+                        "missing destination (the last argument is the archive to write)\n  \
+                         did you mean `xc pack {}`?",
+                        cli.paths[0].display()
+                    )));
+                }
                 let mut paths = cli.paths;
-                let dest = paths.pop().expect("len >= 2");
-                let sources = paths;
+                let dest = paths.pop().expect("at least one positional path");
+                let mut sources = paths;
+                for file in &files_from {
+                    sources.extend(source::read_file_list(
+                        file,
+                        null_delimited,
+                        verbatim_files_from,
+                    )?);
+                }
+                if sources.is_empty() {
+                    return Err(Error::usage(
+                        "create requires at least one source from SOURCE... or --files-from",
+                    ));
+                }
                 if sources.iter().any(|s| s == &dest) {
                     return Err(Error::usage(format!(
                         "destination '{}' is also listed as a source",
@@ -204,7 +412,90 @@ impl Job {
         };
 
         let mut warnings = Vec::new();
-        let (container, codec) = resolve_format(codec_flag, &kind, &mut warnings)?;
+        let (container, codec) =
+            resolve_format(explicit_format, codec_flag, zip, &kind, &mut warnings)?;
+        if password_source.is_some() && !matches!(container, Container::SevenZ | Container::Zip) {
+            return Err(Error::usage(
+                "password input is only valid for 7z or ZIP archives",
+            ));
+        }
+        if password_source.is_some() && container == Container::Zip && mode == Mode::Create {
+            return Err(Error::usage(
+                "ZIP creation with a password is unsupported; xc writes modern encrypted 7z instead",
+            ));
+        }
+        if mode == Mode::Create && codec == Codec::Lz4 {
+            return Err(Error::usage(
+                "tar.lz4/lz4 compatibility support is read-only; creation is not supported",
+            ));
+        }
+        if cli.raw_output_file && container != Container::Raw {
+            return Err(Error::usage(
+                "--raw-output-file requires a raw compressed stream",
+            ));
+        }
+        if mode == Mode::Create
+            && (!cli.include.is_empty() || !cli.member.is_empty() || !cli.members_from.is_empty())
+        {
+            return Err(Error::usage(
+                "--include, --member, and --members-from are only valid for list, test, and extract",
+            ));
+        }
+        if cli.null && files_from.is_empty() && cli.members_from.is_empty() {
+            return Err(Error::usage(
+                "--null requires --files-from FILE or --members-from FILE",
+            ));
+        }
+        if container == Container::Raw
+            && (!cli.include.is_empty()
+                || !cli.member.is_empty()
+                || !cli.members_from.is_empty()
+                || (mode != Mode::Create && cli.null))
+        {
+            return Err(Error::usage(
+                "member selection is not supported for raw compressed streams",
+            ));
+        }
+        if let Kind::Create { dest, .. } = &kind
+            && dest == Path::new("-")
+            && matches!(container, Container::Zip | Container::SevenZ)
+        {
+            return Err(Error::usage(
+                "ZIP and 7z output require a seekable output file; stdout streaming is not supported",
+            ));
+        }
+        if matches!(&kind, Kind::Create { dest, .. } if dest == Path::new("-")) {
+            warnings.push(
+                "streaming archive bytes to stdout is not atomic; diagnostics remain on stderr"
+                    .to_string(),
+            );
+        }
+        if matches!(
+            &kind,
+            Kind::Extract { archive, .. } | Kind::List { archive } | Kind::Test { archive }
+                if archive == Path::new("-")
+        ) && matches!(container, Container::Zip | Container::SevenZ)
+        {
+            warnings.push(
+                "seekable stdin input is spooled to a bounded temporary file before processing"
+                    .to_string(),
+            );
+        }
+        let selection = Selection::from_cli(
+            &cli.include,
+            &cli.member,
+            &cli.members_from,
+            cli.null,
+            &cli.exclude,
+            &cli.exclude_from,
+        )?;
+        let conflict_policy = resolve_conflict_policy(conflict_flags, mode, container)?;
+        if cli.in_place {
+            warnings.push(
+                "--in-place disables transactional extraction; a failed restore may leave partial output"
+                    .to_string(),
+            );
+        }
         let (level, mut level_warnings) = resolve_level(codec, cli.level, cli.fast, cli.ultra)?;
         warnings.append(&mut level_warnings);
 
@@ -219,10 +510,81 @@ impl Job {
                 return Err(Error::usage("--long is only valid with zstd"));
             }
         }
+        if codec != Codec::Xz && cli.extreme {
+            return Err(Error::usage("--extreme is only valid with xz"));
+        }
 
         let threads_requested = cli.threads;
         let threads = resolve_threads(threads_requested);
         let buf_size = resolve_buf_size(cli.buf_size.as_ref())?;
+        let volume_size = cli
+            .volume_size
+            .as_deref()
+            .map(|s| {
+                parse_human_bytes(s)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| {
+                        Error::usage(format!(
+                            "--volume-size '{s}' is invalid; use like 700M, 4G, or 1048576"
+                        ))
+                    })
+            })
+            .transpose()?;
+        if volume_size == Some(0) {
+            return Err(Error::usage("--volume-size must be greater than zero"));
+        }
+        if volume_size.is_some() && mode != Mode::Create {
+            return Err(Error::usage(
+                "--volume-size is only valid when creating an archive",
+            ));
+        }
+        if volume_size.is_some()
+            && matches!(&kind, Kind::Create { dest, .. } if dest == Path::new("-"))
+        {
+            return Err(Error::usage(
+                "--volume-size requires a file destination, not stdout",
+            ));
+        }
+        if cli.manifest && mode != Mode::Create {
+            return Err(Error::usage(
+                "--manifest is only valid when creating an archive",
+            ));
+        }
+        if cli.manifest && container == Container::Raw {
+            return Err(Error::usage(
+                "--manifest requires a container archive (tar, ZIP, or 7z), not raw compression",
+            ));
+        }
+        if cli.manifest && cli.allow_partial {
+            return Err(Error::usage(
+                "--manifest cannot be combined with --allow-partial because omitted entries would invalidate the manifest",
+            ));
+        }
+        if cli.manifest && cli.links == Some(crate::cli::LinksPolicy::Skip) {
+            return Err(Error::usage(
+                "--manifest cannot be combined with --links skip because omitted entries would invalidate the manifest",
+            ));
+        }
+        if cli.manifest_signing_key.is_some() && (!cli.manifest || mode != Mode::Create) {
+            return Err(Error::usage(
+                "--manifest-signing-key requires --manifest when creating an archive",
+            ));
+        }
+        if cli.manifest_public_key.is_some() && mode != Mode::Test && mode != Mode::Extract {
+            return Err(Error::usage(
+                "--manifest-public-key is only valid with -t or -x",
+            ));
+        }
+        if cli.require_signature && mode != Mode::Test && mode != Mode::Extract {
+            return Err(Error::usage(
+                "--require-signature is only valid with -t or -x",
+            ));
+        }
+        if cli.require_signature && cli.manifest_public_key.is_none() {
+            return Err(Error::usage(
+                "--require-signature requires --manifest-public-key FILE",
+            ));
+        }
 
         if cli.dry_run
             && let Kind::Create { dest, .. } = &kind
@@ -255,24 +617,40 @@ impl Job {
             threads_requested,
             long: cli.long,
             ultra: cli.ultra,
+            extreme: cli.extreme,
             force: cli.force,
+            conflict_policy,
+            in_place: cli.in_place,
+            raw_output_file: cli.raw_output_file,
+            metadata,
+            strict_metadata: cli.strict_metadata,
             verbose: cli.verbose,
             quiet: cli.quiet,
             exclude: cli.exclude,
             exclude_from: cli.exclude_from,
+            selection,
             directory: cli.directory,
             dereference: cli.dereference,
+            links: cli.links.unwrap_or(crate::cli::LinksPolicy::Fail),
             strip_components: cli.strip_components,
             dry_run: cli.dry_run,
+            dry_run_json: cli.json,
             remove: cli.remove,
+            allow_partial: cli.allow_partial,
             stats: cli.stats,
             warnings,
             entry_count,
             normalized_argv,
             buf_size,
+            volume_size,
+            manifest: cli.manifest,
+            manifest_signing_key: cli.manifest_signing_key,
+            manifest_public_key: cli.manifest_public_key,
+            require_signature: cli.require_signature,
             sink: Sink::File,
             source_mode: SourceMode::Warm,
             memory_cache: None,
+            password_source,
         })
     }
 
@@ -285,8 +663,8 @@ impl Job {
         writeln!(w, "container: {}", self.container.as_str())?;
         writeln!(w, "codec:     {}", self.codec.as_str())?;
         writeln!(w, "level:     {}", self.level)?;
-        if self.codec == Codec::Gzip {
-            writeln!(w, "threads:   1 (gzip ignores -T)")?;
+        if matches!(self.codec, Codec::Gzip | Codec::Bzip2) {
+            writeln!(w, "threads:   1 ({} ignores -T)", self.codec.as_str())?;
         } else if self.threads_requested == 0 {
             writeln!(w, "threads:   {} (requested 0, all cores)", self.threads)?;
         } else {
@@ -298,12 +676,26 @@ impl Job {
         if self.ultra {
             writeln!(w, "ultra:     true")?;
         }
+        if self.extreme {
+            writeln!(w, "extreme:   true")?;
+        }
         writeln!(
             w,
             "buf_size:  {} ({} bytes)",
             crate::stats::fmt_bytes(self.buf_size as u64),
             self.buf_size
         )?;
+        if let Some(size) = self.volume_size {
+            writeln!(
+                w,
+                "volume:    {} ({} bytes)",
+                crate::stats::fmt_bytes(size),
+                size
+            )?;
+        }
+        if self.manifest {
+            writeln!(w, "manifest:  embedded SHA-256 content and metadata")?;
+        }
         match &self.kind {
             Kind::Create { sources, dest } => {
                 write!(w, "sources:   ")?;
@@ -343,8 +735,31 @@ impl Job {
             }
             writeln!(w)?;
         }
+        if self.selection.has_positive_selection() {
+            writeln!(w, "selection:  include/exact (exclude wins)")?;
+        }
         if self.force {
             writeln!(w, "force:     true")?;
+        }
+        if self.mode == Mode::Extract {
+            writeln!(w, "conflicts: {}", self.conflict_policy.as_str())?;
+            writeln!(w, "in-place:  {}", self.in_place)?;
+            writeln!(
+                w,
+                "preserve:  mode={}, times={}, ownership={}, xattrs={}, acls={}, security={}",
+                self.metadata.mode,
+                self.metadata.times,
+                self.metadata.ownership,
+                self.metadata.xattrs,
+                self.metadata.acls,
+                self.metadata.security
+            )?;
+            if self.strict_metadata {
+                writeln!(w, "strict-metadata: true")?;
+            }
+        }
+        if self.mode == Mode::Create && self.strict_metadata {
+            writeln!(w, "strict-metadata: true")?;
         }
         if self.verbose > 0 {
             writeln!(w, "verbose:   {}", self.verbose)?;
@@ -355,11 +770,25 @@ impl Job {
         if self.dereference {
             writeln!(w, "deref:     true")?;
         }
+        if self.mode == Mode::Create && self.container != Container::Raw {
+            writeln!(
+                w,
+                "links:     {}",
+                match self.links {
+                    crate::cli::LinksPolicy::Fail => "fail",
+                    crate::cli::LinksPolicy::Skip => "skip",
+                    crate::cli::LinksPolicy::Dereference => "dereference",
+                }
+            )?;
+        }
         if self.strip_components > 0 {
             writeln!(w, "strip:     {}", self.strip_components)?;
         }
         if self.remove {
             writeln!(w, "remove:    true")?;
+        }
+        if self.allow_partial {
+            writeln!(w, "partial:   allowed")?;
         }
         if self.stats.is_some() {
             writeln!(w, "stats:     true")?;
@@ -375,6 +804,37 @@ impl Job {
         Ok(())
     }
 
+    pub fn write_json_plan(&self, mut w: impl Write) -> io::Result<()> {
+        let kind = match &self.kind {
+            Kind::Create { sources, dest } => serde_json::json!({
+                "sources": sources.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+                "destination": dest.display().to_string(),
+            }),
+            Kind::Extract { archive, dest_dir } => serde_json::json!({
+                "archive": archive.display().to_string(),
+                "destination": dest_dir.display().to_string(),
+            }),
+            Kind::List { archive } | Kind::Test { archive } => serde_json::json!({
+                "archive": archive.display().to_string(),
+            }),
+        };
+        let document = serde_json::json!({
+            "schema_version": "xc.dry-run.v1",
+            "validated": true,
+            "mode": self.mode.to_string(),
+            "container": self.container.as_str(),
+            "codec": self.codec.as_str(),
+            "level": self.level,
+            "threads": self.threads,
+            "buffer_size": self.buf_size,
+            "warnings": self.warnings,
+            "operation": kind,
+        });
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        writeln!(w, "{text}")
+    }
+
     /// `-q` suppresses per-entry logging.
     pub fn verbosity(&self) -> u8 {
         if self.quiet { 0 } else { self.verbose }
@@ -385,6 +845,7 @@ impl Job {
             level: self.level,
             threads: self.threads,
             long: self.long,
+            extreme: self.extreme,
         }
     }
 
@@ -414,6 +875,14 @@ impl Job {
         let (container, codec) = match codec_flag {
             Some(CodecFlag::SevenZ) => (Container::SevenZ, Codec::None),
             Some(CodecFlag::Tar) => (Container::Tar, Codec::None),
+            Some(CodecFlag::Bzip2) => {
+                let c = if sources.len() == 1 && sources[0].is_file() {
+                    Container::Raw
+                } else {
+                    Container::Tar
+                };
+                (c, Codec::Bzip2)
+            }
             Some(CodecFlag::Zstd) => {
                 let c = if sources.len() == 1 && sources[0].is_file() {
                     Container::Raw
@@ -463,6 +932,9 @@ impl Job {
                 return Err(Error::usage("--long is only valid with zstd"));
             }
         }
+        if codec != Codec::Xz && bench.extreme {
+            return Err(Error::usage("--extreme is only valid with xz"));
+        }
         let threads_requested = bench
             .threads
             .parse::<u32>()
@@ -494,6 +966,7 @@ impl Job {
                     dereference: bench.dereference,
                     exclude: &bench.exclude,
                     exclude_from: &bench.exclude_from,
+                    allow_partial: false,
                 },
             )?;
             let (total, _) = crate::source::summarize_walked(&walked);
@@ -528,16 +1001,26 @@ impl Job {
             threads_requested,
             long: bench.long,
             ultra: bench.ultra,
+            extreme: bench.extreme,
             force: true,
+            conflict_policy: ConflictPolicy::Overwrite,
+            in_place: false,
+            raw_output_file: false,
+            metadata: MetadataPolicy::default(),
+            strict_metadata: false,
             verbose: 0,
             quiet: true,
             exclude: bench.exclude,
             exclude_from: bench.exclude_from,
+            selection: Selection::from_cli(&[], &[], &[], false, &[], &[])?,
             directory: None,
             dereference: bench.dereference,
+            links: crate::cli::LinksPolicy::Fail,
             strip_components: 0,
             dry_run: false,
+            dry_run_json: false,
             remove: false,
+            allow_partial: false,
             stats: bench.stats,
             warnings,
             entry_count,
@@ -546,12 +1029,67 @@ impl Job {
             sink,
             source_mode,
             memory_cache,
+            password_source: None,
+            volume_size: None,
+            manifest: false,
+            manifest_signing_key: None,
+            manifest_public_key: None,
+            require_signature: false,
         })
     }
 }
 
+fn resolve_conflict_policy(
+    (force, keep_existing, overwrite, overwrite_if_newer, fail_on_conflict): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ),
+    mode: Mode,
+    container: Container,
+) -> Result<ConflictPolicy, Error> {
+    let explicit = keep_existing || overwrite || overwrite_if_newer || fail_on_conflict;
+    if mode != Mode::Extract {
+        if explicit {
+            return Err(Error::usage(
+                "--keep-existing, --overwrite, --overwrite-if-newer, and --fail-on-conflict are only valid when extracting",
+            ));
+        }
+        return Ok(ConflictPolicy::KeepExisting);
+    }
+
+    if force && container != Container::Raw {
+        return Err(Error::usage(
+            "--force does not control archive extraction; use --overwrite, --overwrite-if-newer, or --keep-existing",
+        ));
+    }
+    if force && explicit {
+        return Err(Error::usage(
+            "--force conflicts with an explicit extraction conflict policy",
+        ));
+    }
+
+    if overwrite {
+        Ok(ConflictPolicy::Overwrite)
+    } else if overwrite_if_newer {
+        Ok(ConflictPolicy::OverwriteIfNewer)
+    } else if fail_on_conflict {
+        Ok(ConflictPolicy::FailOnConflict)
+    } else if force {
+        // Preserve the existing raw-stream compatibility behavior without
+        // making `--force` a recursive archive-extraction flag.
+        Ok(ConflictPolicy::Overwrite)
+    } else {
+        Ok(ConflictPolicy::KeepExisting)
+    }
+}
+
 pub(crate) fn resolve_format(
+    explicit: Option<ArchiveFormat>,
     flag: Option<CodecFlag>,
+    zip: bool,
     kind: &Kind,
     warnings: &mut Vec<String>,
 ) -> Result<(Container, Codec), Error> {
@@ -563,10 +1101,28 @@ pub(crate) fn resolve_format(
     };
     let inferred = dest_for_infer.and_then(Format::from_path);
 
+    if let Some(explicit) = explicit {
+        return Ok(explicit.format());
+    }
+
+    if zip {
+        if let Some(inf) = inferred
+            && inf.container != Container::Zip
+        {
+            let name = dest_for_infer.unwrap().display();
+            warnings.push(format!(
+                "destination '{name}' suggests {}, but zip was given; using zip",
+                inf.describe()
+            ));
+        }
+        return Ok((Container::Zip, Codec::None));
+    }
+
     if let (Some(flag), Some(inf)) = (flag, inferred) {
         let flag_desc = match flag {
             CodecFlag::Zstd => "zstd",
             CodecFlag::Gzip => "gzip",
+            CodecFlag::Bzip2 => "bzip2",
             CodecFlag::Xz => "xz",
             CodecFlag::SevenZ => "7z",
             CodecFlag::Tar => "tar",
@@ -574,6 +1130,7 @@ pub(crate) fn resolve_format(
         let mismatch = match flag {
             CodecFlag::Zstd => inf.codec != Codec::Zstd,
             CodecFlag::Gzip => inf.codec != Codec::Gzip,
+            CodecFlag::Bzip2 => inf.codec != Codec::Bzip2,
             CodecFlag::Xz => inf.codec != Codec::Xz,
             CodecFlag::SevenZ => inf.container != Container::SevenZ,
             CodecFlag::Tar => inf.container != Container::Tar || inf.codec != Codec::None,
@@ -595,6 +1152,7 @@ pub(crate) fn resolve_format(
             Codec::Zstd,
         )),
         Some(CodecFlag::Gzip) => Ok((infer_container(kind, inferred, true), Codec::Gzip)),
+        Some(CodecFlag::Bzip2) => Ok((infer_container(kind, inferred, true), Codec::Bzip2)),
         Some(CodecFlag::Xz) => Ok((infer_container(kind, inferred, true), Codec::Xz)),
         None => match inferred {
             Some(fmt) => Ok((fmt.container, fmt.codec)),
@@ -608,7 +1166,7 @@ pub(crate) fn resolve_format(
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<unknown>".into());
                     Err(Error::usage(format!(
-                        "cannot infer codec from '{name}'; pass --zstd, --gzip, --xz, --7z, or --tar"
+                        "cannot infer codec from '{name}'; pass --zstd, --gzip, --xz, --7z, --zip, or --tar"
                     )))
                 }
             },
@@ -627,6 +1185,10 @@ pub(crate) fn infer_container(
             Container::SevenZ if !stream_codec => return Container::SevenZ,
             Container::SevenZ => {
                 // dest looked like 7z but a stream codec flag won
+            }
+            Container::Zip if !stream_codec => return Container::Zip,
+            Container::Zip => {
+                // dest looked like zip but a stream codec flag won
             }
             Container::Raw => {
                 if let Kind::Create { sources, .. } = kind {
@@ -678,8 +1240,8 @@ pub(crate) fn resolve_level(
             let max = if ultra { 22 } else { 19 };
             (1u32, max)
         }
-        Codec::Gzip => (1, 9),
-        Codec::Xz | Codec::None => (0, 9),
+        Codec::Gzip | Codec::Bzip2 => (1, 9),
+        Codec::Xz | Codec::Lz4 | Codec::None => (0, 9),
     };
     // uncompressed tar: level is unused; still record the number
     let mut resolved = requested;
@@ -866,6 +1428,54 @@ mod tests {
     }
 
     #[test]
+    fn partial_create_cannot_remove_sources() {
+        let error = plan_err(&[
+            "xc",
+            "--allow-partial",
+            "--remove",
+            "source",
+            "archive.tar.zst",
+        ]);
+        assert!(error.contains("cannot be used with --remove"), "{error}");
+    }
+
+    #[test]
+    fn extraction_metadata_groups_are_explicit_and_validated() {
+        let job = plan(&[
+            "xc",
+            "-x",
+            "--preserve",
+            "ownership",
+            "--no-preserve",
+            "mode,times",
+            "archive.tar",
+        ]);
+        assert!(!job.metadata.mode);
+        assert!(!job.metadata.times);
+        assert!(job.metadata.ownership);
+        assert!(job.metadata.xattrs);
+        assert!(job.metadata.acls);
+        assert!(!job.metadata.security);
+
+        let error = plan_err(&["xc", "--preserve", "bogus", "source", "archive.tar"]);
+        assert!(error.contains("unknown metadata group"), "{error}");
+    }
+
+    #[test]
+    fn preserve_all_does_not_enable_security_xattrs() {
+        let job = plan(&["xc", "-x", "--preserve", "all", "archive.tar"]);
+        assert!(job.metadata.mode);
+        assert!(job.metadata.times);
+        assert!(job.metadata.ownership);
+        assert!(job.metadata.xattrs);
+        assert!(job.metadata.acls);
+        assert!(!job.metadata.security);
+
+        let job = plan(&["xc", "-x", "--preserve", "all,security", "archive.tar"]);
+        assert!(job.metadata.security);
+    }
+
+    #[test]
     fn infer_from_dest_extension() {
         let job = plan(&["xc", "folder", "out.tar.zst", "--dry-run"]);
         assert_eq!(job.codec, Codec::Zstd);
@@ -886,9 +1496,9 @@ mod tests {
     }
 
     #[test]
-    fn single_positional_suggests_extract() {
+    fn single_positional_suggests_pack() {
         let msg = plan_err(&["xc", "folder"]);
-        assert!(msg.contains("xc -x folder"), "{msg}");
+        assert!(msg.contains("xc pack folder"), "{msg}");
     }
 
     #[test]
@@ -907,6 +1517,35 @@ mod tests {
     fn ultra_required_for_level_20() {
         let msg = plan_err(&["xc", "--zstd", "-20", "f", "o.tar.zst"]);
         assert!(msg.contains("--ultra"), "{msg}");
+    }
+
+    #[test]
+    fn extreme_is_xz_only() {
+        let job = plan(&["xc", "--xz", "-e", "f", "o.xz"]);
+        assert!(job.extreme);
+        let msg = plan_err(&["xc", "--zstd", "-e", "f", "o.zst"]);
+        assert!(msg.contains("--extreme is only valid with xz"), "{msg}");
+    }
+
+    #[test]
+    fn extraction_conflict_policy_defaults_and_force_is_raw_only() {
+        let job = plan(&["xc", "-x", "archive.tar", "out"]);
+        assert_eq!(job.conflict_policy, ConflictPolicy::KeepExisting);
+        let job = plan(&["xc", "-x", "--overwrite", "archive.tar", "out"]);
+        assert_eq!(job.conflict_policy, ConflictPolicy::Overwrite);
+        let msg = plan_err(&["xc", "-x", "--force", "archive.tar", "out"]);
+        assert!(msg.contains("does not control archive extraction"), "{msg}");
+    }
+
+    #[test]
+    fn in_place_is_extract_only() {
+        let job = plan(&["xc", "-x", "--in-place", "archive.tar", "out"]);
+        assert!(job.in_place);
+        let msg = plan_err(&["xc", "--in-place", "input", "out.tar"]);
+        assert!(
+            msg.contains("--in-place is only valid when extracting"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -936,16 +1575,11 @@ mod tests {
     }
 
     #[test]
-    fn one_arg_archive_is_extract() {
-        let job = plan(&["xc", "backup.tar.zst", "--dry-run"]);
-        assert_eq!(job.mode, Mode::Extract);
-        match &job.kind {
-            Kind::Extract { archive, dest_dir } => {
-                assert_eq!(archive, &PathBuf::from("backup.tar.zst"));
-                assert_eq!(dest_dir, &PathBuf::from("."));
-            }
-            other => panic!("unexpected kind: {other:?}"),
-        }
+    fn one_arg_archive_requires_an_explicit_intent() {
+        let msg = plan_err(&["xc", "backup.tar.zst", "--dry-run"]);
+        assert!(msg.contains("ambiguous one-path invocation"), "{msg}");
+        assert!(msg.contains("xc unpack backup.tar.zst"), "{msg}");
+        assert!(msg.contains("xc pack backup.tar.zst"), "{msg}");
     }
 
     #[test]

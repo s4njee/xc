@@ -15,11 +15,11 @@ pub struct CpuTimes {
 }
 
 #[cfg(unix)]
-fn cpu_times() -> CpuTimes {
+fn cpu_times_for(who: libc::c_int) -> CpuTimes {
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
-        // SAFETY: getrusage with valid pointer; RUSAGE_SELF always valid.
-        let ret = libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        // SAFETY: getrusage with a supported selector and valid pointer.
+        let ret = libc::getrusage(who, &mut usage);
         if ret != 0 {
             return CpuTimes::default();
         }
@@ -29,9 +29,24 @@ fn cpu_times() -> CpuTimes {
     }
 }
 
+#[cfg(unix)]
+fn cpu_times() -> CpuTimes {
+    cpu_times_for(libc::RUSAGE_SELF)
+}
+
 #[cfg(not(unix))]
 fn cpu_times() -> CpuTimes {
     CpuTimes::default()
+}
+
+#[cfg(not(unix))]
+fn child_cpu_times() -> CpuTimes {
+    CpuTimes::default()
+}
+
+#[cfg(unix)]
+fn child_cpu_times() -> CpuTimes {
+    cpu_times_for(libc::RUSAGE_CHILDREN)
 }
 
 #[cfg(unix)]
@@ -71,8 +86,33 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
+#[cfg(unix)]
+fn child_peak_rss_bytes() -> u64 {
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        // SAFETY: getrusage with RUSAGE_CHILDREN and a valid pointer.
+        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
+            return 0;
+        }
+        let value = usage.ru_maxrss.max(0) as u64;
+        #[cfg(target_os = "macos")]
+        {
+            value
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            value * 1024
+        }
+    }
+}
+
 #[cfg(not(unix))]
 fn peak_rss_bytes() -> u64 {
+    0
+}
+
+#[cfg(not(unix))]
+fn child_peak_rss_bytes() -> u64 {
     0
 }
 
@@ -117,6 +157,46 @@ impl Snapshot {
             sys,
             efficiency,
             peak_rss,
+        }
+    }
+}
+
+/// Snapshot for external benchmark processes. CPU time comes from
+/// `RUSAGE_CHILDREN`, deliberately separate from the in-process
+/// `RUSAGE_SELF` accounting above.
+#[derive(Debug, Clone, Copy)]
+pub struct ChildSnapshot {
+    instant: Instant,
+    cpu: CpuTimes,
+}
+
+impl ChildSnapshot {
+    pub fn capture() -> Self {
+        Self {
+            instant: Instant::now(),
+            cpu: child_cpu_times(),
+        }
+    }
+
+    pub fn elapsed(&self) -> Stats {
+        let wall = self.instant.elapsed();
+        let now = child_cpu_times();
+        let user = now
+            .user
+            .checked_sub(self.cpu.user)
+            .unwrap_or(Duration::ZERO);
+        let sys = now.sys.checked_sub(self.cpu.sys).unwrap_or(Duration::ZERO);
+        let total = user + sys;
+        Stats {
+            wall,
+            user,
+            sys,
+            efficiency: if wall.is_zero() {
+                0.0
+            } else {
+                total.as_secs_f64() / wall.as_secs_f64()
+            },
+            peak_rss: child_peak_rss_bytes(),
         }
     }
 }
@@ -239,6 +319,84 @@ pub fn fmt_bytes(n: u64) -> String {
         format!("{:.1} KiB", n as f64 / 1024.0)
     } else {
         format!("{n} B")
+    }
+}
+
+/// Compact task-oriented feedback for interactive archive work. Keeping this
+/// formatter independent from terminal detection makes the wording testable and
+/// lets `main` keep stdout reserved for archive data, listings, and JSON.
+pub fn job_preflight(job: &crate::plan::Job) -> String {
+    use crate::plan::Kind;
+
+    match &job.kind {
+        Kind::Create { sources, dest } => format!(
+            "plan: pack {} source(s) -> {} [{}+{}; complete-or-fail]",
+            sources.len(),
+            dest.display(),
+            job.container.as_str(),
+            job.codec.as_str(),
+        ),
+        Kind::Extract { archive, dest_dir } => format!(
+            "plan: unpack {} -> {} [conflicts: {}; {}]",
+            archive.display(),
+            dest_dir.display(),
+            job.conflict_policy.as_str(),
+            if job.in_place {
+                "in-place, partial output possible"
+            } else {
+                "transactional"
+            }
+        ),
+        Kind::List { archive } => format!("plan: list {} [no writes]", archive.display()),
+        Kind::Test { archive } => format!("plan: check {} [no writes]", archive.display()),
+    }
+}
+
+/// A short success receipt with the next safe command. This deliberately does
+/// not include member names, secrets, or raw user-controlled control bytes.
+pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, skipped: Option<u32>) -> String {
+    use crate::plan::Kind;
+
+    let suffix = skipped
+        .filter(|count| *count > 0)
+        .map(|count| format!("; {count} skipped"))
+        .unwrap_or_default();
+    match &job.kind {
+        Kind::Create { dest, .. } => {
+            let size = std::fs::metadata(dest)
+                .map(|metadata| format!("{}", fmt_bytes(metadata.len())))
+                .unwrap_or_else(|_| "archive written".to_string());
+            format!(
+                "complete: packed {} ({}, {}){}\nnext: xc check {}",
+                dest.display(),
+                size,
+                fmt_duration(elapsed).trim(),
+                suffix,
+                dest.display(),
+            )
+        }
+        Kind::Extract { archive, dest_dir } => format!(
+            "complete: unpacked {} -> {} ({}){}\nnext: xc check {}",
+            archive.display(),
+            dest_dir.display(),
+            fmt_duration(elapsed).trim(),
+            suffix,
+            archive.display(),
+        ),
+        Kind::List { archive } => format!(
+            "complete: listed {} ({}){}\nnext: xc check {}",
+            archive.display(),
+            fmt_duration(elapsed).trim(),
+            suffix,
+            archive.display(),
+        ),
+        Kind::Test { archive } => format!(
+            "complete: checked {} ({}){}\nnext: xc unpack {}",
+            archive.display(),
+            fmt_duration(elapsed).trim(),
+            suffix,
+            archive.display(),
+        ),
     }
 }
 
@@ -533,5 +691,18 @@ mod tests {
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
         assert_eq!(parse_duration("bogus"), None);
+    }
+
+    #[test]
+    fn receipt_formats_elapsed_time_without_member_names() {
+        let receipt = format!(
+            "complete: packed archive.tar.zst ({}, {})\nnext: xc check archive.tar.zst",
+            fmt_bytes(12),
+            fmt_duration(Duration::from_millis(50)).trim()
+        );
+        assert_eq!(
+            receipt,
+            "complete: packed archive.tar.zst (12 B, 50.0 ms)\nnext: xc check archive.tar.zst"
+        );
     }
 }

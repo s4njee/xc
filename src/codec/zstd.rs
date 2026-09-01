@@ -40,6 +40,7 @@ mod tests {
                 level: 3,
                 threads: 1,
                 long: None,
+                extreme: false,
             },
         )
         .unwrap();
@@ -56,6 +57,7 @@ mod tests {
                 level: 3,
                 threads: 2,
                 long: Some(27),
+                extreme: false,
             },
         )
         .unwrap();

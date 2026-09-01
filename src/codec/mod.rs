@@ -1,7 +1,9 @@
 use crate::format::Codec as FormatCodec;
 use std::io::{self, Read, Write};
 
+pub mod bzip2;
 pub mod gzip;
+pub mod lz4;
 pub mod xz;
 pub mod zstd;
 
@@ -10,6 +12,7 @@ pub struct Tuning {
     pub level: i32,
     pub threads: u32,
     pub long: Option<u32>,
+    pub extreme: bool,
 }
 
 /// Stream codec. Does not apply to the 7z path (see plan.md §5).
@@ -23,6 +26,8 @@ pub trait Codec {
 pub struct Zstd;
 pub struct Gzip;
 pub struct Xz;
+pub struct Bzip2;
+pub struct Lz4;
 
 impl Codec for Zstd {
     fn encoder(
@@ -67,6 +72,37 @@ impl Codec for Xz {
     }
 }
 
+impl Codec for Bzip2 {
+    fn encoder(
+        &self,
+        w: Box<dyn Write + Send>,
+        opts: &Tuning,
+    ) -> io::Result<Box<dyn Write + Send>> {
+        Ok(Box::new(bzip2::encoder(w, opts)))
+    }
+
+    fn decoder(&self, r: Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(bzip2::decoder(r)))
+    }
+}
+
+impl Codec for Lz4 {
+    fn encoder(
+        &self,
+        _w: Box<dyn Write + Send>,
+        _opts: &Tuning,
+    ) -> io::Result<Box<dyn Write + Send>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "lz4 is read-only compatibility support",
+        ))
+    }
+
+    fn decoder(&self, r: Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(lz4::decoder(r)))
+    }
+}
+
 /// Decode a compressed stream. Identity for `Codec::None`.
 pub fn decoder(
     codec: FormatCodec,
@@ -76,6 +112,8 @@ pub fn decoder(
         FormatCodec::Zstd => Zstd.decoder(reader),
         FormatCodec::Gzip => Gzip.decoder(reader),
         FormatCodec::Xz => Xz.decoder(reader),
+        FormatCodec::Bzip2 => Bzip2.decoder(reader),
+        FormatCodec::Lz4 => Lz4.decoder(reader),
         FormatCodec::None => Ok(reader),
     }
 }
@@ -86,6 +124,7 @@ pub enum EncodeWriter<W: Write> {
     Zstd(::zstd::stream::write::Encoder<'static, W>),
     Gzip(flate2::write::GzEncoder<W>),
     Xz(liblzma::write::XzEncoder<W>),
+    Bzip2(::bzip2::write::BzEncoder<W>),
 }
 
 impl<W: Write> EncodeWriter<W> {
@@ -95,6 +134,11 @@ impl<W: Write> EncodeWriter<W> {
             FormatCodec::Zstd => Ok(Self::Zstd(zstd::encoder(writer, opts)?)),
             FormatCodec::Gzip => Ok(Self::Gzip(gzip::encoder(writer, opts))),
             FormatCodec::Xz => Ok(Self::Xz(xz::encoder(writer, opts)?)),
+            FormatCodec::Bzip2 => Ok(Self::Bzip2(bzip2::encoder(writer, opts))),
+            FormatCodec::Lz4 => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "lz4 is read-only compatibility support",
+            )),
         }
     }
 
@@ -104,6 +148,7 @@ impl<W: Write> EncodeWriter<W> {
             Self::Zstd(e) => e.finish(),
             Self::Gzip(e) => e.finish(),
             Self::Xz(e) => e.finish(),
+            Self::Bzip2(e) => e.finish(),
         }
     }
 }
@@ -115,6 +160,7 @@ impl<W: Write> Write for EncodeWriter<W> {
             Self::Zstd(w) => w.write(buf),
             Self::Gzip(w) => w.write(buf),
             Self::Xz(w) => w.write(buf),
+            Self::Bzip2(w) => w.write(buf),
         }
     }
 
@@ -124,6 +170,7 @@ impl<W: Write> Write for EncodeWriter<W> {
             Self::Zstd(w) => w.flush(),
             Self::Gzip(w) => w.flush(),
             Self::Xz(w) => w.flush(),
+            Self::Bzip2(w) => w.flush(),
         }
     }
 }

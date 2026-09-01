@@ -23,6 +23,10 @@ pub enum Error {
     Unimplemented(String),
     #[error("{0}")]
     Corrupt(String),
+    #[error("{0}")]
+    Incomplete(String),
+    #[error("conflict at '{path}': {reason}")]
+    Conflict { path: String, reason: String },
     #[error("refusing to extract '{path}': {reason}")]
     UnsafePath { path: String, reason: String },
     #[error("interrupted")]
@@ -46,6 +50,13 @@ impl Error {
         Self::Corrupt(msg.into())
     }
 
+    pub fn conflict(path: impl AsRef<Path>, reason: impl Into<String>) -> Self {
+        Self::Conflict {
+            path: path.as_ref().display().to_string(),
+            reason: reason.into(),
+        }
+    }
+
     pub fn unsafe_path(path: impl AsRef<Path>, reason: impl Into<String>) -> Self {
         Self::UnsafePath {
             path: path.as_ref().display().to_string(),
@@ -56,8 +67,10 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::Argv(_) | Error::Usage(_) | Error::Clap(_) | Error::Unimplemented(_) => 1,
+            Error::Conflict { .. } => 2,
             Error::IoPath { .. } | Error::Io(_) => 3,
             Error::Corrupt(_) | Error::UnsafePath { .. } => 4,
+            Error::Incomplete(_) => 5,
             Error::Interrupted => 130,
         }
     }

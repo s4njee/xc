@@ -1,0 +1,88 @@
+# xc job-oriented help source v1
+#
+# This deliberately describes jobs and safety behavior before codecs. The
+# renderer in scripts/xc_docs.rs turns this one source into the checked-in
+# text help, man page, and shell completion artifacts.
+
+[meta]
+title = "xc — safe archive jobs"
+summary = "Pack, inspect, check, and safely unpack archives without choosing a codec first."
+safe_defaults = "unpack restores beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk."
+advanced = "Codec switches, compression levels, thread counts, metadata policy, and compatibility formats remain available when a job has a specific interoperability requirement."
+ssh = "xc --format tar.zst project - | ssh host 'xc -x --format tar.zst - /restore'"
+
+[[job]]
+name = "pack"
+label = "Pack a folder"
+command = "xc pack project/ project.tar.zst"
+description = "Create an archive at the positional destination with the balanced profile."
+completion = "Pack a folder"
+completion_word = "pack"
+
+[[job]]
+name = "list"
+label = "See what is inside"
+command = "xc list project.tar.zst"
+description = "List validated archive members without extracting files."
+completion = "See what is inside"
+completion_word = "list"
+
+[[job]]
+name = "check"
+label = "Check an archive"
+command = "xc check project.tar.zst"
+description = "Decode and validate the complete archive while discarding output."
+completion = "Check an archive"
+completion_word = "check"
+
+[[job]]
+name = "unpack"
+label = "Restore safely"
+command = "xc unpack project.tar.zst"
+description = "Restore into an isolated sibling directory with staging and keep-existing conflicts."
+completion = "Restore safely"
+completion_word = "unpack"
+
+[[job]]
+name = "member"
+label = "Restore one file"
+command = "xc -x --member project/config.yml project.tar.zst ./restore"
+description = "Restore one exact member after the complete archive has been validated."
+completion = "Restore one selected member"
+completion_word = "-x"
+
+[[option]]
+flag = "--profile fast|balanced|small|portable"
+description = "Choose the outcome-oriented compression profile; balanced is the default."
+
+[[option]]
+flag = "--output PATH"
+description = "Choose a destination without an archive suffix; derived destinations are not overwritten."
+
+[[option]]
+flag = "--here"
+description = "Opt into restoring into the current directory instead of an isolated sibling."
+
+[[option]]
+flag = "--overwrite"
+description = "Replace eligible extracted files and links; never removes a non-empty directory."
+
+[[option]]
+flag = "--in-place"
+description = "Skip staging and rollback protection when temporary space is unavailable."
+
+[[option]]
+flag = "--zstd --gzip --xz --bzip2 --7z --zip --tar"
+description = "Select a compatibility format explicitly when the job requires it."
+
+[[option]]
+flag = "--level N --threads N"
+description = "Override profile compression level or workers; -T0 means one worker per logical core."
+
+[[option]]
+flag = "--dry-run"
+description = "Validate the operation and print the resolved plan without writing."
+
+[[option]]
+flag = "--quiet"
+description = "Suppress progress and warnings while retaining errors."

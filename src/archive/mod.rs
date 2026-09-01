@@ -9,13 +9,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use std::time::Instant;
 
+mod attrs;
 mod extract;
-mod open;
-mod sanitize;
+mod info;
+pub(crate) mod open;
+pub(crate) mod sanitize;
+mod sevenz_pool;
 mod sevenzip;
 mod tar;
+mod volume;
+mod zip;
 
 pub use extract::{extract, list, test_archive};
+pub use info::{list_format, member_names, run as info};
 
 /// Seekable discard sink used by benchmarks. `bytes` is the final logical
 /// output length, while the CRC covers the write stream (including rewrites
@@ -24,6 +30,31 @@ pub struct NullSink {
     len: u64,
     pos: u64,
     checksum: crc32fast::Hasher,
+}
+
+/// Count bytes sent to a real streaming destination without writing any
+/// diagnostics into that byte stream.
+pub(crate) struct CountingWriter<W> {
+    pub(crate) inner: W,
+    pub(crate) bytes: u64,
+}
+
+impl<W> CountingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 impl Default for NullSink {
@@ -92,6 +123,8 @@ static CURRENT_TEMP: Mutex<Option<PathBuf>> = Mutex::new(None);
 static HANDLER: Once = Once::new();
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BENCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRANSACTION_COMMITTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn bench_set_active(active: bool) {
     BENCH_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
@@ -105,12 +138,56 @@ pub fn clear_interrupted() {
     INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+pub(crate) fn set_transaction_committing(active: bool) {
+    TRANSACTION_COMMITTING.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub type CreateResult = (
     Outcome,
     Option<Phases>,
     Option<(u64, EntryCounts)>,
     OutputSummary,
 );
+
+/// Exercise the same read/validation paths used by execution while keeping
+/// payloads and extracted output off disk. This is called before the textual
+/// plan is emitted so a successful dry-run reflects the real operation.
+pub fn dry_run(job: &Job) -> Result<(), Error> {
+    match &job.kind {
+        Kind::Create { sources, .. } => {
+            if let Some(dir) = &job.directory {
+                std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
+            }
+            let walked = crate::source::walk(
+                sources,
+                &crate::source::WalkOptions {
+                    dereference: job.dereference,
+                    exclude: &job.exclude,
+                    exclude_from: &job.exclude_from,
+                    // Dry-run reports unreadable sources instead of creating
+                    // an archive, so one bad path does not hide the rest of
+                    // the source plan.
+                    allow_partial: true,
+                },
+            )?;
+            eprintln!(
+                "dry-run sources: included {}, excluded {}, skipped {}",
+                walked.entries.len(),
+                walked.excluded,
+                walked.skipped
+            );
+            for entry in &walked.entries {
+                eprintln!("include: {}", entry.name.display());
+            }
+            Ok(())
+        }
+        Kind::Extract { .. } | Kind::List { .. } | Kind::Test { .. } => {
+            let _ = extract::test_archive(job)?;
+            eprintln!("dry-run archive: validated complete archive and selection");
+            Ok(())
+        }
+    }
+}
 
 pub fn create(job: &Job) -> Result<CreateResult, Error> {
     let Kind::Create { sources, dest } = &job.kind else {
@@ -124,7 +201,8 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
     }
 
     // B7: for null sink, skip preflight dest exists check (we discard)
-    if job.sink == crate::plan::Sink::Null {
+    let streaming_stdout = dest == Path::new("-");
+    if job.sink == crate::plan::Sink::Null || streaming_stdout {
         for s in sources {
             fs::symlink_metadata(s).map_err(|e| Error::io_path(s, e))?;
         }
@@ -141,29 +219,71 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
     let mut io_summary: Option<(u64, EntryCounts)> = None;
 
     // B7: handle null sink and memory source mode
-    let (outcome, output) = match job.container {
-        Container::Tar => tar::create(
-            job,
-            sources,
-            dest,
-            phased.then_some(&mut phases),
-            need_io.then_some(&mut io_summary),
-        )?,
-        Container::Raw => create_raw(
-            job,
-            sources,
-            dest,
-            phased.then_some(&mut phases),
-            need_io.then_some(&mut io_summary),
-        )?,
-        Container::SevenZ => sevenzip::create(
-            job,
-            sources,
-            dest,
-            phased.then_some(&mut phases),
-            need_io.then_some(&mut io_summary),
-        )?,
+    let (outcome, output) = if streaming_stdout {
+        match job.container {
+            Container::Tar => tar::create_stdout(
+                job,
+                sources,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+            Container::Raw => create_raw_stdout(
+                job,
+                sources,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+            Container::SevenZ | Container::Zip => {
+                return Err(Error::usage(
+                    "selected container requires a seekable output file, not stdout",
+                ));
+            }
+        }
+    } else {
+        if job.volume_size.is_some() {
+            volume::preflight(dest)?;
+        }
+        match job.container {
+            Container::Tar => tar::create(
+                job,
+                sources,
+                dest,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+            Container::Raw => create_raw(
+                job,
+                sources,
+                dest,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+            Container::SevenZ => sevenzip::create(
+                job,
+                sources,
+                dest,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+            Container::Zip => zip::create(
+                job,
+                sources,
+                dest,
+                phased.then_some(&mut phases),
+                need_io.then_some(&mut io_summary),
+            )?,
+        }
     };
+    if let Some(size) = job.volume_size
+        && matches!(outcome, Outcome::Success)
+    {
+        volume::split(dest, size)?;
+    }
+    if let Outcome::Partial { skipped } = &outcome
+        && job.allow_partial
+    {
+        write_omission_report(dest, *skipped)?;
+    }
     if job.remove && matches!(outcome, Outcome::Success) {
         remove_sources(sources, job)?;
     }
@@ -173,6 +293,23 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
         need_io.then_some(io_summary).flatten(),
         output,
     ))
+}
+
+fn write_omission_report(dest: &Path, skipped: u32) -> Result<(), Error> {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".xc-omissions.json");
+    let report = PathBuf::from(name);
+    let value = serde_json::json!({
+        "schema_version": 1,
+        "archive": dest,
+        "omitted_entries": skipped,
+        "diagnostics": "Individual source diagnostics were written to stderr."
+    });
+    let text = serde_json::to_vec_pretty(&value)
+        .map_err(|error| Error::io_path(&report, io::Error::other(error)))?;
+    fs::write(&report, text).map_err(|e| Error::io_path(&report, e))?;
+    eprintln!("xc: wrote omission report {}", report.display());
+    Ok(())
 }
 
 fn preflight(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(), Error> {
@@ -262,6 +399,7 @@ fn create_raw(
     }
     let src = &sources[0];
     let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
+    let source_snapshot = crate::source::SourceSnapshot::capture(src)?;
     if meta.is_dir() {
         return Err(Error::usage(format!(
             "'{}' is a directory; use a .tar.zst destination to archive it",
@@ -276,6 +414,15 @@ fn create_raw(
     if job.codec == Codec::Gzip && job.verbosity() > 0 && job.threads_requested != 1 {
         eprintln!("xc: gzip is single-threaded; -T is accepted and ignored");
     }
+
+    let attrs = attrs::collect(src, job.dereference)?;
+    let dropped_metadata =
+        if let Some(reason) = attrs::drop_reason(&attrs, "raw streams", job.strict_metadata)? {
+            eprintln!("xc: {}: {reason}", src.display());
+            true
+        } else {
+            false
+        };
 
     if let Some(slot) = io_summary {
         let ft = meta.file_type();
@@ -304,10 +451,10 @@ fn create_raw(
     let output = if is_null {
         // Null sink: discard output, count bytes, no file
         let null_sink = NullSink::default();
-        let buf = BufWriter::with_capacity(job.buf_size, null_sink);
+        let progress = crate::progress::Progress::compression(job);
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(null_sink));
         let mut enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
             .map_err(|e| Error::io_path(dest, e))?;
-        let progress = crate::progress::Progress::bytes(job, meta.len());
         if let Some(data) = memory_data {
             // memory mode: write from memory in chunks
             let mut offset = 0;
@@ -356,13 +503,15 @@ fn create_raw(
                 progress.inc(n as u64);
             }
         }
-        crate::progress::log_entry(job, src.display(), Some(meta.len()));
+        source_snapshot.verify(src)?;
+        progress.log_entry(job, src.display(), Some(meta.len()));
         let write_start = phases.is_some().then(Instant::now);
         let mut buf = enc.finish().map_err(|e| Error::io_path(dest, e))?;
         buf.flush().map_err(|e| Error::io_path(dest, e))?;
         let null_sink = buf
             .into_inner()
-            .map_err(|e| Error::io_path(dest, e.into_error()))?;
+            .map_err(|e| Error::io_path(dest, e.into_error()))?
+            .into_inner();
         let output = null_sink.finish();
         if let Some(ws) = write_start {
             let write_dur = ws.elapsed();
@@ -376,10 +525,10 @@ fn create_raw(
     } else {
         let (temp_path, guard) = open_temp(dest)?;
         let file = File::create(&temp_path).map_err(|e| Error::io_path(&temp_path, e))?;
-        let buf = BufWriter::with_capacity(job.buf_size, file);
+        let progress = crate::progress::Progress::compression(job);
+        let buf = BufWriter::with_capacity(job.buf_size, progress.writer(file));
         let mut enc = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
             .map_err(|e| Error::io_path(&temp_path, e))?;
-        let progress = crate::progress::Progress::bytes(job, meta.len());
         if let Some(data) = memory_data {
             let mut offset = 0;
             while offset < data.len() {
@@ -428,13 +577,15 @@ fn create_raw(
                 progress.inc(n as u64);
             }
         }
-        crate::progress::log_entry(job, src.display(), Some(meta.len()));
+        source_snapshot.verify(src)?;
+        progress.log_entry(job, src.display(), Some(meta.len()));
         let write_start = phases.is_some().then(Instant::now);
         let mut buf = enc.finish().map_err(|e| Error::io_path(&temp_path, e))?;
         buf.flush().map_err(|e| Error::io_path(&temp_path, e))?;
         let file = buf
             .into_inner()
-            .map_err(|e| Error::io_path(&temp_path, e.into_error()))?;
+            .map_err(|e| Error::io_path(&temp_path, e.into_error()))?
+            .into_inner();
         file.sync_all().map_err(|e| Error::io_path(&temp_path, e))?;
         drop(file);
         // Get archive bytes via file metadata or counting? For file sink we can get via temp file size before rename
@@ -456,7 +607,101 @@ fn create_raw(
         }
     };
 
-    Ok((Outcome::Success, output))
+    let outcome = if dropped_metadata {
+        Outcome::Partial { skipped: 1 }
+    } else {
+        Outcome::Success
+    };
+    Ok((outcome, output))
+}
+
+fn create_raw_stdout(
+    job: &Job,
+    sources: &[PathBuf],
+    phases: Option<&mut Phases>,
+    io_summary: Option<&mut Option<(u64, EntryCounts)>>,
+) -> Result<(Outcome, OutputSummary), Error> {
+    if sources.len() != 1 {
+        return Err(Error::usage(
+            "raw compression requires exactly one source file",
+        ));
+    }
+    let src = &sources[0];
+    let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
+    if meta.is_dir() {
+        return Err(Error::usage(format!(
+            "'{}' is a directory; use a tar format for stdout archive output",
+            src.display()
+        )));
+    }
+    if job.codec == Codec::None {
+        return Err(Error::usage(
+            "raw compression requires zstd, gzip, or xz when writing stdout",
+        ));
+    }
+    let snapshot = crate::source::SourceSnapshot::capture(src)?;
+    if let Some(slot) = io_summary {
+        let mut counts = EntryCounts {
+            total: 1,
+            ..EntryCounts::default()
+        };
+        if meta.file_type().is_symlink() {
+            counts.symlinks = 1;
+        } else if meta.is_file() {
+            counts.files = 1;
+        }
+        *slot = Some((meta.is_file().then_some(meta.len()).unwrap_or(0), counts));
+    }
+    let attrs = attrs::collect(src, job.dereference)?;
+    let dropped =
+        if let Some(reason) = attrs::drop_reason(&attrs, "raw streams", job.strict_metadata)? {
+            eprintln!("xc: {}: {reason}", src.display());
+            true
+        } else {
+            false
+        };
+    let started = phases.is_some().then(Instant::now);
+    let progress = crate::progress::Progress::compression(job);
+    let counted = CountingWriter::new(io::stdout());
+    let buf = BufWriter::with_capacity(job.buf_size, progress.writer(counted));
+    let mut encoder = crate::codec::EncodeWriter::new(job.codec, buf, &job.tuning())
+        .map_err(|e| Error::io_path("-", e))?;
+    if let Some(data) = job.memory_cache.as_ref().and_then(|cache| cache.get(src)) {
+        for chunk in data.chunks(job.buf_size) {
+            encoder
+                .write_all(chunk)
+                .map_err(|e| Error::io_path("-", e))?;
+            progress.inc(chunk.len() as u64);
+        }
+    } else {
+        let input = File::open(src).map_err(|e| Error::io_path(src, e))?;
+        let mut input = io::BufReader::with_capacity(job.buf_size, input);
+        let mut input = progress.reader(input);
+        io::copy(&mut input, &mut encoder).map_err(|e| Error::io_path("-", e))?;
+    }
+    snapshot.verify(src)?;
+    progress.log_entry(job, src.display(), Some(meta.len()));
+    let mut buf = encoder.finish().map_err(|e| Error::io_path("-", e))?;
+    buf.flush().map_err(|e| Error::io_path("-", e))?;
+    let counted = buf
+        .into_inner()
+        .map_err(|e| Error::io_path("-", e.into_error()))?
+        .into_inner();
+    if let Some(phases) = phases {
+        phases.read = started.map(|start| start.elapsed()).unwrap_or_default();
+        phases.encode = phases.read;
+    }
+    Ok((
+        if dropped {
+            Outcome::Partial { skipped: 1 }
+        } else {
+            Outcome::Success
+        },
+        OutputSummary {
+            bytes: counted.bytes,
+            checksum_crc32: None,
+        },
+    ))
 }
 
 pub(crate) fn open_temp(dest: &Path) -> Result<(PathBuf, TempGuard), Error> {
@@ -484,7 +729,8 @@ pub(crate) struct TempGuard {
 }
 
 impl TempGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        install_interrupt_handler();
         if let Ok(mut g) = CURRENT_TEMP.lock() {
             *g = Some(path.clone());
         }
@@ -494,7 +740,7 @@ impl TempGuard {
         }
     }
 
-    fn commit(&self) {
+    pub(crate) fn commit(&self) {
         self.persist
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut g) = CURRENT_TEMP.lock() {
@@ -506,7 +752,7 @@ impl TempGuard {
 impl Drop for TempGuard {
     fn drop(&mut self) {
         if !self.persist.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = fs::remove_file(&self.path);
+            remove_temp_path(&self.path);
         }
         if let Ok(mut g) = CURRENT_TEMP.lock()
             && g.as_ref() == Some(&self.path)
@@ -520,16 +766,30 @@ fn install_interrupt_handler() {
     HANDLER.call_once(|| {
         let _ = ctrlc::set_handler(|| {
             let bench = BENCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
+            let committing = TRANSACTION_COMMITTING.load(std::sync::atomic::Ordering::SeqCst);
             if !bench
+                && !committing
                 && let Ok(g) = CURRENT_TEMP.lock()
                 && let Some(path) = g.as_ref()
             {
-                let _ = fs::remove_file(path);
+                remove_temp_path(path);
             }
             INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            if !bench {
+            if !bench && !committing {
                 std::process::exit(130);
             }
         });
     });
+}
+
+fn remove_temp_path(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
 }

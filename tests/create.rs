@@ -168,7 +168,7 @@ fn raw_zst_single_file() {
 
 #[test]
 #[cfg(unix)]
-fn unreadable_file_skipped_exit_2() {
+fn unreadable_file_fails_closed_unless_partial_is_explicit() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let folder = dir.path().join("folder");
@@ -186,6 +186,23 @@ fn unreadable_file_skipped_exit_2() {
         .output()
         .unwrap();
 
+    assert_ne!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !dir.path().join("out.tar.zst").exists(),
+        "a default create must not commit a partial archive"
+    );
+
+    let result = xc()
+        .current_dir(dir.path())
+        .args(["--allow-partial", "folder", "out.tar.zst"])
+        .output()
+        .unwrap();
+
     // Restore so tempdir can clean up.
     let mut perms = fs::metadata(&secret).unwrap().permissions();
     perms.set_mode(0o644);
@@ -200,4 +217,9 @@ fn unreadable_file_skipped_exit_2() {
     let listing = list_tar_zst(dir.path(), "out.tar.zst");
     assert!(listing.contains("ok.txt"), "{listing}");
     assert!(!listing.contains("secret.txt"), "{listing}");
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(dir.path().join("out.tar.zst.xc-omissions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["omitted_entries"], 1);
 }

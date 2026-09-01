@@ -26,6 +26,7 @@ mod tests {
                 level: 3,
                 threads: 1,
                 long: None,
+                extreme: false,
             },
         );
         enc.write_all(b"hello gzip").unwrap();
@@ -41,6 +42,7 @@ mod tests {
                 level: 6,
                 threads: 1,
                 long: None,
+                extreme: false,
             },
         );
         enc.write_all(b"payload").unwrap();

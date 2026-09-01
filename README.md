@@ -1,297 +1,606 @@
-# xc
+# xc(1)
 
-A single Rust CLI in front of **zstd**, **tar**, and **7z**, with one argument
-surface so you stop remembering which tool wants `-T0`, which wants `-mmt`, and
-which needs `-cf` in the right order.
+## NAME
+
+**xc** — pack, inspect, check, and safely unpack archives
+
+## SYNOPSIS
 
 ```
-xc --zstd -19 -T0 folder file.tar.zst
+xc pack <SOURCE>... [DEST] [OPTIONS]
+xc unpack <ARCHIVE> [OPTIONS]
+xc check <ARCHIVE> [OPTIONS]
+xc info <ARCHIVE> [OPTIONS]
+xc list <ARCHIVE> [OPTIONS]
+xc bench [PATH]... [OPTIONS]
+xc backup [PATH]... [OPTIONS] [COMMAND]
+xc restore <BACKUP> [DEST_DIR] [OPTIONS]
 ```
 
-= tar up `folder`, pipe through zstd at level 19 with all cores, write
-`file.tar.zst`.
+Classic (codec-first) surface:
 
-`xc` is a *new* front end, not a GNU tar drop-in. A single argument that looks
-like an archive (`backup.tar.zst`, or a file whose magic we recognize) extracts
-into the current directory — the way `unar` does. Anything else with one
-positional is still "missing destination". Pass `-c` to force create.
+```
+xc [OPTIONS] <SOURCE>... <DEST>       # create (default)
+xc -x [OPTIONS] <ARCHIVE> [DEST_DIR]  # extract
+xc -l [OPTIONS] <ARCHIVE>             # list
+xc -t [OPTIONS] <ARCHIVE>             # test: decode, verify, discard
+```
 
-## Install
+## DESCRIPTION
+
+**xc** is a single front end over zstd, gzip, bzip2, xz, tar, 7z, and ZIP with
+one argument surface, so you stop remembering which tool wants `-T0`, which
+wants `-mmt`, and which needs `-cf` in the right order.
+
+There are two surfaces over the same engine. The **job commands** (`pack`,
+`unpack`, `check`, `info`, `list`) name an outcome and pick a codec for you.
+The **classic flags** (`-c`, `-x`, `-l`, `-t` plus `--zstd`, `--xz`, `--level`,
+`--threads`, …) stay available whenever a job has a specific interoperability
+requirement.
+
+`xc` is a *new* front end, not a GNU tar drop-in, and it does not guess when a
+guess could destroy something. A single positional argument in the classic
+surface is always an error, with the disambiguation spelled out. If the path
+looks like an archive — by suffix or by magic bytes — `xc` reports the
+invocation as ambiguous and prints both readings:
+
+```
+$ xc a.tar.zst
+xc: ambiguous one-path invocation 'a.tar.zst': it could be an archive to unpack or a source to pack
+  unpack: `xc unpack a.tar.zst`
+  pack:   `xc pack a.tar.zst --output a.tar.zst-copy.tar.zst`
+```
+
+If it does not look like an archive, the destination is simply missing:
+
+```
+$ xc src
+xc: missing destination (the last argument is the archive to write)
+  did you mean `xc pack src`?
+```
+
+Both exit 1. Use the job commands, or give the classic surface an explicit mode
+and destination.
+
+**Safe defaults.** `unpack` restores beside the archive into an isolated
+directory rather than into the current one. Existing paths are kept, not
+clobbered. Extraction stages into a temporary tree and commits transactionally,
+so an interrupted run does not leave a half-restored directory. Create fails
+closed if a requested source cannot be read or changes during the walk. Paths
+that escape the destination (absolute paths, `..` traversal, symlink tricks)
+are refused.
+
+## INSTALL
 
 ```bash
 cargo install --path .
 ```
 
-Requires a recent stable Rust (built with 1.97).
+Requires a recent stable Rust toolchain (edition 2024).
 
-## Usage
+## COMMANDS
 
-```bash
-xc [OPTIONS] <SOURCE>... <DEST>       # create (default)
-xc -x [OPTIONS] <ARCHIVE> [DEST_DIR]  # extract
-xc -l [OPTIONS] <ARCHIVE>             # list
-xc -t [OPTIONS] <ARCHIVE>             # test (decode, discard)
-```
+### xc pack
 
-```bash
-xc --zstd -19 -T0 folder file.tar.zst
-xc folder out.tar.zst                 # zstd inferred, level 3, all cores
-xc --gzip -9 project/ project.tar.gz
-xc --xz src/ dest.tar.xz
-xc --7z -9 project/ project.7z
-xc --zstd -19 bigfile.bin bigfile.bin.zst   # single file, no tar
-xc backup.tar.zst                     # one arg that looks like an archive: extract
-xc -x backup.tar.zst ./restore
-xc -l backup.tar.zst
-xc --remove --force folder out.tar.zst  # delete sources after a successful create
-xc --exclude '*.o' -C src folder ../backup.tar.zst
-xc -x --strip-components 1 backup.tar.zst ./restore
-xc bench --json --zstd -19 -T0 folder  # benchmark (scratch dir, no DEST)
-```
+Pack `SOURCE...` into an archive, defaulting to `tar.zst` with the `balanced`
+profile. A final positional path carrying a recognized archive suffix is used as
+the destination; otherwise the destination is derived from the single source
+name, or from the current directory name when there are several sources.
 
-A file literally named `-19` is `./-19` or anything after `--`.
+| Option | Meaning |
+| --- | --- |
+| `--output <PATH>` | Destination for a name without a recognized archive suffix |
+| `--profile <PROFILE>` | `fast`, `balanced` (default), `small`, or `portable` |
+| `--format <FORMAT>` | Explicit format; otherwise the suffix or profile decides |
+| `--explain` | Print the resolved profile, format, level, threads, metadata policy |
+| `--level <N>` | Override the profile's compression level |
+| `--threads <N>` | Worker threads; `0` = one per logical core |
+| `--exclude <GLOB>` | Exclude glob (repeatable) |
+| `-f`, `--force` | Permit replacing an existing *explicit* output archive |
+| `--dry-run` | Print the inferred plan without writing |
+| `-q`, `--quiet` | Errors only, no progress bar |
+| `-v`, `--verbose` | Per-entry logging; repeat for sizes |
 
-### Flags
+Derived destinations are never overwritten — `--force` only applies to a
+destination you named yourself.
+
+### xc unpack
+
+Restore an archive into an isolated directory beside it, named after the
+archive's stem.
+
+| Option | Meaning |
+| --- | --- |
+| `--output <DIR>` | Restore destination (conflicts with `--here`) |
+| `--here` | Restore into the current directory instead |
+| `--dry-run` | Print the inferred plan without writing |
+| `-q`, `--quiet` | Errors only, no progress bar |
+
+### xc check
+
+Decode and validate an archive completely, writing nothing. `--json` emits the
+stable verification result; `-q` limits output to errors.
+
+### xc info
+
+Report archive contents and metadata without extracting. Takes `-` for stdin,
+`--format <FORMAT>` for stdin or extensionless input, and `--json` for the
+versioned machine-readable schema.
+
+### xc list
+
+List members. `--format names` (default), `long`, or `json`. Use
+`--archive-format <FORMAT>` for stdin or extensionless input.
+
+### xc bench
+
+Benchmark compression with measurement in Rust. Accepts source `PATH`s or a
+deterministic built-in corpus.
+
+| Option | Meaning |
+| --- | --- |
+| `--corpus <NAME>` | `many-small`, `few-large`, `mixed`, `incompressible`, `highly-compressible`, `source-tree` |
+| `--seed <N>` | Seed for corpus generation (default `1592614637`) |
+| `--corpus-size <BYTES>`, `--corpus-files <N>` | Override corpus shape |
+| `--keep-corpus` | Preserve the generated corpus and scratch directory |
+| `--levels <LIST>` | Sweep levels: `1,3,9,19` or `1..19` or `1..19:2` |
+| `--codecs <LIST>` | Sweep codecs: `zstd,xz,gzip,7z,tar` (full cross product) |
+| `--threads <N\|LIST>` | Single count or sweep list `1,2,4,0` (default `0`) |
+| `--buf-sizes <LIST>` | Sweep buffer sizes: `64k,256k,1M,4M` |
+| `--compare <LIST>` | Compare external binaries: `zstd,tar+zstd,7zz,xz` |
+| `--direction <DIR>` | `compress` (default), `decompress`, or `both` (verifies the round trip) |
+| `--source-mode <MODE>` | `cold` (no pre-read), `warm` (default), `memory` (preload, 512 MiB max) |
+| `--reps <N>` | Measured reps; the median is the headline (default `5`) |
+| `--warmup <N>` | Warmup runs excluded from statistics (default `3`) |
+| `--time-budget <DUR>` | e.g. `10s`, `500ms`, `2m`; reduces reps and says so per row |
+| `--format <FORMAT>` | `table` (default), `json`, `csv`, `markdown`, `html` |
+| `--sort <SORT>` | `ratio`, `speed` (default), or `rss` |
+| `--sink <SINK>` | Discard output while counting bytes and checksumming |
+| `--no-bracket` | Disable the automatic first/last control arms |
+| `--output <FILE>` | Append results to a file instead of stdout |
+| `--keep` | Keep the scratch archive |
+
+Codec selection (`--zstd`, `--gzip`, `--bzip2`, `--xz`, `--7z`, `--tar`),
+`--level`, `--long`, `--ultra`, `-e`, `--fast`, `--exclude`, `--exclude-from`,
+`--dereference`, `--buf-size`, and `--stats` behave as in the classic surface.
+`--json` is a compatibility alias for `--format json`.
+
+### xc backup
+
+Create and manage named backup records. Bare `xc backup SOURCE... DEST` creates
+a record; with a subcommand, the positional is the thing being managed.
+
+| Option | Meaning |
+| --- | --- |
+| `--label <LABEL>` | Human-readable label stored in the descriptor |
+| `--format <FORMAT>` | Record archive format (default `tar.zst`) |
+| `--level <N>`, `--threads <N>` | Passed to the archive writer |
+| `--incremental <BASE>` | Use a verified descriptor as the parent of a delta record |
+| `--full` | Force a complete archive even where a delta would be selected |
+| `--snapshot <MODE>` | `off` (default), `auto` (falls back to live filesystems), `required` (refuses fallback) |
+| `--pre-hook <JSON_ARGV>` | e.g. `["sqlite3","db",".backup"]`; no shell is invoked |
+| `--post-hook <JSON_ARGV>` | Same form, run after capture |
+| `--allow-hook-mutation` | Explicitly permit hooks to mutate live source trees |
+| `--exclude <GLOB>`, `--exclude-from <FILE>` | Source exclusion |
+| `--manifest-signing-key <FILE>` | Sign the embedded manifest |
+| `--password-*` | As in the classic surface; never stored in the descriptor |
+| `--dry-run`, `--json` | Validate only / emit the versioned schema |
+
+Subcommands:
+
+| Command | Purpose |
+| --- | --- |
+| `backup list <ROOT>` | List validated records |
+| `backup find <ROOT> <PATH>` | Find members across validated records |
+| `backup verify <BACKUP>` | Verify a record and its dependencies |
+| `backup drill <BACKUP>` | Restore into an isolated temp destination and compare |
+| `backup prune <ROOT>` | Retention: `--keep-last`, `--daily`, `--weekly`, `--monthly`, `--older-than <SECONDS>`, `--label`, `--break-lock` |
+| `backup push <BACKUP> <DESTINATION>` | Transfer a complete record to a `file://` or `ssh://` store |
+| `backup reconcile <LOCAL_ROOT> <DESTINATION>` | Compare inventories; deletes nothing |
+| `backup store <BACKUP> <STORE_ROOT>` | Import a chain into a content-addressed store (`--chunk-size`, `--key-file`) |
+| `backup store-gc <STORE_ROOT>` | Garbage-collect unreferenced objects |
+| `backup store-migrate <SRC> <DEST>` | Transactionally migrate a store (`--chunk-size` rechunks) |
+| `backup store-restore <RECORD> <STORE_ROOT> [DEST_DIR]` | Restore after validating objects |
+| `backup store-compact <STORE_ROOT>` | Compact referenced objects into a verified pack |
+
+Every subcommand accepts `--json`. `--key-file` supplies the secret for
+AES-256-GCM store objects.
+
+### xc restore
+
+Restore a named backup record.
+
+| Option | Meaning |
+| --- | --- |
+| `--require-verified` | Require descriptor and manifest to verify first |
+| `--preview` | Show the resolved chain, targets, and conflicts without writing |
+| `--map <ROOT=DEST>` | Remap an archived source root (repeatable) |
+| `--json` | Emit the versioned restore result |
+
+## OPTIONS
+
+These apply to the classic surface (`xc [OPTIONS] PATH...`).
+
+### Mode selection
 
 | Flag | Meaning |
-|---|---|
-| `--zstd` `--gzip` `--xz` `--7z` `--tar` | codec / container (else inferred from `DEST`) |
-| `-<N>` / `--level N` | compression level |
-| `-T<N>` / `--threads N` | workers; `-T0` = one per logical core |
-| `--long[=N]` `--ultra` `--fast[=N]` | zstd long mode, levels 20–22, negative levels |
-| `-f` `--force` | overwrite existing dest |
-| `-v` / `-vv` | per-entry names; `-vv` adds sizes |
-| `-q` | errors only (no progress bar) |
-| `--exclude GLOB` `--exclude-from FILE` | skip matching paths (create and extract) |
-| `-C DIR` | chdir before resolving sources and dest |
-| `--dereference` | follow symlinks instead of storing them |
-| `--strip-components N` | drop N leading path components on extract |
-| `--buf-size BYTES` | I/O buffer size (`64k`, `1M`, etc.); overrides `XC_BUF_SIZE` |
-| `--dry-run` | print the resolved plan, write nothing |
-| `--remove` | delete sources after a successful create (`--force` if not a TTY) |
-| `--stats[=MODE]` | wall, user, sys, cpu, peak RSS (high-water, whole process; bytes on macOS, KiB on Linux), logical input & archive bytes, ratio (3 s.f., logical), read/write MiB/s, entries split (files/dirs/links) to stderr; `--stats=phases` adds walk/read/encode/write breakdown (encode overlaps read on -T>1) |
+| --- | --- |
+| `-c`, `--create` | Create an archive (default) |
+| `-x`, `--extract` | Extract |
+| `-l`, `--list` | List entries, no writes |
+| `-t`, `--test` | Decode fully, verify, discard output |
 
-Defaults: **level 3**, **`-T0`** (all cores). gzip is single-threaded (`-T` is
-accepted and ignored; `-v` notes that). `--7z -N` is LZMA2 level, not a stream
-codec.
+These four are mutually exclusive.
 
-Explicit codec flags win over the extension. A mismatch (`--gzip out.tar.zst`)
-is a warning, not an error.
+### Format and codec
 
-## Formats
+| Flag | Meaning |
+| --- | --- |
+| `--zstd`, `--gzip`, `--bzip2` (`--bz2`), `--xz`, `--tar`, `--7z`, `--zip` | Select a codec or container; mutually exclusive |
+| `--format <FORMAT>` | Explicit format, chiefly for stdin where suffix inference is unavailable |
 
-| Create dest | Result |
-|---|---|
-| `.tar.zst` / `--zstd` + directory | tar + zstd |
-| `.tar.gz` `.tgz` | tar + gzip |
-| `.tar.xz` `.txz` | tar + xz |
-| `.tar` / `--tar` | uncompressed tar |
-| `.zst` / `.gz` / `.xz` + one file | raw compression, no tar |
-| `.7z` / `--7z` | 7z / LZMA2 container |
+`--format` conflicts with the individual codec switches. Accepted values:
 
-Extract sniffs **magic bytes** first (extension is a fallback), so
-`mystery.bin` that is actually `tar.zst` still extracts. Nested compression is
-capped at two layers.
+```
+tar  tar.zst  tar.gz  tar.xz  tar.bz2  tar.lz4
+zstd  gzip  bz2  lz4  xz  7z  zip
+```
 
-Archives xc writes open with system `tar`/`zstd`/`gzip`/`xz`/`7zz`; archives
-those tools write open with xc.
+`tar.bz2` also accepts `tbz2` and `tbz`; `tar.lz4` accepts `tlz4`; `bz2`
+accepts `bzip2`.
 
-## Safety
+### Compression tuning
 
-On extract, entries with `..`, absolute paths, or symlink targets that leave
-the destination are **rejected** (Zip Slip / CWE-22). Create writes
-`DEST.xc-tmp-<pid>` and renames on success; Ctrl-C removes the temp file
-(exit 130).
+| Flag | Meaning |
+| --- | --- |
+| `--level <N>` | Compression level |
+| `--threads <N>` | Worker threads; `0` (default) = one per logical core |
+| `--long[=<N>]` | zstd long-distance matching; window log `27` when bare |
+| `--ultra` | Unlock zstd levels 20–22 |
+| `-e`, `--extreme` | XZ extreme mode (like `xz -e`) |
+| `--fast[=<N>]` | zstd negative levels; `1` when bare |
 
-## Caveats (v1)
+`--long` and `--fast` require the `=` form to take a value.
 
-- Sparse files are stored as ordinary files (holes become zeros).
-- 7z does not store symlinks; pass `--dereference` to store the target, or
-  they are skipped.
-- Hard links are preserved in tar; 7z stores them as separate files.
-- `.zip` / `.rar` / `.br` / `.lz4` and encryption are out of scope.
+Level ranges by codec, in the classic surface:
 
-## Exit codes
+| Codec | Range | Default |
+| --- | --- | --- |
+| zstd | 1–19, or 1–22 with `--ultra` | 3 |
+| gzip, bzip2 | 1–9 | 3 |
+| xz | 0–9 | 3 |
+
+A zstd level of `0` resolves to `3`. Levels 20–22 without `--ultra` are a usage
+error rather than a silent clamp.
+
+### Destination and conflicts
+
+| Flag | Meaning |
+| --- | --- |
+| `-f`, `--force` | Overwrite an existing destination |
+| `--keep-existing` | Keep existing extracted paths (the default) |
+| `--overwrite` | Replace existing extracted files and links; never removes a non-empty directory |
+| `--overwrite-if-newer` | Replace only when the archive member is newer |
+| `--fail-on-conflict` | Stop extraction at the first existing-path conflict |
+| `--in-place` | Write directly into the destination instead of staging first |
+
+The four conflict policies are mutually exclusive. `--in-place` trades the
+transactional staging and rollback guarantee for not needing temporary space.
+
+### Metadata
+
+| Flag | Meaning |
+| --- | --- |
+| `--preserve <GROUP>` | Restore a metadata group (repeatable, comma-separated) |
+| `--no-preserve <GROUP>` | Do not restore a metadata group |
+| `--strict-metadata` | Fail if extended metadata cannot be stored or restored |
+
+Groups are `mode`, `times`, `ownership`, `xattrs`, `acls`, `security`, and
+`all`. Defaults on extract:
+
+| Group | Default |
+| --- | --- |
+| `mode` | on |
+| `times` | on |
+| `xattrs` | on |
+| `acls` | on |
+| `ownership` | **off** |
+| `security` | **off** |
+
+Ownership is deliberately opt-in and strict: requesting it asks the platform to
+apply the archive's uid/gid, and any failure aborts extraction.
+
+#### Comparing archive sizes against macOS `tar`
+
+If you compare `xc` against `tar` on macOS and find `xc`'s archive
+suspiciously smaller, the codec is almost certainly not the reason. Two
+differences in *what gets archived* account for it, and neither is widely
+known.
+
+**macOS stamps `com.apple.provenance` on files, and Apple's `tar` stores it.**
+Recent macOS attaches that extended attribute to files as they are downloaded
+or copied — in practice, to nearly everything. Apple's `tar` (bsdtar) writes
+extended attributes by default, as a pax `SCHILY.xattr.*` header attached to
+every affected member. That costs roughly 1–2 KiB per file *regardless of the
+file's own size*, so on a tree of many small files it can dominate the archive.
+
+`xc` also stores extended attributes into tar by default, but it filters three
+Apple attributes that describe this machine's copy of a file rather than the
+file itself:
+
+| Attribute | Why it is not archived |
+| --- | --- |
+| `com.apple.provenance` | Records where *this* copy came from; meaningless on another machine |
+| `com.apple.decmpfs` | HFS+/APFS transparent-compression state, not file content |
+| `com.apple.rootless` | System Integrity Protection label, not portable |
+
+Portable attributes are kept. A file carrying `user.myattr` archives as
+`SCHILY.xattr.user.myattr` exactly as it does under bsdtar; only the three
+machine-local Apple attributes above are dropped.
+
+**`xc` sorts entries; bsdtar uses directory order.** Sorted order places
+similar files next to each other, so the compressor's window finds far more
+cross-file matches. This is a genuine advantage, but it comes from the walk,
+not the codec, and it shrinks to nothing on trees already stored in sorted
+order or whose files are not similar to one another.
+
+To compare like for like, take both differences out:
+
+```bash
+tar --format=ustar --no-xattrs -cf - -T <(find DIR | sort) | zstd -3 -T0 -o sys.tar.zst
+```
+
+```bash
+xc pack DIR xc.tar.zst --level 3 --threads 0
+```
+
+Measured on a 10,316-file tree, the raw `tar` streams then match exactly
+(21,456,896 bytes each), and the compressed results land within 0.3% of each
+other. **At the same level, on the same bytes, zstd is zstd.** Left at their
+defaults, the same tree gives bsdtar a 53 MiB stream against `xc`'s 21 MiB,
+almost entirely extended-attribute pax headers.
+
+If you need `com.apple.provenance` preserved — restoring onto the same machine,
+or auditing where files came from — `xc` is not the tool for that archive; use
+Apple's `tar`. Use `--strict-metadata` if you would rather a create fail than
+silently drop metadata a format cannot hold.
+
+### Member and source selection
+
+| Flag | Meaning |
+| --- | --- |
+| `--exclude <GLOB>` | Exclude glob (repeatable) |
+| `--exclude-from <FILE>` | File of exclude globs, one per line |
+| `--include <GLOB>` | Include members matching a glob (list/test/extract) |
+| `--member <NAME>` | Select an exact member (list/test/extract) |
+| `--members-from <FILE>` | Read exact member names from a file |
+| `--files-from <FILE>` | Read create sources from a file; `-` means stdin |
+| `--verbatim-files-from` | Treat `--files-from` records as literal paths, leading dashes included |
+| `--null` | Read `--members-from` / `--files-from` records as NUL-delimited |
+| `-C`, `--directory <DIR>` | chdir before resolving sources |
+| `--dereference` | Follow symlinks instead of storing them |
+| `--links <MODE>` | Links the container cannot store: `fail` (default), `skip`, `dereference` |
+| `--strip-components <N>` | Extract-side path stripping (default `0`) |
+
+`--links` covers cases such as ZIP hard links and 7z links. The default refuses
+to create an archive that would silently lose a link.
+
+### Sources after create
+
+| Flag | Meaning |
+| --- | --- |
+| `-k`, `--keep` | Keep sources (the default; present for muscle memory) |
+| `--remove` | Delete sources after a successful create |
+| `--allow-partial` | Commit an archive with unreadable or changed sources omitted |
+
+`--remove` requires `--force` when stdout is not a TTY.
+
+### Integrity and encryption
+
+| Flag | Meaning |
+| --- | --- |
+| `--manifest` | Embed a versioned SHA-256 content and metadata manifest |
+| `--manifest-signing-key <FILE>` | Sign the manifest with an unencrypted Minisign secret key |
+| `--manifest-public-key <FILE>` | Minisign public key used to verify the signature |
+| `--require-signature` | Require a valid embedded signature when testing or extracting |
+| `--password-file <FILE>` | Read a password from a file; the final line ending is ignored |
+| `--password-env <NAME>` | Read a password from an environment variable |
+| `--password-fd <FD>` | Read a password from an inherited file descriptor |
+| `--password-prompt` | Prompt without echoing |
+
+The four password sources are mutually exclusive. `--manifest-public-key` and
+`--require-signature` apply to test and extract only.
+
+### Output and diagnostics
+
+| Flag | Meaning |
+| --- | --- |
+| `-v`, `--verbose` | Per-entry logging; repeat for sizes |
+| `-q`, `--quiet` | Errors only, no progress bar |
+| `--dry-run` | Print the plan (codec, level, threads, sources), write nothing |
+| `--json` | Stable versioned JSON: a dry-run plan, or a test verification result |
+| `--stats[=<MODE>]` | Wall, user, sys CPU time and CPU efficiency, on stderr |
+| `--buf-size <BYTES>` | I/O buffer size, e.g. `64k`, `256k`, `1M`, `4M` |
+| `--volume-size <BYTES>` | Split the completed archive into numbered parts, e.g. `700M`, `4G` |
+| `-h`, `--help` / `-V`, `--version` | Help / version |
+
+`--stats` requires the `=` form to take a value.
+
+Volumes are written as `NAME.001`, `NAME.002`, … alongside the archive, with
+the number widening past three digits if the part count needs it. The
+base archive stays in place until every part is written and synced. Existing
+numbered parts are rejected before a create begins, and missing or
+non-contiguous parts fail before any archive parser runs.
+
+## PROFILES
+
+`--profile` on `xc pack` picks an outcome rather than a codec. Profiles are a
+versioned contract: changing a default requires a new schema version.
+
+| Profile | Goal | Default format |
+| --- | --- | --- |
+| `fast` | Finish sooner; accepts a larger result | `tar.zst` |
+| `balanced` | Sensible general-purpose archive (default) | `tar.zst` |
+| `small` | Use less storage; may take materially longer | `tar.zst` |
+| `portable` | Read the archive on more systems; conservative metadata | `tar.gz` |
+
+Resolved compression level:
+
+| Profile | zstd | other codecs |
+| --- | --- | --- |
+| `fast` | 1 | 1 |
+| `balanced` | 11 | 6 |
+| `small` | 19 | 9 |
+| `portable` | 3 | 6 |
+
+An explicit `--level` always overrides the profile level, and `--explain`
+reports which value won and why.
+
+## ARCHIVE FORMATS
+
+| Format | Create | Read |
+| --- | --- | --- |
+| `tar`, `tar.zst`, `tar.gz`, `tar.xz`, `tar.bz2` | yes | yes |
+| `zstd`, `gzip`, `bz2`, `xz` (raw single file) | yes | yes |
+| `7z`, `zip` | yes | yes |
+| `tar.lz4`, `lz4` | **no** | yes |
+
+lz4 is a read-only compatibility format; asking to create one is an error that
+names the alternatives.
+
+Format is inferred from the destination suffix on create and from the suffix or
+magic bytes on read. Magic-byte sniffing recognizes zstd, gzip, xz, bzip2, lz4,
+7z, ZIP, and tar. Use `--format` when reading from stdin, where there is no
+suffix to inspect.
+
+## EXIT STATUS
 
 | Code | Meaning |
-|---|---|
-| 0 | success |
-| 1 | usage / argument error |
-| 2 | completed with skipped entries |
+| --- | --- |
+| 0 | Success |
+| 1 | Usage error — bad arguments, unknown flag, impossible combination |
+| 2 | Extraction conflict — an existing path blocked a member. (A create destination that already exists is a usage error, 1.) |
 | 3 | I/O error |
-| 4 | corrupt or unsafe archive |
-| 130 | interrupted |
+| 4 | Corrupt archive, or a member path that would escape the destination |
+| 5 | Incomplete — the operation could not cover everything requested |
+| 130 | Interrupted (SIGINT); the temporary destination is removed first |
 
-## Performance
+## ENVIRONMENT
 
-Measurement in Rust via `xc bench` (wall time with `Instant`, scratch dir, never overwrites user paths); orchestration optional (`scripts/bench.py` generates workloads and shells out to `xc bench`).
+| Variable | Meaning |
+| --- | --- |
+| `XC_BUF_SIZE` | Default I/O buffer size. Accepts `64k`, `1M`, or a raw byte count. Minimum 4096; default 1 MiB. `--buf-size` overrides it. |
 
-I/O buffer is **1 MiB** (`BufWriter` / `BufReader`). Override with
-`--buf-size BYTES`, or use `XC_BUF_SIZE` as a fallback (minimum 4 KiB; the flag
-wins when both are set). Sweep it with
-`xc bench --buf-sizes 64k,256k,1M,4M …`. Historical sweep at `-3 -T0` on this machine
-(2026-08-28 via `scripts/bench.py` wall time from `subprocess`; retained with
-dated note per B21, not silently replaced — regenerated via `xc bench` on the
-same workloads gives equivalent results within run-to-run noise):
+## EXAMPLES
 
-| workload | `XC_BUF_SIZE` | time | archive |
-|---|---|---|---|
-| `large-bin` | `64 KiB` | 43.9 ms | 32.00 MiB |
-| `large-bin` | `256 KiB` | 33.2 ms | 32.00 MiB |
-| `large-bin` | `1 MiB` | 32.5 ms | 32.00 MiB |
-| `large-bin` | `4 MiB` | 38.0 ms | 32.00 MiB |
-| `many-small` | `64 KiB` | 86.7 ms | 28.2 KiB |
-| `many-small` | `256 KiB` | 70.5 ms | 28.2 KiB |
-| `many-small` | `1 MiB` | 65.6 ms | 28.2 KiB |
-| `many-small` | `4 MiB` | 67.6 ms | 28.2 KiB |
-
-1 MiB is the default: fastest on the many-small tree, tied for fastest on the
-blob. 4 MiB does not help.
-
-Historical matrix (2026-08-28 via `scripts/bench.py` wall time from
-`subprocess`; retained with dated note per B21, regenerated via `xc bench`
-on the same workloads on this machine and found equivalent within noise).
-Create, zstd, Apple M1 Max (10 cores), rustc 1.97.1.
-Workloads from `scripts/bench.py` (generators to be ported to Rust under B12):
-**many-small** ≈ 2 000 nested ~0.5 KiB files; **large-bin** = 32 MiB
-`/dev/urandom`.
-
-| workload | flags | time | archive |
-|---|---|---|---|
-| `many-small` | `-3 -T1` | 67.8 ms | 27.6 KiB |
-| `many-small` | `-3 -T0` | 60.9 ms | 27.6 KiB |
-| `many-small` | `-19 -T1` | 229.5 ms | 21.8 KiB |
-| `many-small` | `-19 -T0` | 227.2 ms | 21.8 KiB |
-| `large-bin` | `-3 -T1` | 38.7 ms | 32.00 MiB |
-| `large-bin` | `-3 -T0` | 30.4 ms | 32.00 MiB |
-| `large-bin` | `-19 -T1` | 4.617 s | 32.00 MiB |
-| `large-bin` | `-19 -T0` | 4.352 s | 32.00 MiB |
-
-Notes:
-
-- `-T0` beats `-T1` on the large blob at level 3 (~27% faster). At level 19
-  on incompressible data, extra workers barely move the needle.
-- On the many-small tree the walk is not the bottleneck at this scale;
-  level 19 is ~4× level 3, threads almost don't matter.
-- Random data does not shrink (archive ≈ 32 MiB). The C-like tree compresses
-  to tens of KiB.
-
-Re-run (new path: measurement in `xc bench`, `scripts/bench.py` is a thin driver
-that shells out and post-processes):
+Pack a folder, letting `xc` name the archive and pick settings:
 
 ```bash
-python3 scripts/bench.py           # level × threads via `xc bench --json`
-python3 scripts/bench.py --tune-buf
-# or directly:
-xc bench --json --zstd -19 -T0 folder   # wall time from Instant, scratch archive
+xc pack photos/
 ```
 
-`xc bench` defaults to 3 warmups plus 5 measured repetitions and reports the
-median, min, max, and spread. Sweeps are a cross product and measured reps are
-interleaved across configurations:
+See what is inside, then validate it without writing anything:
 
 ```bash
-xc bench --levels 1,3,9,19 --threads 1,2,4,0 --codecs zstd,xz,gzip folder
-xc bench --buf-sizes 64k,256k,1M,4M folder
-xc bench --sink null --source-mode memory folder
-xc bench --direction both --levels 3,9,19 folder
+xc list photos.tar.zst
+xc check photos.tar.zst
 ```
 
-Choose `--format table` (the default), `--format json`, `--format csv`, or
-`--format markdown`.
-`--json` remains an alias for `--format json`. JSON output is newline-delimited:
-each invocation writes a versioned `header` record, one `run` record for every
-warmup and measured repetition, then a backward-compatible aggregate `summary`.
-CSV writes one versioned row per run with a column header. Progress and summaries
-stay on stderr, so stdout can be redirected safely:
+Restore into an isolated directory beside the archive:
 
 ```bash
-xc bench --format json --levels 1,3,9 folder > results.ndjson
-xc bench --format csv --reps 10 folder > results.csv
-xc bench --format json --output results.ndjson folder
+xc unpack photos.tar.zst
 ```
 
-`--output FILE` is available with JSON and CSV and opens the file in append mode;
-existing result bytes are not rewritten. Repeated CSV appends retain a single
-column header. Every machine record starts with `schema_version=1` so consumers
-can reject an unsupported schema explicitly.
-
-Every JSON header, run, per-configuration result, and summary embeds the same
-captured `environment`: CPU model and core counts, RAM, OS/architecture,
-scratch-filesystem type, xc version and build Git SHA/profile, plus codec
-implementation versions. Laptop power is recorded as `ac` or `battery` when
-the operating system exposes it; otherwise `power_source` is `null`.
-
-Sweep tables include codec, level, threads, buffer size, sink/source mode,
-compression ratio, compression and decompression MiB/s, peak RSS, and
-round-trip status. Use `--sort ratio`, `--sort speed` (the default), or
-`--sort rss`. A star marks every Pareto-frontier row: no other row has both an
-equal-or-better ratio and equal-or-better speed with at least one strict
-improvement. Interactive terminals get a box-drawn table; redirects and pipes
-receive plain ASCII. `--format markdown` emits the same comparison as a
-copy-paste-ready Markdown table.
-
-`--format html` writes a complete report to stdout. The report embeds its CSS
-and ratio-vs-throughput SVG, groups points into one series per codec, labels
-every point by level, draws the same Pareto frontier as the table, and includes
-the captured environment. It contains no remote assets or network requests:
+Restore one selected member:
 
 ```bash
-xc bench --format html --direction both --levels 1,3,9,19 folder > report.html
+xc -x --member photos/one.jpg photos.tar.zst ./restore
 ```
 
-### Built-in corpora
-
-`--corpus NAME` generates reproducible input below the benchmark scratch
-directory before any timer starts. The default seed is `1592614637`
-(`0x5eed5eed`); override it with `--seed N`. Every JSON/CSV run records the
-profile, seed, exact logical bytes, file count, and a SHA-256 over sorted relative
-paths plus file bytes.
-
-| profile | default logical size | files | shape |
-|---|---:|---:|---|
-| `many-small` | 1 MiB | 2,000 | nested, small C-like source files (the Rust port of `bench.py`'s generator) |
-| `few-large` | 32 MiB | 4 | large service logs, JSON-like events, and structured binary records |
-| `mixed` | 32 MiB | 503 | 500 small source files plus log, structured-binary, and deterministic-noise blobs |
-| `incompressible` | 32 MiB | 1 | deterministic SplitMix64 byte stream; isolates encoder throughput, not ratio |
-| `highly-compressible` | 32 MiB | 1 | repeated seeded records for a compression-ratio ceiling |
-| `source-tree` | 8 MiB | 2,000 | nested Rust, C, header, TOML, and Markdown files |
-
-`few-large` and `mixed` deliberately contain realistic compressible large data,
-so level sweeps answer a ratio question; `incompressible` deliberately does not.
-File sizes are divided deterministically, and all pseudo-random fields use the
-in-tree SplitMix64 generator, so the same xc version, profile, seed, size, and
-file count produce the same corpus hash on every platform.
+Stream over SSH, where neither side has a filename to infer from:
 
 ```bash
-xc bench --corpus many-small --levels 1,3,9
-xc bench --corpus few-large --corpus-size 64M --corpus-files 8 --seed 42
-xc bench --corpus incompressible --sink null
-xc bench /path/to/silesia                     # external corpora remain paths
+xc --format tar.zst photos - | ssh host 'xc -x --format tar.zst - /restore'
 ```
 
-Generated data is deleted with the scratch directory. `--keep-corpus` preserves
-it and prints its path. Before writing, xc checks free space for the requested
-logical bytes plus filesystem/file overhead and refuses the run when space is
-insufficient.
+Maximum-ratio zstd with every core:
 
-Workload shape is measured before timing for generated and external corpora.
-Machine results and the HTML report include regular-file count, logical bytes,
-nearest-rank p50/p90/maximum file sizes, and byte-frequency Shannon entropy.
-Entropy work is deterministic and bounded to 1 MiB spread across at most 128
-lexicographically sampled files; both the actual sampled bytes/files and those
-limits travel with the estimate, so its cost and precision are visible.
+```bash
+xc --zstd --level 19 --threads 0 folder file.tar.zst
+```
 
-`--sink null` discards archive data while retaining its final byte count and a
-CRC32 of the output write stream. `--source-mode warm` pre-reads files outside
-the timed interval; `memory` preloads up to 512 MiB and then encodes from RAM.
-`cold` means no deliberate pre-read—it does not evict the operating system page
-cache (explicit cache control is tracked separately in B18).
+Explain what a profile would do, without writing:
 
-`--direction decompress` builds one untimed artifact per configuration and
-reuses it for every decompression warmup and repetition. `--direction both`
-reports compression and decompression separately, extracts once outside the
-timed intervals, and compares SHA-256 content hashes. A mismatch is emitted as
-`INVALID` (and exits 4), so a fast but incorrect round trip cannot appear as a
-valid benchmark row. Null output is compression-only because decompression
-requires a reusable artifact.
+```bash
+xc pack project/ --profile small --explain --dry-run
+```
+
+Compress a single file with no tar wrapper:
+
+```bash
+xc --zstd --level 19 bigfile.bin bigfile.bin.zst
+```
+
+Unpack without letting `xc` guess between packing and unpacking:
+
+```bash
+xc unpack backup.tar.zst          # isolated directory beside the archive
+xc -x backup.tar.zst ./restore    # classic surface, explicit destination
+```
+
+Exclude build output, resolving sources relative to another directory:
+
+```bash
+xc --exclude '*.o' -C src folder ../backup.tar.zst
+```
+
+Split a large archive into DVD-sized parts:
+
+```bash
+xc --zstd --volume-size 4G library/ library.tar.zst
+```
+
+Embed and require a signed manifest:
+
+```bash
+xc --manifest --manifest-signing-key key.sec project/ project.tar.zst
+xc -t --manifest-public-key key.pub --require-signature project.tar.zst
+```
+
+Delete sources only after the create succeeds:
+
+```bash
+xc --remove --force folder out.tar.zst
+```
+
+Sweep levels and codecs against a deterministic corpus:
+
+```bash
+xc bench --corpus mixed --codecs zstd,xz,gzip --levels 1..19:6 --format markdown
+```
+
+Take a labeled incremental backup and rehearse the restore:
+
+```bash
+xc backup --label nightly --incremental /backups/base /data /backups/2026-08-31
+xc backup drill /backups/2026-08-31
+```
+
+## FILES
+
+Generated reference output lives in `docs/generated/` and is produced by
+`build.rs` from `docs/help-source.toml`:
+
+| Path | Contents |
+| --- | --- |
+| `docs/generated/xc.1` | roff man page |
+| `docs/generated/xc-help.md`, `xc-help.txt` | Job-oriented help |
+| `docs/generated/xc.bash`, `xc.fish`, `_xc` | Shell completions |
+
+`docs/examples.md` holds copyable examples; `xc help examples` prints the short
+form. See also `BENCHMARKS.md` for the benchmark methodology.
+
+## SEE ALSO
+
+`tar(1)`, `zstd(1)`, `xz(1)`, `gzip(1)`, `bzip2(1)`, `7z(1)`, `zip(1)`

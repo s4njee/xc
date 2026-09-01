@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 
 fn xc() -> Command {
@@ -127,6 +128,75 @@ fn round_trip_tar_zst() {
 }
 
 #[test]
+fn tar_restores_directory_mtime_after_children() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("nested/file.txt"), b"data").unwrap();
+    let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::open(&source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(expected))
+        .unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["source", "archive.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-x", "archive.tar.zst", "restore"])
+        .assert()
+        .success();
+
+    let restored = fs::metadata(dir.path().join("restore/source"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        restored
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        1_700_000_000
+    );
+}
+
+#[test]
+fn no_preserve_times_leaves_archive_mtime_unapplied() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let input = source.join("old.txt");
+    fs::write(&input, b"data").unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::open(&input)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["source", "archive.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["-x", "--no-preserve", "times", "archive.tar.zst", "restore"])
+        .assert()
+        .success();
+
+    let restored = fs::metadata(dir.path().join("restore/source/old.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_ne!(
+        restored
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        1_000_000_000
+    );
+}
+
+#[test]
 fn list_goes_to_stdout() {
     let dir = tempdir().unwrap();
     let folder = dir.path().join("folder");
@@ -191,6 +261,7 @@ fn zip_slip_dotdot_fails_closed() {
     let dir = tempdir().unwrap();
     let dest = dir.path().join("dest");
     fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("sentinel"), b"preserve me").unwrap();
     let tar = tar_close({
         let mut t = ustar_file("ok.txt", b"safe\n");
         t.extend(ustar_file("../../evil", b"pwned\n"));
@@ -206,6 +277,37 @@ fn zip_slip_dotdot_fails_closed() {
 
     assert!(!dir.path().join("evil").exists());
     assert!(!dest.join("evil").exists());
+    assert!(!dest.join("ok.txt").exists());
+    assert_eq!(fs::read(dest.join("sentinel")).unwrap(), b"preserve me");
+    let stage_leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".xc-stage-"))
+        .collect();
+    assert!(
+        stage_leftovers.is_empty(),
+        "staging left behind: {stage_leftovers:?}"
+    );
+}
+
+#[test]
+fn in_place_still_validates_the_full_member_plan_before_writing() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let tar = tar_close({
+        let mut t = ustar_file("ok.txt", b"written before failure\n");
+        t.extend(ustar_file("../../evil", b"pwned\n"));
+        t
+    });
+    fs::write(dir.path().join("evil.tar"), &tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "--in-place", "evil.tar", "dest"])
+        .assert()
+        .code(4)
+        .stderr(contains("--in-place disables transactional extraction"));
+    assert!(!dest.join("ok.txt").exists());
 }
 
 #[test]
@@ -225,6 +327,25 @@ fn zip_slip_absolute_fails_closed() {
         .stderr(contains("absolute"));
 
     assert!(!escaped.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_refuses_a_symlink_substitution_in_the_destination_tree() {
+    let dir = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    symlink(outside.path(), dest.join("sub")).unwrap();
+    let tar = tar_close(ustar_file("sub/payload.txt", b"must stay contained"));
+    fs::write(dir.path().join("swap.tar"), tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "swap.tar", "dest"])
+        .assert()
+        .code(3)
+        .stderr(contains("Not a directory"));
+    assert!(!outside.path().join("payload.txt").exists());
 }
 
 #[test]
@@ -284,6 +405,192 @@ fn raw_zst_round_trip() {
         fs::read(dir.path().join("out/blob.bin")).unwrap(),
         b"raw bytes"
     );
+}
+
+#[test]
+fn extract_keeps_existing_paths_by_default() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    let existing = dir.path().join("restore/folder/hello.txt");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"newer local copy\n").unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "out.tar.zst", "restore"])
+        .assert()
+        .code(2)
+        .stderr(contains("existing file kept"));
+
+    assert_eq!(fs::read(&existing).unwrap(), b"newer local copy\n");
+    assert_eq!(
+        fs::read(dir.path().join("restore/folder/sub/nested.txt")).unwrap(),
+        b"nested\n"
+    );
+}
+
+#[test]
+fn overwrite_replaces_existing_file_but_not_a_non_empty_directory() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    let existing = dir.path().join("restore/folder/hello.txt");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"old local copy\n").unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "--overwrite", "out.tar.zst", "restore"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&existing).unwrap(), b"hello world\n");
+
+    let blocked = dir.path().join("restore/folder/zero");
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("keep"), b"do not remove").unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "--overwrite", "out.tar.zst", "restore"])
+        .assert()
+        .code(2)
+        .stderr(contains("existing non-empty directory kept"));
+    assert_eq!(fs::read(blocked.join("keep")).unwrap(), b"do not remove");
+}
+
+#[test]
+fn overwrite_if_newer_keeps_a_newer_destination() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+    let source = folder.join("hello.txt");
+    fs::File::open(&source)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    let existing = dir.path().join("restore/folder/hello.txt");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"newer local copy\n").unwrap();
+    fs::File::open(&existing)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "--overwrite-if-newer", "out.tar.zst", "restore"])
+        .assert()
+        .code(2)
+        .stderr(contains("as new or newer"));
+    assert_eq!(fs::read(&existing).unwrap(), b"newer local copy\n");
+}
+
+#[test]
+fn fail_on_conflict_stops_extraction_with_exit_2() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    let existing = dir.path().join("restore/folder/hello.txt");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"keep me\n").unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "--fail-on-conflict", "out.tar.zst", "restore"])
+        .assert()
+        .code(2)
+        .stderr(contains("conflict at"));
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me\n");
+}
+
+#[test]
+fn link_conflicts_are_kept_or_replaced_by_the_selected_policy() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    seed_tree(&folder);
+    xc().current_dir(dir.path())
+        .args(["folder", "out.tar.zst"])
+        .assert()
+        .success();
+
+    let link = dir.path().join("restore/folder/link_to_hello");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink("local-target", &link).unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "out.tar.zst", "restore"])
+        .assert()
+        .code(2)
+        .stderr(contains("existing link kept"));
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("local-target"));
+
+    xc().current_dir(dir.path())
+        .args(["-x", "--overwrite", "out.tar.zst", "restore"])
+        .assert()
+        .success();
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("hello.txt"));
+}
+
+#[test]
+fn raw_extract_uses_the_same_default_and_keeps_force_compatibility() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("blob.bin"), b"archive bytes").unwrap();
+    xc().current_dir(dir.path())
+        .args(["blob.bin", "blob.bin.zst"])
+        .assert()
+        .success();
+    let out = dir.path().join("out/blob.bin");
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::write(&out, b"local bytes").unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "blob.bin.zst", "out"])
+        .assert()
+        .code(2)
+        .stderr(contains("existing file kept"));
+    assert_eq!(fs::read(&out).unwrap(), b"local bytes");
+
+    xc().current_dir(dir.path())
+        .args(["-x", "--force", "blob.bin.zst", "out"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&out).unwrap(), b"archive bytes");
+}
+
+#[test]
+fn corrupt_raw_stream_never_materializes_a_partial_output_by_default() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("blob.bin"), vec![b'x'; 64 * 1024]).unwrap();
+    xc().current_dir(dir.path())
+        .args(["blob.bin", "blob.bin.zst"])
+        .assert()
+        .success();
+    let bytes = fs::read(dir.path().join("blob.bin.zst")).unwrap();
+    fs::write(dir.path().join("broken.zst"), &bytes[..bytes.len() / 2]).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "broken.zst", "out"])
+        .assert()
+        .code(4);
+    assert!(!dir.path().join("out/broken").exists());
 }
 
 #[test]

@@ -1,5 +1,129 @@
 use crate::error::Error;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+
+const MAX_PLANNED_MEMBERS: usize = 1_000_000;
+const MAX_PLANNED_PATH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bounded structural plan for an archive restore.  It is deliberately kept
+/// separate from the actual writer: every member name and declared shape is
+/// accepted before extraction begins materializing member data.
+pub(crate) struct MemberPlan {
+    exact: HashSet<PathBuf>,
+    portable: HashSet<String>,
+    members: usize,
+    path_bytes: usize,
+}
+
+impl MemberPlan {
+    pub(crate) fn new() -> Self {
+        Self {
+            exact: HashSet::new(),
+            portable: HashSet::new(),
+            members: 0,
+            path_bytes: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, rel: &Path) -> Result<(), Error> {
+        self.members += 1;
+        if self.members > MAX_PLANNED_MEMBERS {
+            return Err(Error::corrupt(format!(
+                "archive has more than {MAX_PLANNED_MEMBERS} members; refusing an unbounded restore plan"
+            )));
+        }
+        self.path_bytes += rel.as_os_str().len();
+        if self.path_bytes > MAX_PLANNED_PATH_BYTES {
+            return Err(Error::corrupt(format!(
+                "archive member names exceed the {} MiB validation-plan limit",
+                MAX_PLANNED_PATH_BYTES / (1024 * 1024)
+            )));
+        }
+        if !self.exact.insert(rel.to_path_buf()) {
+            return Err(Error::unsafe_path(
+                rel,
+                "duplicate normalized archive member",
+            ));
+        }
+        let portable = portable_collision_key(rel);
+        if !self.portable.insert(portable) {
+            return Err(Error::unsafe_path(
+                rel,
+                "collides with another member after case-folding or Unicode normalization",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn portable_collision_key(path: &Path) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Convert the separator spelling used by archive formats into a portable
+/// relative path and reject Windows-only escape and device forms even when xc
+/// is running on Unix.
+pub fn normalize_member(path: &Path) -> Result<PathBuf, Error> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Error::unsafe_path(path, "path contains NUL"));
+    }
+    let Some(text) = path.to_str() else {
+        // Non-UTF-8 Unix paths can still be represented by tar. They cannot
+        // spell the ASCII-only Windows prefixes or reserved device names.
+        return sanitize_member(path);
+    };
+    let portable = text.replace('\\', "/");
+    if portable.starts_with("//") {
+        return Err(Error::unsafe_path(path, "Windows UNC path"));
+    }
+    if portable.as_bytes().get(1).is_some_and(|byte| *byte == b':')
+        && portable.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return Err(Error::unsafe_path(path, "Windows drive prefix"));
+    }
+    for component in portable.split('/') {
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.'])
+            .to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+            || stem
+                .strip_prefix("COM")
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+            || stem
+                .strip_prefix("LPT")
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        {
+            return Err(Error::unsafe_path(path, "Windows reserved device name"));
+        }
+    }
+    sanitize_member(Path::new(&portable))
+}
+
+/// Normalize a symlink target while retaining `..` components for the caller's
+/// containment check.
+pub fn normalize_link_target(path: &Path) -> Result<PathBuf, Error> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Error::unsafe_path(path, "link target contains NUL"));
+    }
+    let Some(text) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    let portable = text.replace('\\', "/");
+    if portable.starts_with("//")
+        || (portable.as_bytes().get(1) == Some(&b':')
+            && portable.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return Err(Error::unsafe_path(path, "Windows absolute link target"));
+    }
+    Ok(PathBuf::from(portable))
+}
 
 /// Return a relative path with no `..`, prefixes, or root.
 ///
@@ -150,5 +274,29 @@ mod tests {
         assert!(resolve_link_inside(root, base, Path::new("..")).is_ok()); // /dest
         assert!(resolve_link_inside(root, base, Path::new("../..")).is_err());
         assert!(resolve_link_inside(root, base, Path::new("/tmp/x")).is_err());
+    }
+
+    #[test]
+    fn portable_names_reject_windows_escapes_and_devices() {
+        for path in [r"C:\\temp\\x", r"\\\\server\\share", r"dir\\NUL.txt", "aux"] {
+            assert!(normalize_member(Path::new(path)).is_err(), "{path}");
+        }
+        assert_eq!(
+            normalize_member(Path::new(r"dir\\file")).unwrap(),
+            PathBuf::from("dir/file")
+        );
+    }
+
+    #[test]
+    fn member_plan_rejects_duplicate_and_case_folded_names() {
+        let mut plan = MemberPlan::new();
+        plan.add(Path::new("same")).unwrap();
+        assert!(plan.add(Path::new("same")).is_err());
+        let mut plan = MemberPlan::new();
+        plan.add(Path::new("Readme")).unwrap();
+        assert!(plan.add(Path::new("README")).is_err());
+        let mut plan = MemberPlan::new();
+        plan.add(Path::new("café.txt")).unwrap();
+        assert!(plan.add(Path::new("cafe\u{301}.txt")).is_err());
     }
 }

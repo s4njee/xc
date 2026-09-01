@@ -1,0 +1,98 @@
+use crate::error::Error;
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
+use std::path::Path;
+
+/// Password input is deliberately represented by its source, never by the
+/// secret itself, until an archive operation actually needs it.
+#[derive(Debug, Clone)]
+pub enum Source {
+    File(std::path::PathBuf),
+    Environment(String),
+    FileDescriptor(u32),
+    Prompt,
+}
+
+/// Best-effort secret lifetime protection for password material read by xc.
+/// The archive libraries may make their own internal copies as required by
+/// their APIs, but this buffer is wiped when it leaves scope.
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn as_str(&self) -> &str {
+        // Constructors validate UTF-8 before creating Secret.
+        std::str::from_utf8(&self.0).expect("password source is UTF-8")
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            *byte = 0;
+        }
+    }
+}
+
+pub fn read(source: &Source) -> Result<Secret, Error> {
+    let mut bytes = match source {
+        Source::File(path) => read_file(path)?,
+        Source::Environment(name) => std::env::var(name)
+            .map(|value| value.into_bytes())
+            .map_err(|_| {
+                Error::usage(format!("password environment variable '{name}' is not set"))
+            })?,
+        Source::FileDescriptor(fd) => read_fd(*fd)?,
+        Source::Prompt => {
+            if !io::stdin().is_terminal() && !io::stderr().is_terminal() {
+                return Err(Error::usage("--password-prompt requires a TTY"));
+            }
+            rpassword::prompt_password("Password: ")
+                .map_err(|e| Error::io_path("password prompt", e))?
+                .into_bytes()
+        }
+    };
+    trim_line_ending(&mut bytes);
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(Error::usage("password input must be valid UTF-8"));
+    }
+    Ok(Secret(bytes))
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut file = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::io_path(path, e))?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn read_fd(fd: u32) -> Result<Vec<u8>, Error> {
+    use std::os::fd::{FromRawFd, RawFd};
+    let fd = i32::try_from(fd).map_err(|_| Error::usage("--password-fd is out of range"))?;
+    // Ownership is intentionally transferred: password fds are one-shot input
+    // handles, and closing them prevents accidental reuse after the operation.
+    let mut file = unsafe { File::from_raw_fd(fd as RawFd) };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::io_path(format!("password fd {fd}"), e))?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_fd(_fd: u32) -> Result<Vec<u8>, Error> {
+    Err(Error::usage("--password-fd is only supported on Unix"))
+}
+
+fn trim_line_ending(bytes: &mut Vec<u8>) {
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+}

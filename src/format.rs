@@ -6,6 +6,8 @@ pub enum Codec {
     Zstd,
     Gzip,
     Xz,
+    Bzip2,
+    Lz4,
     None,
 }
 
@@ -15,6 +17,8 @@ impl Codec {
             Codec::Zstd => "zstd",
             Codec::Gzip => "gzip",
             Codec::Xz => "xz",
+            Codec::Bzip2 => "bzip2",
+            Codec::Lz4 => "lz4",
             Codec::None => "none",
         }
     }
@@ -25,6 +29,7 @@ pub enum Container {
     Tar,
     Raw,
     SevenZ,
+    Zip,
 }
 
 impl Container {
@@ -33,6 +38,7 @@ impl Container {
             Container::Tar => "tar",
             Container::Raw => "none",
             Container::SevenZ => "7z",
+            Container::Zip => "zip",
         }
     }
 }
@@ -49,12 +55,17 @@ impl Format {
             (Container::Tar, Codec::Zstd) => "tar.zst",
             (Container::Tar, Codec::Gzip) => "tar.gz",
             (Container::Tar, Codec::Xz) => "tar.xz",
+            (Container::Tar, Codec::Bzip2) => "tar.bz2",
+            (Container::Tar, Codec::Lz4) => "tar.lz4",
             (Container::Tar, Codec::None) => "tar",
             (Container::Raw, Codec::Zstd) => "zst",
             (Container::Raw, Codec::Gzip) => "gz",
             (Container::Raw, Codec::Xz) => "xz",
+            (Container::Raw, Codec::Bzip2) => "bz2",
+            (Container::Raw, Codec::Lz4) => "lz4",
             (Container::Raw, Codec::None) => "raw",
             (Container::SevenZ, _) => "7z",
+            (Container::Zip, _) => "zip",
         }
     }
 
@@ -76,6 +87,18 @@ impl Format {
             return Some(Self {
                 container: Container::Tar,
                 codec: Codec::Xz,
+            });
+        }
+        if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") || name.ends_with(".tbz") {
+            return Some(Self {
+                container: Container::Tar,
+                codec: Codec::Bzip2,
+            });
+        }
+        if name.ends_with(".tar.lz4") || name.ends_with(".tlz4") {
+            return Some(Self {
+                container: Container::Tar,
+                codec: Codec::Lz4,
             });
         }
         if name.ends_with(".tar") {
@@ -102,9 +125,27 @@ impl Format {
                 codec: Codec::Xz,
             });
         }
+        if name.ends_with(".bz2") {
+            return Some(Self {
+                container: Container::Raw,
+                codec: Codec::Bzip2,
+            });
+        }
+        if name.ends_with(".lz4") {
+            return Some(Self {
+                container: Container::Raw,
+                codec: Codec::Lz4,
+            });
+        }
         if name.ends_with(".7z") {
             return Some(Self {
                 container: Container::SevenZ,
+                codec: Codec::None,
+            });
+        }
+        if name.ends_with(".zip") {
+            return Some(Self {
+                container: Container::Zip,
                 codec: Codec::None,
             });
         }
@@ -112,8 +153,12 @@ impl Format {
     }
 
     /// True if `path` is an archive we would extract: known extension, or
-    /// existing file whose magic we recognize. Used for unar-style `xc ARCHIVE`.
+    /// existing file whose magic we recognize. Used to diagnose one-path
+    /// invocations that need an explicit `xc unpack` or `xc pack` intent.
     pub fn looks_like_archive(path: &Path) -> bool {
+        if path == Path::new("-") {
+            return true;
+        }
         if Self::from_path(path).is_some() {
             return true;
         }
@@ -132,14 +177,22 @@ const TAR_MAGIC_OFF: usize = 257;
 pub const MAGIC_ZSTD: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 pub const MAGIC_GZIP: &[u8] = &[0x1F, 0x8B];
 pub const MAGIC_XZ: &[u8] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
+pub const MAGIC_BZIP2: &[u8] = b"BZh";
+pub const MAGIC_LZ4: &[u8] = &[0x04, 0x22, 0x4D, 0x18];
 pub const MAGIC_7Z: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+pub const MAGIC_ZIP_LOCAL: &[u8] = b"PK\x03\x04";
+pub const MAGIC_ZIP_EMPTY: &[u8] = b"PK\x05\x06";
+pub const MAGIC_ZIP_SPANNED: &[u8] = b"PK\x07\x08";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Magic {
     Zstd,
     Gzip,
     Xz,
+    Bzip2,
+    Lz4,
     SevenZ,
+    Zip,
     Tar,
     Unknown,
 }
@@ -151,8 +204,17 @@ pub fn detect(prefix: &[u8]) -> Magic {
         Magic::Gzip
     } else if prefix.starts_with(MAGIC_XZ) {
         Magic::Xz
+    } else if prefix.starts_with(MAGIC_BZIP2) {
+        Magic::Bzip2
+    } else if prefix.starts_with(MAGIC_LZ4) {
+        Magic::Lz4
     } else if prefix.starts_with(MAGIC_7Z) {
         Magic::SevenZ
+    } else if prefix.starts_with(MAGIC_ZIP_LOCAL)
+        || prefix.starts_with(MAGIC_ZIP_EMPTY)
+        || prefix.starts_with(MAGIC_ZIP_SPANNED)
+    {
+        Magic::Zip
     } else if prefix.len() >= TAR_MAGIC_OFF + 5
         && &prefix[TAR_MAGIC_OFF..TAR_MAGIC_OFF + 5] == b"ustar"
     {
@@ -219,6 +281,8 @@ mod tests {
         assert_eq!(infer("FILE.TAR.ZST").map(|f| f.describe()), Some("tar.zst"));
         assert_eq!(infer("a.tgz").unwrap().describe(), "tar.gz");
         assert_eq!(infer("a.txz").unwrap().describe(), "tar.xz");
+        assert_eq!(infer("a.tbz2").unwrap().describe(), "tar.bz2");
+        assert_eq!(infer("a.tar.lz4").unwrap().describe(), "tar.lz4");
         assert_eq!(infer("a.tzst").unwrap().describe(), "tar.zst");
         assert_eq!(infer("a.tar").unwrap().describe(), "tar");
     }
@@ -229,6 +293,7 @@ mod tests {
         assert_eq!(infer("f.gz").unwrap().describe(), "gz");
         assert_eq!(infer("f.xz").unwrap().describe(), "xz");
         assert_eq!(infer("p.7z").unwrap().describe(), "7z");
+        assert_eq!(infer("p.zip").unwrap().describe(), "zip");
         assert_eq!(infer("nope.bin"), None);
     }
 
@@ -236,8 +301,12 @@ mod tests {
     fn magic_bytes() {
         assert_eq!(detect(MAGIC_ZSTD), Magic::Zstd);
         assert_eq!(detect(MAGIC_GZIP), Magic::Gzip);
+        assert_eq!(detect(MAGIC_BZIP2), Magic::Bzip2);
+        assert_eq!(detect(MAGIC_LZ4), Magic::Lz4);
         assert_eq!(detect(MAGIC_XZ), Magic::Xz);
         assert_eq!(detect(MAGIC_7Z), Magic::SevenZ);
+        assert_eq!(detect(MAGIC_ZIP_LOCAL), Magic::Zip);
+        assert_eq!(detect(MAGIC_ZIP_EMPTY), Magic::Zip);
         let mut tar = vec![0u8; 262];
         tar[257..262].copy_from_slice(b"ustar");
         assert_eq!(detect(&tar), Magic::Tar);

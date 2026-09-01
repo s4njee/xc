@@ -2,20 +2,28 @@ use crate::codec;
 use crate::error::Error;
 use crate::format::{self, Codec, Container, Format, Magic};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
+use tempfile::TempPath;
 
 const MAX_LAYERS: u32 = 2;
 
 pub enum Opened {
-    Tar(Box<dyn Read + Send>),
-    Raw(Box<dyn Read + Send>),
-    SevenZ,
+    Tar(Box<dyn Read + Send>, Option<TempPath>),
+    Raw(Box<dyn Read + Send>, Option<TempPath>),
+    SevenZ(Option<TempPath>),
+    Zip(Option<TempPath>),
 }
 
 pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error> {
-    let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
-    let mut reader: Box<dyn Read + Send> = Box::new(file);
+    let volume_temp = super::volume::spool(path)?;
+    let input_path = volume_temp.as_deref().unwrap_or(path);
+    let mut reader: Box<dyn Read + Send> = if path == Path::new("-") {
+        Box::new(io::stdin())
+    } else {
+        let file = File::open(input_path).map_err(|e| Error::io_path(path, e))?;
+        Box::new(file)
+    };
     let mut codec = Codec::None;
     let mut layers = 0u32;
 
@@ -29,10 +37,19 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                         container: Container::SevenZ,
                         codec: Codec::None,
                     },
-                    Opened::SevenZ,
+                    Opened::SevenZ(volume_temp.or(spool_seekable(path, prefixed)?)),
                 ));
             }
-            Magic::Zstd | Magic::Gzip | Magic::Xz => {
+            Magic::Zip => {
+                return Ok((
+                    Format {
+                        container: Container::Zip,
+                        codec: Codec::None,
+                    },
+                    Opened::Zip(volume_temp.or(spool_seekable(path, prefixed)?)),
+                ));
+            }
+            Magic::Zstd | Magic::Gzip | Magic::Xz | Magic::Bzip2 | Magic::Lz4 => {
                 if codec != Codec::None {
                     return Err(Error::corrupt(
                         "nested compression exceeds the layer cap of 2",
@@ -46,6 +63,8 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                     Magic::Zstd => Codec::Zstd,
                     Magic::Gzip => Codec::Gzip,
                     Magic::Xz => Codec::Xz,
+                    Magic::Bzip2 => Codec::Bzip2,
+                    Magic::Lz4 => Codec::Lz4,
                     _ => unreachable!(),
                 };
                 reader = codec::decoder(codec, Box::new(prefixed))
@@ -58,7 +77,7 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                         container: Container::Tar,
                         codec,
                     },
-                    Opened::Tar(Box::new(prefixed)),
+                    Opened::Tar(Box::new(prefixed), volume_temp),
                 ));
             }
             Magic::Unknown => {
@@ -69,12 +88,12 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
     }
 
     // No tar magic. Extension / CLI hint is the tiebreak.
-    let hinted = hint.or_else(|| Format::from_path(path));
+    let hinted = hint.or_else(|| Format::from_path(input_path));
     if codec == Codec::None
         && let Some(fmt) = hinted
     {
         match fmt.codec {
-            Codec::Zstd | Codec::Gzip | Codec::Xz => {
+            Codec::Zstd | Codec::Gzip | Codec::Xz | Codec::Bzip2 | Codec::Lz4 => {
                 codec = fmt.codec;
                 reader = codec::decoder(codec, reader)
                     .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
@@ -85,7 +104,16 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                         container: Container::SevenZ,
                         codec: Codec::None,
                     },
-                    Opened::SevenZ,
+                    Opened::SevenZ(volume_temp.or(spool_seekable(path, reader)?)),
+                ));
+            }
+            Codec::None if fmt.container == Container::Zip => {
+                return Ok((
+                    Format {
+                        container: Container::Zip,
+                        codec: Codec::None,
+                    },
+                    Opened::Zip(volume_temp.or(spool_seekable(path, reader)?)),
                 ));
             }
             Codec::None => {}
@@ -101,7 +129,7 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                 container: Container::Tar,
                 codec,
             },
-            Opened::Tar(reader),
+            Opened::Tar(reader, volume_temp),
         )),
         Some(Format {
             container: Container::SevenZ,
@@ -111,19 +139,50 @@ pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error
                 container: Container::SevenZ,
                 codec: Codec::None,
             },
-            Opened::SevenZ,
+            Opened::SevenZ(volume_temp),
+        )),
+        Some(Format {
+            container: Container::Zip,
+            ..
+        }) => Ok((
+            Format {
+                container: Container::Zip,
+                codec: Codec::None,
+            },
+            Opened::Zip(volume_temp),
         )),
         _ if codec != Codec::None => Ok((
             Format {
                 container: Container::Raw,
                 codec,
             },
-            Opened::Raw(reader),
+            Opened::Raw(reader, volume_temp),
         )),
-        Some(fmt) if fmt.codec != Codec::None => Ok((fmt, Opened::Raw(reader))),
+        Some(fmt) if fmt.codec != Codec::None => Ok((fmt, Opened::Raw(reader, volume_temp))),
+        _ if path == Path::new("-") => Err(Error::usage(
+            "stdin format is ambiguous; pass --format tar, tar.zst, tar.gz, tar.xz, zstd, gzip, xz, 7z, or zip",
+        )),
         _ => Err(Error::corrupt(format!(
             "unrecognized archive format: {}",
             path.display()
         ))),
     }
+}
+
+const MAX_SEEKABLE_STDIN: u64 = 8 * 1024 * 1024 * 1024;
+
+fn spool_seekable<R: Read>(path: &Path, mut reader: R) -> Result<Option<TempPath>, Error> {
+    if path != Path::new("-") {
+        return Ok(None);
+    }
+    let mut file = tempfile::NamedTempFile::new().map_err(Error::Io)?;
+    let copied = io::copy(&mut reader.by_ref().take(MAX_SEEKABLE_STDIN + 1), &mut file)?;
+    if copied > MAX_SEEKABLE_STDIN {
+        return Err(Error::corrupt(format!(
+            "stdin archive exceeds the {} GiB seekable-input spool limit",
+            MAX_SEEKABLE_STDIN / (1024 * 1024 * 1024)
+        )));
+    }
+    file.flush().map_err(Error::Io)?;
+    Ok(Some(file.into_temp_path()))
 }

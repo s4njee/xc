@@ -1,0 +1,54 @@
+.TH XC 1 "2026-08-30" "xc" "xc manual"
+.SH NAME
+xc \- safe archive jobs
+.SH DESCRIPTION
+Pack, inspect, check, and safely unpack archives without choosing a codec first.
+.SH CORE JOBS
+.TP
+.B xc pack project/ project.tar.zst
+Create an archive at the positional destination with the balanced profile.
+.TP
+.B xc list project.tar.zst
+List validated archive members without extracting files.
+.TP
+.B xc check project.tar.zst
+Decode and validate the complete archive while discarding output.
+.TP
+.B xc unpack project.tar.zst
+Restore into an isolated sibling directory with staging and keep\-existing conflicts.
+.TP
+.B xc \-x \-\-member project/config.yml project.tar.zst ./restore
+Restore one exact member after the complete archive has been validated.
+.SH SAFE DEFAULTS
+unpack restores beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk.
+.SH SSH
+.B xc \-\-format tar.zst project \- | ssh host 'xc \-x \-\-format tar.zst \- /restore'
+.SH ADVANCED CONTROLS
+Codec switches, compression levels, thread counts, metadata policy, and compatibility formats remain available when a job has a specific interoperability requirement.
+.TP
+.B \-\-profile fast|balanced|small|portable
+Choose the outcome\-oriented compression profile; balanced is the default.
+.TP
+.B \-\-output PATH
+Choose a destination without an archive suffix; derived destinations are not overwritten.
+.TP
+.B \-\-here
+Opt into restoring into the current directory instead of an isolated sibling.
+.TP
+.B \-\-overwrite
+Replace eligible extracted files and links; never removes a non\-empty directory.
+.TP
+.B \-\-in\-place
+Skip staging and rollback protection when temporary space is unavailable.
+.TP
+.B \-\-zstd \-\-gzip \-\-xz \-\-bzip2 \-\-7z \-\-zip \-\-tar
+Select a compatibility format explicitly when the job requires it.
+.TP
+.B \-\-level N \-\-threads N
+Override profile compression level or workers; \-T0 means one worker per logical core.
+.TP
+.B \-\-dry\-run
+Validate the operation and print the resolved plan without writing.
+.TP
+.B \-\-quiet
+Suppress progress and warnings while retaining errors.

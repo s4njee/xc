@@ -50,17 +50,45 @@ fn create_without_dest_is_usage_error() {
     cmd.args(["folder"]);
     cmd.assert()
         .code(1)
-        .stderr(contains("did you mean `xc -x folder`"));
+        .stderr(contains("did you mean `xc pack folder`"));
 }
 
 #[test]
-fn one_arg_archive_is_extract_plan() {
-    let mut cmd = Command::cargo_bin("xc").unwrap();
-    cmd.args(["backup.tar.zst", "--dry-run"]);
+fn one_arg_archive_requires_an_explicit_intent() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input.txt"), b"archive").unwrap();
+    xc().current_dir(dir.path())
+        .args(["input.txt", "backup.tar.zst"])
+        .assert()
+        .success();
+    let mut cmd = xc();
+    cmd.current_dir(dir.path())
+        .args(["backup.tar.zst", "--dry-run"]);
     cmd.assert()
+        .code(1)
+        .stderr(contains("ambiguous one-path invocation"))
+        .stderr(contains("xc unpack backup.tar.zst"));
+}
+
+#[test]
+fn extract_plan_reports_the_selected_conflict_policy() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input.txt"), b"archive").unwrap();
+    xc().current_dir(dir.path())
+        .args(["input.txt", "archive.tar"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args([
+            "-x",
+            "--overwrite-if-newer",
+            "archive.tar",
+            "out",
+            "--dry-run",
+        ])
+        .assert()
         .success()
-        .stderr(contains("mode:      extract"))
-        .stderr(contains("archive:   backup.tar.zst"));
+        .stderr(predicates::str::contains("conflicts: overwrite-if-newer"));
 }
 
 #[test]
@@ -131,4 +159,56 @@ fn mismatch_warns_and_honors_flag() {
         .success()
         .stderr(contains("codec:     gzip"))
         .stderr(contains("suggests tar.zst"));
+}
+
+#[test]
+fn create_dry_run_reports_walk_results_without_creating_destination() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("tree")).unwrap();
+    fs::write(dir.path().join("tree/keep.txt"), b"keep").unwrap();
+    fs::write(dir.path().join("tree/skip.tmp"), b"skip").unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["--dry-run", "--exclude", "*.tmp", "tree", "out.tar"])
+        .assert()
+        .success()
+        .stderr(contains(
+            "dry-run sources: included 2, excluded 1, skipped 0",
+        ))
+        .stderr(contains("include: tree/keep.txt"))
+        .stderr(contains("dest:      out.tar"));
+    assert!(!dir.path().join("out.tar").exists());
+}
+
+#[test]
+fn extract_dry_run_rejects_a_corrupt_archive_before_writes() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("broken.tar"), [1u8; 1024]).unwrap();
+    xc().current_dir(dir.path())
+        .args(["-x", "broken.tar", "restore", "--dry-run"])
+        .assert()
+        .code(4)
+        .stderr(contains("numeric field"));
+    assert!(!dir.path().join("restore").exists());
+}
+
+#[test]
+fn json_dry_run_has_a_stable_plan_schema() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input.txt"), b"data").unwrap();
+    let output = xc()
+        .current_dir(dir.path())
+        .args(["--dry-run", "--json", "input.txt", "out.tar"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8(output).unwrap();
+    let json_start = text.find('{').expect("JSON plan in stderr");
+    let plan: serde_json::Value = serde_json::from_str(&text[json_start..]).unwrap();
+    assert_eq!(plan["schema_version"], "xc.dry-run.v1");
+    assert_eq!(plan["validated"], true);
+    assert_eq!(plan["mode"], "create");
+    assert_eq!(plan["operation"]["destination"], "out.tar");
 }

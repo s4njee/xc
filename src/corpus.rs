@@ -513,6 +513,7 @@ mod tests {
                 dereference: false,
                 exclude: &[],
                 exclude_from: &[],
+                allow_partial: false,
             },
         )
         .unwrap()

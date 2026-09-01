@@ -3,15 +3,90 @@
 
 use crate::error::Error;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 pub struct WalkOptions<'a> {
     pub dereference: bool,
     pub exclude: &'a [String],
     pub exclude_from: &'a [PathBuf],
+    /// A partial archive is the explicit compatibility mode. Normal creates
+    /// fail at the first walker error instead of silently omitting a path.
+    pub allow_partial: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSnapshot {
+    file_type: fs::FileType,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl SourceSnapshot {
+    pub fn capture(path: &Path) -> Result<Self, Error> {
+        let meta = fs::symlink_metadata(path).map_err(|e| Error::io_path(path, e))?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            file_type: meta.file_type(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+
+    pub fn verify(&self, path: &Path) -> Result<(), Error> {
+        let now = Self::capture(path)?;
+        if self != &now {
+            return Err(Error::io_path(
+                path,
+                io::Error::other("source changed while it was being archived"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Capture the metadata of the file `path` *follows* (A11 `--links
+    /// dereference`). Unlike [`SourceSnapshot::capture`] this opens through a
+    /// symlink, so a link expanded at write time is verified against its
+    /// target rather than the link itself.
+    pub fn capture_followed(path: &Path) -> Result<Self, Error> {
+        let meta = fs::metadata(path).map_err(|e| Error::io_path(path, e))?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            file_type: meta.file_type(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+}
+
+/// Read a regular file to an unlinked temporary file and verify the snapshot
+/// when the source read completes. Container writers only start the member
+/// after this succeeds, which keeps `--allow-partial` archives well-formed.
+pub fn spool_regular_file(path: &Path, snapshot: &SourceSnapshot) -> Result<File, Error> {
+    snapshot.verify(path)?;
+    let mut input = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
+    io::copy(&mut input, &mut spool).map_err(|e| Error::io_path(path, e))?;
+    snapshot.verify(path)?;
+    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    Ok(spool)
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +95,9 @@ pub struct SourceEntry {
     pub src: PathBuf,
     /// Name stored in the archive. Never lossy-converted.
     pub name: PathBuf,
+    /// Identity and metadata captured while walking. Writers validate this
+    /// before and after consuming source data.
+    pub snapshot: SourceSnapshot,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,22 +112,124 @@ pub struct EntryCounts {
 pub struct Walked {
     pub entries: Vec<SourceEntry>,
     pub skipped: u32,
+    pub excluded: u64,
+}
+
+/// Read a byte-preserving source list without loading the entire file into
+/// memory.  `PathBuf`/`OsString` retain names which are not valid UTF-8 on
+/// Unix; the delimiter is the only byte which cannot occur in a record.
+pub fn read_file_list(
+    path: &Path,
+    null_delimited: bool,
+    verbatim: bool,
+) -> Result<Vec<PathBuf>, Error> {
+    if path == Path::new("-") {
+        let stdin = io::stdin();
+        return read_file_list_from(BufReader::new(stdin.lock()), path, null_delimited, verbatim);
+    }
+    let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    read_file_list_from(BufReader::new(file), path, null_delimited, verbatim)
+}
+
+fn read_file_list_from<R: BufRead>(
+    mut reader: R,
+    source: &Path,
+    null_delimited: bool,
+    verbatim: bool,
+) -> Result<Vec<PathBuf>, Error> {
+    let delimiter = if null_delimited { 0 } else { b'\n' };
+    let mut record = Vec::new();
+    let mut paths = Vec::new();
+    let mut list_directory = PathBuf::new();
+    let mut expect_directory = false;
+    loop {
+        record.clear();
+        let bytes = reader
+            .read_until(delimiter, &mut record)
+            .map_err(|e| Error::io_path(source, e))?;
+        if bytes == 0 {
+            break;
+        }
+        if record.last() == Some(&delimiter) {
+            record.pop();
+        }
+        if !null_delimited && record.last() == Some(&b'\r') {
+            record.pop();
+        }
+        if record.is_empty() {
+            continue;
+        }
+        let path = path_from_bytes(&record);
+        if !verbatim && !null_delimited {
+            if expect_directory {
+                list_directory = path;
+                expect_directory = false;
+                continue;
+            }
+            if path == Path::new("-C") {
+                expect_directory = true;
+                continue;
+            }
+            if let Some(directory) = path.to_str().and_then(|value| value.strip_prefix("-C"))
+                && !directory.is_empty()
+            {
+                list_directory = PathBuf::from(directory);
+                continue;
+            }
+        }
+        if !list_directory.as_os_str().is_empty() && path.is_relative() {
+            paths.push(list_directory.join(path));
+        } else {
+            paths.push(path);
+        }
+    }
+    if expect_directory {
+        return Err(Error::usage(format!(
+            "source list '{}' ends with -C without a directory",
+            source.display()
+        )));
+    }
+    Ok(paths)
+}
+
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error> {
     let exclude = exclude_set(opts.exclude, opts.exclude_from)?;
     let mut entries = Vec::new();
     let mut skipped = 0u32;
+    let mut excluded = 0u64;
 
     for source in sources {
-        let meta = fs::symlink_metadata(source).map_err(|e| Error::io_path(source, e))?;
+        let meta = match fs::symlink_metadata(source) {
+            Ok(meta) => meta,
+            Err(error) if opts.allow_partial => {
+                eprintln!("xc: {}: {error}", source.display());
+                skipped += 1;
+                continue;
+            }
+            Err(error) => return Err(Error::io_path(source, error)),
+        };
         if meta.is_symlink() && !opts.dereference {
             let name = archive_name(source, source);
             if !path_excluded(&exclude, &name) {
                 entries.push(SourceEntry {
                     src: source.clone(),
                     name,
+                    snapshot: SourceSnapshot::capture(source)?,
                 });
+            } else {
+                excluded += 1;
             }
             continue;
         }
@@ -64,33 +244,178 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
                     let src = ent.path().to_path_buf();
                     let name = archive_name(source, &src);
                     if path_excluded(&exclude, &name) {
+                        excluded += 1;
                         continue;
                     }
-                    entries.push(SourceEntry { src, name });
+                    let snapshot = match SourceSnapshot::capture(&src) {
+                        Ok(snapshot) => snapshot,
+                        Err(err) if opts.allow_partial => {
+                            eprintln!("xc: {}: {err}", src.display());
+                            skipped += 1;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    entries.push(SourceEntry {
+                        src,
+                        name,
+                        snapshot,
+                    });
                 }
                 Err(err) => {
                     let path = err
                         .path()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| source.clone());
-                    if err.loop_ancestor().is_some() {
+                    if err.loop_ancestor().is_some()
+                        || err.io_error().is_some_and(|e| {
+                            e.raw_os_error() == Some(libc::ELOOP)
+                                || e.to_string().contains("symbolic link")
+                        })
+                    {
                         return Err(Error::usage(format!(
-                            "{}: symlink cycle detected",
+                            "{}: symlink cycle detected (pass without --dereference to store the links)",
                             path.display()
                         )));
                     }
                     let io_err = err
                         .into_io_error()
                         .unwrap_or_else(|| io::Error::other("walk error"));
-                    eprintln!("xc: {}: {io_err}", path.display());
-                    skipped += 1;
+                    if opts.allow_partial {
+                        eprintln!("xc: {}: {io_err}", path.display());
+                        skipped += 1;
+                    } else {
+                        return Err(Error::io_path(path, io_err));
+                    }
                 }
             }
         }
     }
 
     entries.sort_by(|a, b| a.name.as_os_str().cmp(b.name.as_os_str()));
-    Ok(Walked { entries, skipped })
+    let mut names = std::collections::HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        if !names.insert(entry.name.clone()) {
+            return Err(Error::usage(format!(
+                "duplicate archive member name '{}' from source list",
+                entry.name.display()
+            )));
+        }
+    }
+    Ok(Walked {
+        entries,
+        skipped,
+        excluded,
+    })
+}
+
+/// Visit sources in walk order without retaining the complete member list.
+/// This is used by streaming tar creation so the first file can be written
+/// before a large tree has been completely enumerated.
+pub fn walk_stream<F>(
+    sources: &[PathBuf],
+    opts: &WalkOptions<'_>,
+    mut visit: F,
+) -> Result<(u32, u64), Error>
+where
+    F: FnMut(SourceEntry) -> Result<(), Error>,
+{
+    let exclude = exclude_set(opts.exclude, opts.exclude_from)?;
+    let mut names = std::collections::HashSet::new();
+    let mut skipped = 0u32;
+    let mut excluded = 0u64;
+    for source in sources {
+        let meta = match fs::symlink_metadata(source) {
+            Ok(meta) => meta,
+            Err(error) if opts.allow_partial => {
+                eprintln!("xc: {}: {error}", source.display());
+                skipped += 1;
+                continue;
+            }
+            Err(error) => return Err(Error::io_path(source, error)),
+        };
+        if meta.is_symlink() && !opts.dereference {
+            let name = archive_name(source, source);
+            if path_excluded(&exclude, &name) {
+                excluded += 1;
+            } else {
+                if !names.insert(name.clone()) {
+                    return Err(Error::usage(format!(
+                        "duplicate archive member name '{}' from source list",
+                        name.display()
+                    )));
+                }
+                visit(SourceEntry {
+                    src: source.clone(),
+                    name,
+                    snapshot: SourceSnapshot::capture(source)?,
+                })?;
+            }
+            continue;
+        }
+        for item in WalkDir::new(source)
+            .follow_links(opts.dereference)
+            .sort_by_file_name()
+        {
+            match item {
+                Ok(ent) => {
+                    let src = ent.path().to_path_buf();
+                    let name = archive_name(source, &src);
+                    if path_excluded(&exclude, &name) {
+                        excluded += 1;
+                        continue;
+                    }
+                    if !names.insert(name.clone()) {
+                        return Err(Error::usage(format!(
+                            "duplicate archive member name '{}' from source list",
+                            name.display()
+                        )));
+                    }
+                    let snapshot = match SourceSnapshot::capture(&src) {
+                        Ok(snapshot) => snapshot,
+                        Err(error) if opts.allow_partial => {
+                            eprintln!("xc: {}: {error}", src.display());
+                            skipped += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    visit(SourceEntry {
+                        src,
+                        name,
+                        snapshot,
+                    })?;
+                }
+                Err(error) => {
+                    let path = error
+                        .path()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| source.clone());
+                    if error.loop_ancestor().is_some()
+                        || error.io_error().is_some_and(|io_error| {
+                            io_error.raw_os_error() == Some(libc::ELOOP)
+                                || io_error.to_string().contains("symbolic link")
+                        })
+                    {
+                        return Err(Error::usage(format!(
+                            "{}: symlink cycle detected (pass without --dereference to store the links)",
+                            path.display()
+                        )));
+                    }
+                    let io_error = error
+                        .into_io_error()
+                        .unwrap_or_else(|| io::Error::other("walk error"));
+                    if opts.allow_partial {
+                        eprintln!("xc: {}: {io_error}", path.display());
+                        skipped += 1;
+                    } else {
+                        return Err(Error::io_path(path, io_error));
+                    }
+                }
+            }
+        }
+    }
+    Ok((skipped, excluded))
 }
 
 fn archive_name(source: &Path, path: &Path) -> PathBuf {
@@ -201,6 +526,7 @@ mod tests {
                 dereference: false,
                 exclude: &[],
                 exclude_from: &[],
+                allow_partial: false,
             },
         )
         .unwrap();
@@ -239,6 +565,7 @@ mod tests {
                 dereference: false,
                 exclude: &["*.log".into()],
                 exclude_from: &[],
+                allow_partial: false,
             },
         )
         .unwrap();
@@ -249,5 +576,20 @@ mod tests {
             .collect();
         assert!(names.contains(&"keep.txt".into()), "{names:?}");
         assert!(!names.contains(&"skip.log".into()), "{names:?}");
+    }
+
+    #[test]
+    fn snapshot_detects_replaced_or_changed_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("source.txt");
+        fs::write(&file, b"before").unwrap();
+        let snapshot = SourceSnapshot::capture(&file).unwrap();
+        fs::write(&file, b"after with a different length").unwrap();
+        let error = snapshot.verify(&file).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being archived")
+        );
     }
 }

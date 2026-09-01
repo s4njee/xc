@@ -5,10 +5,16 @@ use std::io::{self, Read, Write};
 
 pub fn encoder<W: Write>(writer: W, opts: &Tuning) -> io::Result<XzEncoder<W>> {
     let level = opts.level.clamp(0, 9) as u32;
+    let preset = level
+        | if opts.extreme {
+            liblzma::stream::PRESET_EXTREME
+        } else {
+            0
+        };
     if opts.threads > 1 {
         match MtStreamBuilder::new()
             .threads(opts.threads)
-            .preset(level)
+            .preset(preset)
             .check(Check::Crc64)
             .encoder()
         {
@@ -20,7 +26,7 @@ pub fn encoder<W: Write>(writer: W, opts: &Tuning) -> io::Result<XzEncoder<W>> {
             }
         }
     }
-    Ok(XzEncoder::new(writer, level))
+    Ok(XzEncoder::new(writer, preset))
 }
 
 pub fn decoder<R: Read>(reader: R) -> liblzma::read::XzDecoder<R> {
@@ -40,6 +46,7 @@ mod tests {
                 level: 1,
                 threads: 1,
                 long: None,
+                extreme: false,
             },
         )
         .unwrap();
@@ -56,6 +63,7 @@ mod tests {
                 level: 1,
                 threads: 2,
                 long: None,
+                extreme: false,
             },
         )
         .unwrap();

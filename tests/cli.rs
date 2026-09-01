@@ -179,7 +179,7 @@ fn list_vv_includes_sizes() {
 }
 
 #[test]
-fn one_arg_extracts_to_cwd() {
+fn one_arg_archive_requires_an_explicit_unpack() {
     let dir = tempdir().unwrap();
     seed(dir.path());
     xc().current_dir(dir.path())
@@ -190,11 +190,9 @@ fn one_arg_extracts_to_cwd() {
     xc().current_dir(dir.path())
         .args(["out.tar.zst"])
         .assert()
-        .success();
-    assert_eq!(
-        fs::read(dir.path().join("folder/keep.txt")).unwrap(),
-        b"keep\n"
-    );
+        .failure()
+        .stderr(predicates::str::contains("xc unpack out.tar.zst"));
+    assert!(!dir.path().join("folder").exists());
 }
 
 #[test]

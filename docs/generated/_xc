@@ -1,0 +1,17 @@
+#compdef xc
+# Generated from docs/help-source.toml; do not edit.
+
+_xc() {
+  _arguments '1:job:->job'
+  case $state in
+    job)
+      _describe 'job' \
+        'pack:Pack a folder' \
+        'list:See what is inside' \
+        'check:Check an archive' \
+        'unpack:Restore safely' \
+        '-x:Restore one selected member' 
+      ;;
+  esac
+}
+_xc

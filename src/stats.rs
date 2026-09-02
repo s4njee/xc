@@ -39,7 +39,6 @@ fn cpu_times() -> CpuTimes {
     CpuTimes::default()
 }
 
-
 #[cfg(unix)]
 fn timeval_to_duration(tv: libc::timeval) -> Duration {
     // tv_sec may be i64 on some platforms, tv_usec suseconds_t
@@ -77,12 +76,10 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
-
 #[cfg(not(unix))]
 fn peak_rss_bytes() -> u64 {
     0
 }
-
 
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
@@ -302,7 +299,7 @@ pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, skipped: Option<u3
     match &job.kind {
         Kind::Create { dest, .. } => {
             let size = std::fs::metadata(dest)
-                .map(|metadata| format!("{}", fmt_bytes(metadata.len())))
+                .map(|metadata| fmt_bytes(metadata.len()))
                 .unwrap_or_else(|_| "archive written".to_string());
             format!(
                 "complete: packed {} ({}, {}){}\nnext: xc check {}",

@@ -2562,8 +2562,12 @@ fn finish_session(
     }
 }
 
-fn run_bracket_arm(
-    job: &Job,
+/// Everything a bracket arm needs beyond which job it runs and what to call
+/// it. Both call sites pass identical values for all of these, so they travel
+/// together rather than as eight positional arguments that must be kept in the
+/// same order in two places.
+#[derive(Clone, Copy)]
+struct BracketRun {
     operation: Operation,
     input_bytes: u64,
     want_stats: bool,
@@ -2572,8 +2576,19 @@ fn run_bracket_arm(
     reps_requested: u32,
     time_budget: Option<Duration>,
     sweep_start: Instant,
-    label: &str,
-) -> Result<Vec<Sample>, Error> {
+}
+
+fn run_bracket_arm(job: &Job, run: BracketRun, label: &str) -> Result<Vec<Sample>, Error> {
+    let BracketRun {
+        operation,
+        input_bytes,
+        want_stats,
+        want_phases,
+        warmup_requested,
+        reps_requested,
+        time_budget,
+        sweep_start,
+    } = run;
     let mut samples = Vec::new();
     for index in 0..warmup_requested {
         if crate::archive::was_interrupted()
@@ -2923,22 +2938,21 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     let sweep_start = Instant::now();
     let mut global_interrupted = false;
     let bracketed = !bench.no_bracket;
+    let bracket_run = BracketRun {
+        operation: primary_operation,
+        input_bytes,
+        want_stats,
+        want_phases,
+        warmup_requested,
+        reps_requested,
+        time_budget,
+        sweep_start,
+    };
     let control_config = bracketed.then(|| sweep_results[0].config.label.clone());
     let first_control_samples = if bracketed {
         let control = &sweep_results[0];
         eprintln!("bracket: first control arm {}", control.config.label);
-        let samples = run_bracket_arm(
-            &control.job,
-            primary_operation,
-            input_bytes,
-            want_stats,
-            want_phases,
-            warmup_requested,
-            reps_requested,
-            time_budget,
-            sweep_start,
-            "first",
-        )?;
+        let samples = run_bracket_arm(&control.job, bracket_run, "first")?;
         if crate::archive::was_interrupted() {
             global_interrupted = true;
         }
@@ -3154,18 +3168,7 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
     let last_control_samples = if bracketed && !global_interrupted {
         let control = &sweep_results[0];
         eprintln!("bracket: last control arm {}", control.config.label);
-        let samples = run_bracket_arm(
-            &control.job,
-            primary_operation,
-            input_bytes,
-            want_stats,
-            want_phases,
-            warmup_requested,
-            reps_requested,
-            time_budget,
-            sweep_start,
-            "last",
-        )?;
+        let samples = run_bracket_arm(&control.job, bracket_run, "last")?;
         if crate::archive::was_interrupted() {
             global_interrupted = true;
         }

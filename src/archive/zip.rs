@@ -136,9 +136,13 @@ fn write_entries<W: Write + Seek>(
     let mut dropped = 0;
     let mut tracker = crate::links::HardLinkTracker::new();
     for entry in entries {
-        let size = fs::symlink_metadata(&entry.src)
-            .ok()
-            .map(|metadata| metadata.is_file().then_some(metadata.len()).unwrap_or(0));
+        let size = fs::symlink_metadata(&entry.src).ok().map(|metadata| {
+            if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            }
+        });
         progress.log_entry(job, entry.name.display(), size);
         progress.set_message(entry.name.display());
         match write_entry(writer, job, entry, &mut tracker, progress) {
@@ -248,20 +252,21 @@ fn write_entry<W: Write + Seek>(
     }
     // Regular file, or a symlink being dereferenced. ZIP has no hard-link
     // representation, so subsequent hard links are governed by `--links`.
-    if !job.dereference && crate::links::link_count(&meta) > 1 {
-        if let Some(_first) = tracker.remember(&meta, &entry.name) {
-            match crate::links::decide(
-                job.links,
-                crate::links::NativeLinks::ZIP,
-                crate::links::LinkKind::HardLink,
-            ) {
-                crate::links::LinkAction::Skip => return Ok(EntryResult::Skipped),
-                crate::links::LinkAction::Fail(message) => {
-                    return Err(Error::usage(format!("{}: {message}", entry.src.display())));
-                }
-                // Dereference: fall through and store the content again.
-                crate::links::LinkAction::Dereference | crate::links::LinkAction::Native => {}
+    if !job.dereference
+        && crate::links::link_count(&meta) > 1
+        && let Some(_first) = tracker.remember(&meta, &entry.name)
+    {
+        match crate::links::decide(
+            job.links,
+            crate::links::NativeLinks::ZIP,
+            crate::links::LinkKind::HardLink,
+        ) {
+            crate::links::LinkAction::Skip => return Ok(EntryResult::Skipped),
+            crate::links::LinkAction::Fail(message) => {
+                return Err(Error::usage(format!("{}: {message}", entry.src.display())));
             }
+            // Dereference: fall through and store the content again.
+            crate::links::LinkAction::Dereference | crate::links::LinkAction::Native => {}
         }
     }
     if !meta.is_file() && !meta.file_type().is_symlink() {

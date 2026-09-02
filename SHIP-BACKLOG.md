@@ -99,7 +99,7 @@ Other baseline facts:
 
 ## E7b — Buildable and distributable
 
-### S13 — Commit the tree that actually builds `xc` · P0 · S · Partly done (2026-09-01)
+### S13 — Commit the tree that actually builds `xc` · P0 · S · Done (2026-09-02, CI unproven)
 
 **As a** new contributor or packager
 **I want** `git clone && cargo build` to produce the `xc` that exists today
@@ -132,9 +132,11 @@ Acceptance:
 - ~~`.gitignore` covers `corpora/`~~ done
 - ~~The remaining source files are committed, so `HEAD` builds the `xc` this
   backlog describes~~ done — 38/38 tracked, clean clone builds
-- **CI builds from a scratch clone**, not an incremental working tree, so a
-  future manifest/vendor split cannot ship silently — still open, and the only
-  thing keeping this story alive. There is no CI at all yet
+- ~~**CI builds from a scratch clone**, not an incremental working tree, so a
+  future manifest/vendor split cannot ship silently~~ done under S10:
+  `.github/workflows/ci.yml` builds and tests from an `actions/checkout` clone
+  on Linux and macOS. Written and locally verified, but never executed — this
+  repository has no remote, so the first push is the first real run.
 
 ### S14 — Keep the `lzma-rust2` fork minimal · P3 · S · Settled (2026-09-01)
 
@@ -1455,7 +1457,7 @@ Acceptance:
 - Not-found errors name the path the user actually typed
 - Exit codes stay as they are (3 = I/O, 4 = format/limit); only messages change
 
-### S10 — Get the tree to zero warnings and green tests · P2 · M
+### S10 — Get the tree to zero warnings and green tests · P2 · M · Done (2026-09-02)
 
 **As a** contributor
 **I want** a clean build and a passing suite
@@ -1543,13 +1545,38 @@ Acceptance:
 
 Acceptance:
 
-- `cargo test` is green — **the sparse flake is fixed** (see above); the one
-  remaining failure is `readme_documents_e0_shorthand_reference`, which is a
-  decision about the README, not a defect
-- `cargo build` and `cargo clippy --all-targets` are warning-free — still open:
-  34 build warnings, **25 of them in `src/external.rs`**, which has zero
-  references outside itself, plus 62 clippy warnings
-- CI fails on new warnings (`-D warnings`) so the tree stays clean
+- ~~`cargo test` is green~~ done. The sparse flake was a real bug in
+  `is_sparse` (see above). `readme_documents_e0_shorthand_reference` asserted a
+  README layout that no longer exists — 32 of its 37 exact-prose needles
+  matched nothing — so it was rewritten to pin the *obligations* (which
+  sections exist, which documents are linked, which commitments are stated)
+  rather than heading depth and wording, and it now matches against
+  whitespace-collapsed prose because the README is hard-wrapped. Four things it
+  asked for were genuinely absent rather than reworded, and were added to the
+  README: links to the tar migration map and the usability study, the
+  no-telemetry statement, and an explicit stdout/stderr contract.
+- ~~`cargo build` and `cargo clippy --all-targets` are warning-free~~ done:
+  **34 → 0 and 62 → 0.** `src/external.rs` accounted for most of both and was
+  deleted — not merely for being dead, but because its `tar -cf -` builder
+  carries none of the like-for-like rules, so wiring it up would reproduce
+  comparison errors this backlog has already retracted. The rest were looked at
+  individually rather than allowed; two turned out to be items only
+  `tests/profile.rs` uses, through its `#[path]` include, and are kept with an
+  allow that says so. `clippy::never_loop` in `volume::preflight` was an
+  *error*, not a warning — deny-by-default — so `cargo clippy` had been failing
+  outright, not merely complaining.
+- ~~CI fails on new warnings (`-D warnings`)~~ **written, not yet proven.**
+  `.github/workflows/ci.yml` runs `cargo fmt --check`, a `-D warnings` build
+  and clippy, the full test suite on Linux and macOS, and a
+  `git diff --exit-code -- docs/generated` so the checked-in man page and
+  completions cannot drift from `docs/help-source.toml`. Every step was run
+  locally and passes. **This repository has no remote**, so the workflow has
+  never actually executed on GitHub — the first push will be its first real
+  run. This also closes S13's remaining item: `actions/checkout` is a scratch
+  clone, so the manifest/vendor hazard cannot return unnoticed.
+
+The tree was also not `rustfmt`-clean — 19 sites, most of them drift from this
+session's own commits. `cargo fmt` now passes, and CI enforces it.
 
 ### S11 — Tune the release profile · P3 · S
 

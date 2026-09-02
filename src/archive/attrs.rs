@@ -170,10 +170,10 @@ where
             if let Ok(text) = ext.value() {
                 attrs.acl_default = Some(text.to_string());
             }
-        } else if key == SCHILY_ACL_ACE {
-            if let Ok(text) = ext.value() {
-                attrs.acl_nfs4 = Some(text.to_string());
-            }
+        } else if key == SCHILY_ACL_ACE
+            && let Ok(text) = ext.value()
+        {
+            attrs.acl_nfs4 = Some(text.to_string());
         }
     }
     attrs
@@ -464,7 +464,7 @@ const ACL_UNDEFINED_ID: u32 = 0xFFFF_FFFF;
 
 #[cfg(any(target_os = "linux", test))]
 fn posix_acl_from_xattr(bytes: &[u8]) -> Result<String, String> {
-    if bytes.len() < 4 || (bytes.len() - 4) % 8 != 0 {
+    if bytes.len() < 4 || !(bytes.len() - 4).is_multiple_of(8) {
         return Err("malformed POSIX ACL xattr".into());
     }
     let version = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -700,12 +700,13 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

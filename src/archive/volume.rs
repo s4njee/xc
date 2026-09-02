@@ -69,15 +69,16 @@ pub fn split(path: &Path, size: u64) -> Result<(), Error> {
 /// Reject existing numbered parts before a create starts. Parts are never
 /// silently replaced, including when the base archive uses --force.
 pub fn preflight(path: &Path) -> Result<(), Error> {
-    if let Some((base, _)) = numbered_base(path) {
-        if base != path && path.exists() {
-            return Err(Error::usage(format!(
-                "volume part '{}' already exists",
-                path.display()
-            )));
-        }
+    if let Some((base, _)) = numbered_base(path)
+        && base != path
+        && path.exists()
+    {
+        return Err(Error::usage(format!(
+            "volume part '{}' already exists",
+            path.display()
+        )));
     }
-    for part in discover_part_paths(path)? {
+    if let Some(part) = discover_part_paths(path)?.into_iter().next() {
         return Err(Error::usage(format!(
             "volume part '{}' already exists",
             part.display()

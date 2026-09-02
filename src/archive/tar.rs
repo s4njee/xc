@@ -456,7 +456,7 @@ fn write_tar_streaming<W: Write>(
                     logical += meta.len();
                 }
             }
-            let size = meta.is_file().then_some(meta.len()).unwrap_or(0);
+            let size = if meta.is_file() { meta.len() } else { 0 };
             progress.log_entry(job, entry.name.display(), Some(size));
             progress.set_message(entry.name.display());
             match append_entry(
@@ -579,7 +579,12 @@ fn append_entry<W: Write>(
         let mut file = match source {
             Some(file) => file,
             // The walk saw a regular file but this is not one any more.
-            None => return Err(Error::io_path(&entry.src, io::Error::other("source changed while it was being archived"))),
+            None => {
+                return Err(Error::io_path(
+                    &entry.src,
+                    io::Error::other("source changed while it was being archived"),
+                ));
+            }
         };
         // Most trees contain no sparse files at all, and `fstat` already
         // proves it for each one. Skipping the probe also skips the rewind it

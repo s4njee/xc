@@ -333,8 +333,23 @@ mod tests {
     #[test]
     fn reserved_device_names_are_rejected_in_any_case_or_position() {
         for name in [
-            "CON", "con", "Con", "PRN", "AUX", "NUL", "CLOCK$", "clock$", "COM1", "com9", "LPT1",
-            "lpt9", "con.txt", "COM1.tar.gz", "nul.", "con ", "aux. .",
+            "CON",
+            "con",
+            "Con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "CLOCK$",
+            "clock$",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "con.txt",
+            "COM1.tar.gz",
+            "nul.",
+            "con ",
+            "aux. .",
         ] {
             assert!(
                 is_reserved_device_name(name),

@@ -624,7 +624,10 @@ mod tests {
             data_blocks: Vec::new(),
             on_disk_size: 0,
         };
-        assert!(all_hole.is_sparse(), "an entirely unallocated file is sparse");
+        assert!(
+            all_hole.is_sparse(),
+            "an entirely unallocated file is sparse"
+        );
 
         let dense = SparseMap {
             logical_size: 8 * 1024 * 1024,

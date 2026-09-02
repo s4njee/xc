@@ -243,19 +243,19 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             });
             continue;
         }
-        let written = match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref(), &mut copy_buf)
-        {
-            Ok(written) => written,
-            Err(e) => {
-                if job.in_place {
-                    eprintln!("xc: {}: {e}", rel.display());
-                    skipped += 1;
-                    continue;
-                } else {
-                    return Err(Error::io_path(&out, e));
+        let written =
+            match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref(), &mut copy_buf) {
+                Ok(written) => written,
+                Err(e) => {
+                    if job.in_place {
+                        eprintln!("xc: {}: {e}", rel.display());
+                        skipped += 1;
+                        continue;
+                    } else {
+                        return Err(Error::io_path(&out, e));
+                    }
                 }
-            }
-        };
+            };
         if incoming == IncomingKind::Directory {
             directories.push(DirectoryMetadata {
                 path: target.final_root().join(&rel),
@@ -293,8 +293,7 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
     // The member set is only complete now, so exact `--member` requests are
     // confirmed here — still before commit, so a missing member discards the
     // staged tree rather than leaving a partial restore.
-    job.selection
-        .validate_exact_requests(validator.members())?;
+    job.selection.validate_exact_requests(validator.members())?;
     if !job.in_place {
         target.commit()?;
     }
@@ -367,17 +366,17 @@ pub(crate) fn restore_metadata_on(
     is_symlink: bool,
 ) -> Result<bool, Error> {
     #[cfg(unix)]
-    if policy.mode && !is_symlink {
-        if let Some(mode) = metadata.mode {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = fs::Permissions::from_mode(mode & 0o7777);
-            match file {
-                Some(file) => file
-                    .set_permissions(permissions)
-                    .map_err(|e| Error::io_path(path, e))?,
-                None => fs::set_permissions(path, permissions)
-                    .map_err(|e| Error::io_path(path, e))?,
-            }
+    if policy.mode
+        && !is_symlink
+        && let Some(mode) = metadata.mode
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(mode & 0o7777);
+        match file {
+            Some(file) => file
+                .set_permissions(permissions)
+                .map_err(|e| Error::io_path(path, e))?,
+            None => fs::set_permissions(path, permissions).map_err(|e| Error::io_path(path, e))?,
         }
     }
     #[cfg(not(unix))]
@@ -389,14 +388,14 @@ pub(crate) fn restore_metadata_on(
     // Extended attributes are set before the times: they move ctime, not
     // mtime, but keeping mtime last preserves the original ordering exactly.
     let dropped = super::attrs::apply(path, &metadata.extended, policy, strict)?;
-    if policy.times {
-        if let Some(modified) = metadata.modified {
-            match file {
-                Some(file) if !is_symlink => file
-                    .set_times(fs::FileTimes::new().set_modified(modified))
-                    .map_err(|e| Error::io_path(path, e))?,
-                _ => set_mtime(path, modified, is_symlink)?,
-            }
+    if policy.times
+        && let Some(modified) = metadata.modified
+    {
+        match file {
+            Some(file) if !is_symlink => file
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .map_err(|e| Error::io_path(path, e))?,
+            _ => set_mtime(path, modified, is_symlink)?,
         }
     }
     Ok(dropped)
@@ -1199,9 +1198,9 @@ impl TreeTarget {
             // where the walk is a live safety check against paths that changed
             // underneath us, so there it runs in full for every member.
             let out = if self.transaction.is_some() {
-                let leaf = rel.file_name().ok_or_else(|| {
-                    Error::unsafe_path(rel, "member has no final path component")
-                })?;
+                let leaf = rel
+                    .file_name()
+                    .ok_or_else(|| Error::unsafe_path(rel, "member has no final path component"))?;
                 let parent_rel = rel.parent().unwrap_or(Path::new(""));
                 self.stage_parents
                     .resolve(&self.write_root, parent_rel)?
@@ -1309,9 +1308,10 @@ impl TreeTransaction {
         stage: &mut DirStack,
     ) -> Result<(), Error> {
         let parent_rel = entry.rel.parent().unwrap_or(Path::new(""));
-        let leaf = entry.rel.file_name().ok_or_else(|| {
-            Error::unsafe_path(&entry.rel, "member has no final path component")
-        })?;
+        let leaf = entry
+            .rel
+            .file_name()
+            .ok_or_else(|| Error::unsafe_path(&entry.rel, "member has no final path component"))?;
         if entry.action == ConflictAction::Replace {
             let final_path = self.final_root.join(&entry.rel);
             backup_existing(
@@ -1352,11 +1352,7 @@ impl TreeTransaction {
     }
 
     #[cfg(not(unix))]
-    fn commit_leaf(
-        &self,
-        entry: &StagedEntry,
-        journal: &mut CommitJournal,
-    ) -> Result<(), Error> {
+    fn commit_leaf(&self, entry: &StagedEntry, journal: &mut CommitJournal) -> Result<(), Error> {
         let final_path = self.final_root.join(&entry.rel);
         ensure_directory_relative(
             &self.final_root,
@@ -1618,8 +1614,9 @@ impl DirStack {
                     Err(err) => return Err(Error::io_path(self.assemble(name), err)),
                 }
             }
-            let child = open_child_directory_no_follow(self.dirs.last().unwrap_or(&self.root), name)
-                .map_err(|e| Error::io_path(self.assemble(name), e))?;
+            let child =
+                open_child_directory_no_follow(self.dirs.last().unwrap_or(&self.root), name)
+                    .map_err(|e| Error::io_path(self.assemble(name), e))?;
             self.dirs.push(child);
             self.names.push(name.to_os_string());
         }
@@ -1647,15 +1644,7 @@ fn link_staged_leaf(stage_fd: RawFd, dest_fd: RawFd, leaf: &OsStr) -> io::Result
     let name = c_name(leaf)?;
     // SAFETY: both descriptors are open directories owned by the caller's
     // stacks, and `name` is NUL-terminated and alive across both calls.
-    let rc = unsafe {
-        libc::linkat(
-            stage_fd,
-            name.as_ptr(),
-            dest_fd,
-            name.as_ptr(),
-            0,
-        )
-    };
+    let rc = unsafe { libc::linkat(stage_fd, name.as_ptr(), dest_fd, name.as_ptr(), 0) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }

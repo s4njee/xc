@@ -1071,7 +1071,7 @@ fn chunk_archive(
         let object = store_root
             .join(STORE_OBJECTS_DIR)
             .join(object_filename(&chunk.object_id)?);
-        if object.exists() || store_pack_contains(&store_root, &object_filename(&chunk.object_id)?)?
+        if object.exists() || store_pack_contains(store_root, &object_filename(&chunk.object_id)?)?
         {
             validate_store_chunk(store_root, &chunk, key)?;
         } else {
@@ -2218,11 +2218,11 @@ fn lock_owner_alive(path: &Path) -> Result<Option<bool>, Error> {
         if result == 0 {
             return Ok(Some(true));
         }
-        return match io::Error::last_os_error().raw_os_error() {
+        match io::Error::last_os_error().raw_os_error() {
             Some(code) if code == libc::ESRCH => Ok(Some(false)),
             Some(code) if code == libc::EPERM => Ok(Some(true)),
             _ => Ok(None),
-        };
+        }
     }
 
     #[cfg(not(unix))]
@@ -2423,7 +2423,7 @@ fn restore_chain(
     let mut final_outcome = archive::Outcome::Success;
     for (index, (_, descriptor)) in chain.iter().rev().enumerate() {
         let archive_path = &archives[chain.len() - 1 - index];
-        let job = make_extract_job(&archive_path, Some(destination), false, index > 0)?;
+        let job = make_extract_job(archive_path, Some(destination), false, index > 0)?;
         let outcome = archive::extract(&job)?;
         if !matches!(outcome, archive::Outcome::Success) {
             return Ok(outcome);
@@ -2670,23 +2670,21 @@ impl SnapshotCapture {
             match NativeApfsSnapshot::acquire(sources) {
                 Ok(native) => {
                     let capture_sources = native.sources.clone();
-                    return Ok(Self {
+                    Ok(Self {
                         sources: capture_sources,
                         description: native.description.clone(),
                         _native: Some(native),
-                    });
+                    })
                 }
-                Err(error) if mode == SnapshotMode::Auto => {
-                    return Ok(Self {
-                        sources: sources.to_vec(),
-                        description: format!(
-                            "live-filesystem; APFS snapshot unavailable: {}",
-                            bounded_error(&error)
-                        ),
-                        _native: None,
-                    });
-                }
-                Err(error) => return Err(error),
+                Err(error) if mode == SnapshotMode::Auto => Ok(Self {
+                    sources: sources.to_vec(),
+                    description: format!(
+                        "live-filesystem; APFS snapshot unavailable: {}",
+                        bounded_error(&error)
+                    ),
+                    _native: None,
+                }),
+                Err(error) => Err(error),
             }
         }
 
@@ -3023,7 +3021,7 @@ fn create_incremental(
         .collect();
     let changed: Vec<_> = current
         .iter()
-        .filter(|record| previous.get(record.path.as_str()) != Some(&record))
+        .filter(|record| previous.get(record.path.as_str()) != Some(record))
         .collect();
     let deleted: Vec<_> = parent
         .files
@@ -3144,14 +3142,12 @@ fn create_incremental(
                         .unwrap_or_else(|| source.display().to_string()),
                 })
                 .collect(),
-            format: format!(
-                "{}",
-                Format {
-                    container: cli.format.format().0,
-                    codec: cli.format.format().1
-                }
-                .describe()
-            ),
+            format: Format {
+                container: cli.format.format().0,
+                codec: cli.format.format().1,
+            }
+            .describe()
+            .to_string(),
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             archive: archive_name,
             archive_sha256,

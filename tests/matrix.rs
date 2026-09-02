@@ -106,7 +106,14 @@ fn xz_accepts_an_explicit_thread_count_but_gzip_and_bzip2_do_not() {
     seed_folder(dir.path());
     xc().current_dir(dir.path())
         .args([
-            "pack", "folder", "packed.tar.xz", "--format", "tar.xz", "--level", "1", "--threads",
+            "pack",
+            "folder",
+            "packed.tar.xz",
+            "--format",
+            "tar.xz",
+            "--level",
+            "1",
+            "--threads",
             "4",
         ])
         .assert()
@@ -115,7 +122,15 @@ fn xz_accepts_an_explicit_thread_count_but_gzip_and_bzip2_do_not() {
     for (archive, format) in [("g.tar.gz", "tar.gz"), ("b.tar.bz2", "tar.bz2")] {
         xc().current_dir(dir.path())
             .args([
-                "pack", "folder", archive, "--format", format, "--level", "1", "--threads", "4",
+                "pack",
+                "folder",
+                archive,
+                "--format",
+                format,
+                "--level",
+                "1",
+                "--threads",
+                "4",
             ])
             .assert()
             .failure()

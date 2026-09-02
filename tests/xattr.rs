@@ -142,7 +142,13 @@ fn zip_strict_metadata_fails_closed() {
     set_test_xattr(&file, b"keep-me");
 
     xc().current_dir(dir.path())
-        .args(["--xattrs", "--zip", "--strict-metadata", "source", "archive.zip"])
+        .args([
+            "--xattrs",
+            "--zip",
+            "--strict-metadata",
+            "source",
+            "archive.zip",
+        ])
         .assert()
         .code(1)
         .stderr(contains("strict-metadata"));

@@ -19,10 +19,11 @@ use std::fmt;
 pub const PROFILE_SCHEMA_VERSION: &str = "xc.profile.v1";
 
 /// Stable user-facing profile names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Fast,
+    #[default]
     Balanced,
     Small,
     Portable,
@@ -225,12 +226,6 @@ pub struct ResolveRequest<'a> {
     /// Zero means the caller requested automatic worker selection. It remains
     /// zero in the result so the profile contract stays machine-independent.
     pub threads: Option<u32>,
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 /// Why a resolved value differs from a profile's base defaults.

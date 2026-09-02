@@ -58,7 +58,10 @@ fn readme_is_a_complete_reference() {
     // and paths survive collapsing unchanged.
     let readme = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let require = |needle: &str, why: &str| {
-        assert!(readme.contains(needle), "README.md is missing {why}: {needle}");
+        assert!(
+            readme.contains(needle),
+            "README.md is missing {why}: {needle}"
+        );
     };
 
     // Man-page skeleton. A reader should be able to find each of these.
@@ -104,7 +107,10 @@ fn readme_is_a_complete_reference() {
     // comes from. Filenames rather than full paths: the README lists them in a
     // table under a single `docs/generated/` heading rather than repeating the
     // directory on every row, which is the more readable form.
-    require("docs/help-source.toml", "the source the artifacts are built from");
+    require(
+        "docs/help-source.toml",
+        "the source the artifacts are built from",
+    );
     require("docs/generated/", "the generated artifact directory");
     for artifact in ["xc.1", "xc.bash", "xc.fish", "_xc"] {
         require(artifact, "a generated artifact");

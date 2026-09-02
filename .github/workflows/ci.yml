@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, muse]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      # A plain checkout is already a scratch clone rather than an incremental
+      # working tree, which is the point: S13's hazard was a manifest that
+      # patched a vendored crate the repository did not carry, and it only ever
+      # showed up in a clone. Building here is what keeps that from returning
+      # unnoticed.
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      # -D warnings on both: the tree reached zero warnings under S10, and the
+      # only way it stays there is if a new one fails the build.
+      - name: Build
+        run: cargo build --release --all-targets
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release --no-fail-fast
+
+      # The generated man page and completions are checked in, and
+      # `docs_generation` asserts they match `docs/help-source.toml`. Building
+      # from a clone is what proves the checked-in copies are current.
+      - name: Generated docs are current
+        run: git diff --exit-code -- docs/generated

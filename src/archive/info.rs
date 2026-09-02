@@ -385,7 +385,7 @@ fn collect_zip(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Error> 
         let mtime = entry
             .last_modified()
             .and_then(|time| time::OffsetDateTime::try_from(time).ok())
-            .and_then(|time| time.unix_timestamp().try_into().ok());
+            .map(|time| time.unix_timestamp());
         members.push(ListMember {
             name: path.display().to_string(),
             member_type: if is_dir {

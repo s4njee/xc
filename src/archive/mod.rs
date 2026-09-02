@@ -654,7 +654,7 @@ fn create_raw_stdout(
         } else if meta.is_file() {
             counts.files = 1;
         }
-        *slot = Some((meta.is_file().then_some(meta.len()).unwrap_or(0), counts));
+        *slot = Some((if meta.is_file() { meta.len() } else { 0 }, counts));
     }
     let attrs = if job.store_xattrs {
         attrs::collect(src, job.dereference)?

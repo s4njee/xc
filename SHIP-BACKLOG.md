@@ -27,10 +27,10 @@ JSON/XML files, 3.1 GiB, ~8 KB average).
 | **Pack** 1 GiB bulk, level 3, `-T0` | 1.44s / 0.66 user / **1.22 sys** | 0.50s / 0.67 user / **0.66 sys** | **2.9× slower** |
 | **Pack** 1 GiB bulk, default `balanced` (L11) | 1.89s, **377 MB** peak RSS | — (not level-matched) | see note |
 | **Pack** 391,845 files, level 3, `-T0` | **152.4s** / 8.1 user / 100.0 sys, 131,952,369 B | 308.5s / 15.9 user / 244.0 sys, 131,822,980 B | **2.0× faster**, same size |
-| **Unpack** 1 GiB bulk | 2.25s (1.89 sys) | 1.10s (1.31 sys) | **2.0× slower** |
+| **Unpack** 1 GiB bulk | ~~2.25s~~ **0.98s** (S1) | 0.95s | **parity** |
 | **Unpack** 5,008 small files (synthetic) | 3.25s (3.07 sys) | 0.76s (0.67 sys) | 4.3× slower |
 | **Unpack** 391,845 files | **372.4s** / 12.3 user / 313.9 sys | 245.1s / 13.3 user / 213.2 sys | **1.5× slower** |
-| List/check/unpack a 9 GiB tree | **fails, exit 4** | works | — |
+| List/check/info/unpack a 9 GiB tree | ~~fails, exit 4~~ **works** (S1) | works | — |
 
 Read this table carefully, because it does not say "xc is slow":
 
@@ -191,43 +191,64 @@ Standing maintenance, not a milestone:
 
 ## E8 — Archives xc can actually read back
 
-### S1 — Remove the 8 GiB decode ceiling · P0 · L
+### S1 — Remove the 8 GiB decode ceiling · P0 · L · Done (2026-09-01)
 
 **As a** user who packed a large tree with `xc`
 **I want** `xc` to list, check, and unpack the archive it just wrote
 **so that** the tool is not a one-way door.
 
-`extract_tar`, `test_tar`, and `list_tar` (`src/archive/extract.rs:116`, `:640`,
-`:1488`) each decode the whole archive into a `tempfile`, then read that spool
-twice — once for `validate_tar`, once for the real pass. `copy_bounded`
-(`src/archive/extract.rs:604`) aborts when the decoded tar exceeds
-`MAX_TAR_VALIDATION_SPOOL` = 8 GiB.
+`extract_tar`, `test_tar`, `list_tar` and both `info` paths each decoded the
+whole archive into a `tempfile`, then read that spool twice — once to validate,
+once for real — and `copy_bounded` aborted past `MAX_TAR_VALIDATION_SPOOL`
+= 8 GiB. `xc` could write archives it then refused to read.
 
-Observed today:
+**Fixed by collapsing the two passes into one.** Every A3 rule (name
+normalization, member/path-byte limits, duplicate and portable-collision
+detection, link-escape checks) is *incremental*, so `MemberValidator` applies
+them member by member during the single decode pass. The safety property is
+unchanged because A2 already supplies it: a staged restore writes into a
+temporary tree that is discarded whole when a later member is rejected, so the
+destination is never touched by a bad archive. `--member` requests are
+confirmed at end of stream, still before commit.
 
-```
-$ xc pack big9 big9.tar.zst -q --level 3     # 9 GiB tree -> 884 KB archive, OK
-$ xc list big9.tar.zst
-xc: decoded tar exceeds the 8 GiB validation-spool limit    # exit 4
-$ xc check big9.tar.zst                                     # exit 4
-$ xc unpack big9.tar.zst --output u9                        # exit 4
-$ zstd -dc big9.tar.zst | tar tf -                           # works fine
-```
+`--here` is the exception — it writes straight into the destination, so it
+still validates the archive first, by re-decoding from the path rather than
+spooling. In-place from stdin cannot be re-read and is now refused with a
+pointer at the staged restore, instead of silently reinstating a bounded spool.
 
-`xc` writes archives it cannot read. With S13, one of the two P0 defects.
+Result on a 9 GiB tree (884 KB archive) that previously failed all four
+commands with exit 4:
+
+| command | before | after |
+| --- | --- | --- |
+| `list` | exit 4 | works |
+| `check` | exit 4 | works |
+| `info` | exit 4 | works |
+| `unpack` | exit 4 | works, round-trip identical |
+
+Peak RSS restoring it is **11.5 MB** — O(1) in archive size.
+
+Removing the spool also removed a full write and two reads of every decoded
+byte, so bulk restore got faster as a side effect:
+
+| | before | after | system tools |
+| --- | --- | --- | --- |
+| Unpack 1 GiB bulk | 2.25s | **0.98s** | 0.95s |
+
+That is parity with `zstd -dc \| tar x`, from 2.0× slower.
 
 Acceptance:
 
-- `list`, `check`, and `unpack` succeed on archives of arbitrary decoded size,
-  bounded by destination space rather than by temp space
-- `list` never spools archive *data* — it is a metadata-only streaming pass and
-  its temp-space use is O(1) in archive size
-- The A3 "validate before materializing" guarantee is preserved by validating
-  into the staging tree (which A2 already discards atomically on failure)
-  rather than by pre-spooling the decoded stream
-- Any remaining resource ceiling is a documented, configurable A5 limit with a
-  message naming the limit and the flag to raise it — never a silent hard cap
-- Regression test packs and then round-trips a tree that decodes to > 8 GiB
+- ~~`list`, `check`, `unpack` succeed at arbitrary decoded size~~ done, plus `info`
+- ~~`list` never spools archive data; temp use O(1)~~ done — 11.5 MB peak
+- ~~A3 preserved via the staging tree rather than a pre-spool~~ done;
+  `zip_slip_dotdot_fails_closed` and
+  `in_place_still_validates_the_full_member_plan_before_writing` still pass
+  unmodified, and both assert an earlier good member is *not* materialized
+- ~~No silent hard cap~~ done — the constant is deleted, not raised
+- ~~Regression test round-trips a tree decoding past 8 GiB~~ done —
+  `decodes_larger_than_the_old_eight_gib_ceiling`, `#[ignore]`d because it
+  writes ~18 GiB; passes in 55s
 
 ### S2 — Stop spooling every source file during pack · P1 · L
 
@@ -535,8 +556,8 @@ Acceptance:
 1. **S13 is closed.** `HEAD` builds, but it is an older `xc`: 16 source files,
    the vendored fork, and every recent feature live only in one working tree.
    Nothing else on this list is real until the code is in git.
-2. **S1 is closed.** Until then `xc` produces archives it cannot read, which no
-   amount of polish compensates for.
+2. ~~**S1 is closed.**~~ Done 2026-09-01 — `xc` can read the archives it
+   writes, at any size.
 3. **S2–S4 are closed** and the baseline table is re-measured against both
    corpora: bulk pack within 20% of `tar | zstd`, unpack on `corpora/split`
    within 15%, and the existing 2.0× metadata-heavy pack win preserved or

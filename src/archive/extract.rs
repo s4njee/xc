@@ -7,7 +7,7 @@ use crate::plan::{ConflictPolicy, Job, Kind, MetadataPolicy};
 use crate::selection::Decision;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::TempDir;
@@ -113,20 +113,28 @@ fn chdir(job: &Job) -> Result<(), Error> {
     Ok(())
 }
 
+/// Restore a tar archive in a single streaming pass.
+///
+/// A3 requires that nothing is materialized in the destination before the
+/// archive is known to be safe. A staged restore gets that from A2: every
+/// member is written into a temporary tree that is discarded whole if a later
+/// member is rejected, so the destination is never touched by a bad archive.
+/// Validation therefore runs inline, member by member, and no spooled copy of
+/// the decoded tar is needed — which is what lets archives of any size be
+/// restored, bounded by destination space rather than temporary space.
+///
+/// `--here` is the exception: it writes straight into the destination, where a
+/// late rejection cannot be undone, so it validates the whole archive first.
+/// That pass re-decodes the archive instead of spooling it.
 fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome, Error> {
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
 
-    // Tar is forward-only once decoded. Spool to a bounded temporary file so
-    // a complete metadata pass can reject a late malicious member before any
-    // restore member is materialized.
-    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
-    copy_bounded(reader, &mut spool)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let members = validate_tar(&mut spool, target.final_root())?;
-    job.selection.validate_exact_requests(&members)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
+    if job.in_place {
+        prevalidate_before_in_place(job, target.final_root())?;
+    }
 
-    let mut archive = ::tar::Archive::new(spool);
+    let mut validator = MemberValidator::new();
+    let mut archive = ::tar::Archive::new(reader);
     // Metadata is applied by `restore_metadata` so xattrs/ACLs follow the
     // same policy engine as ZIP/7z and security labels are not restored
     // implicitly by the tar crate.
@@ -154,6 +162,7 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             None => raw_path,
         };
         let normalized = sanitize::normalize_member(&member_rel)?;
+        validator.accept(&entry, target.final_root(), &normalized)?;
         if job.selection.decision(&normalized) != Decision::Include {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
@@ -245,6 +254,11 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             skipped += 1;
         }
     }
+    // The member set is only complete now, so exact `--member` requests are
+    // confirmed here — still before commit, so a missing member discards the
+    // staged tree rather than leaving a partial restore.
+    job.selection
+        .validate_exact_requests(validator.members())?;
     if !job.in_place {
         target.commit()?;
     }
@@ -599,23 +613,91 @@ fn materialize_tar_entry<R: Read>(
     Ok(())
 }
 
-const MAX_TAR_VALIDATION_SPOOL: u64 = 8 * 1024 * 1024 * 1024;
-
-pub(crate) fn copy_bounded<R: Read, W: Write>(mut reader: R, mut writer: W) -> Result<(), Error> {
-    let mut limited = reader.by_ref().take(MAX_TAR_VALIDATION_SPOOL + 1);
-    let copied = io::copy(&mut limited, &mut writer)?;
-    if copied > MAX_TAR_VALIDATION_SPOOL {
-        return Err(Error::corrupt(format!(
-            "decoded tar exceeds the {} GiB validation-spool limit",
-            MAX_TAR_VALIDATION_SPOOL / (1024 * 1024 * 1024)
-        )));
-    }
-    Ok(())
+/// The per-member safety rules (A3), applied incrementally.
+///
+/// These used to run as a whole-archive pre-scan over a spooled copy of the
+/// decoded tar, which capped every read operation at the spool limit. Every
+/// rule here is incremental, so folding it into the single decode pass gives
+/// the same verdict without the spool: a violating member is rejected when it
+/// is reached, before anything it would have written is committed.
+pub(crate) struct MemberValidator {
+    plan: sanitize::MemberPlan,
+    members: HashSet<PathBuf>,
 }
 
+impl MemberValidator {
+    pub(crate) fn new() -> Self {
+        Self {
+            plan: sanitize::MemberPlan::new(),
+            members: HashSet::new(),
+        }
+    }
+
+    /// Validate one member by its normalized, pre-strip name. Called for every
+    /// member, including ones selection will skip, so duplicate and collision
+    /// detection see the whole archive exactly as the pre-scan did.
+    pub(crate) fn accept<R: Read>(
+        &mut self,
+        entry: &::tar::Entry<'_, R>,
+        root: &Path,
+        rel: &Path,
+    ) -> Result<(), Error> {
+        self.plan.add(rel)?;
+        check_link_target(entry, root, rel)?;
+        self.members.insert(rel.to_path_buf());
+        Ok(())
+    }
+
+    /// Members seen so far. Complete only once the stream is exhausted, which
+    /// is why `--member` requests are confirmed at end of stream.
+    pub(crate) fn members(&self) -> &HashSet<PathBuf> {
+        &self.members
+    }
+}
+
+/// Validate an entire archive before an in-place restore writes anything.
+///
+/// `--here` has no staging tree to discard, so A3 needs the whole member list
+/// checked up front. The archive is re-decoded from its path rather than
+/// spooled, so this costs a second decode but no temporary space and imposes
+/// no size ceiling.
+///
+/// Reading from stdin is the one case that cannot be re-decoded. Rather than
+/// silently reintroducing a bounded spool, that combination is refused with a
+/// pointer at the staged restore, which has no such limit.
+fn prevalidate_before_in_place(job: &Job, root: &Path) -> Result<(), Error> {
+    let Kind::Extract { archive, .. } = &job.kind else {
+        return Ok(());
+    };
+    if archive == Path::new("-") {
+        return Err(Error::usage(
+            "restoring in place from stdin cannot validate the archive before writing; \
+             restore into a directory instead (drop --here), or save the archive to a file first",
+        ));
+    }
+    let hint = Some(Format {
+        container: job.container,
+        codec: job.codec,
+    });
+    let (_, opened) = open::open(archive, hint)?;
+    match opened {
+        Opened::Tar(reader, _volume) => {
+            let members = validate_tar(reader, root)?;
+            job.selection.validate_exact_requests(&members)?;
+            Ok(())
+        }
+        // Non-tar containers do not reach `extract_tar`.
+        _ => Ok(()),
+    }
+}
+
+/// Metadata-only validation pass over a decoded tar.
+///
+/// Only `--here` (in-place) restores need this: they write straight into the
+/// destination, so a late violation cannot be undone by discarding a staging
+/// tree. Every other path validates inline during its single pass.
 pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<PathBuf>, Error> {
-    let mut plan = sanitize::MemberPlan::new();
-    let mut members = HashSet::new();
+    let mut validator = MemberValidator::new();
     let mut archive = ::tar::Archive::new(reader);
     for entry in archive
         .entries()
@@ -630,22 +712,20 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
             None => raw_path,
         };
         let rel = sanitize::normalize_member(&member_rel)?;
-        plan.add(&rel)?;
-        check_link_target(&entry, root, &rel)?;
-        members.insert(rel);
+        validator.accept(&entry, root, &rel)?;
     }
-    Ok(members)
+    Ok(validator.members)
 }
 
+/// Verify an archive in one streaming pass.
+///
+/// Like listing, this materializes nothing, so members are validated as they
+/// are decoded rather than from a spooled copy. Temporary-space use is O(1) in
+/// archive size.
 fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
-    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
-    copy_bounded(reader, &mut spool)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
     let root = std::env::current_dir().map_err(Error::Io)?;
-    let members = validate_tar(&mut spool, &root)?;
-    job.selection.validate_exact_requests(&members)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let mut archive = ::tar::Archive::new(spool);
+    let mut validator = MemberValidator::new();
+    let mut archive = ::tar::Archive::new(reader);
     let mut manifest_bytes = None;
     let mut signature_bytes = None;
     let mut observed = Vec::new();
@@ -662,6 +742,7 @@ fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
             None => raw_path,
         };
         let path = sanitize::normalize_member(&path)?;
+        validator.accept(&entry, &root, &path)?;
         if path == Path::new(crate::manifest::MEMBER_NAME) {
             manifest_bytes = Some(crate::manifest::read_member(&mut entry)?);
         } else if path == Path::new(crate::manifest::SIGNATURE_MEMBER_NAME) {
@@ -706,6 +787,7 @@ fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
         }
     }
+    job.selection.validate_exact_requests(validator.members())?;
     if let Some(manifest) = manifest_bytes {
         let mut by_path: HashMap<_, _> = observed
             .iter()
@@ -1485,15 +1567,15 @@ fn remove_existing(out: &Path) -> Result<(), Error> {
     }
 }
 
+/// List members in one streaming pass.
+///
+/// Listing materializes nothing, so there is nothing to validate *before*;
+/// members are checked as they are read and `--member` requests are confirmed
+/// once the stream ends. Temporary-space use is O(1) in archive size.
 fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
-    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
-    copy_bounded(reader, &mut spool)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
     let root = std::env::current_dir().map_err(Error::Io)?;
-    let members = validate_tar(&mut spool, &root)?;
-    job.selection.validate_exact_requests(&members)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let mut archive = ::tar::Archive::new(spool);
+    let mut validator = MemberValidator::new();
+    let mut archive = ::tar::Archive::new(reader);
     for entry in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
@@ -1508,6 +1590,7 @@ fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
             None => raw_path,
         };
         let path = sanitize::normalize_member(&path)?;
+        validator.accept(&entry, &root, &path)?;
         if job.selection.decision(&path) != Decision::Include {
             io::copy(&mut entry, &mut io::sink())
                 .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
@@ -1535,6 +1618,7 @@ fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
             writeln!(io::stdout(), "{}", path.display())?;
         }
     }
+    job.selection.validate_exact_requests(validator.members())?;
     Ok(Outcome::Success)
 }
 

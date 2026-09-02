@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::format::Format;
 use serde::Serialize;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize)]
@@ -242,19 +242,22 @@ fn write_human(report: &InfoReport) -> Result<(), Error> {
     Ok(())
 }
 
+/// Summarize a tar archive in one streaming pass.
+///
+/// Inspection materializes nothing, so members are validated as they are read
+/// rather than from a spooled copy of the decoded tar. Temporary-space use is
+/// O(1) in archive size.
 fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error> {
-    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
-    super::extract::copy_bounded(reader, &mut spool)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
     let root = std::env::current_dir().map_err(Error::Io)?;
-    super::extract::validate_tar(&mut spool, &root)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let mut archive = ::tar::Archive::new(spool);
+    let mut validator = super::extract::MemberValidator::new();
+    let mut archive = ::tar::Archive::new(reader);
     for item in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let entry = item.map_err(|e| Error::corrupt(e.to_string()))?;
+        let name = normalize_tar_name(&entry)?;
+        validator.accept(&entry, &root, Path::new(&name))?;
         report.members += 1;
         let ty = entry.header().entry_type();
         if ty.is_dir() {
@@ -276,14 +279,11 @@ fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error>
     Ok(())
 }
 
+/// Collect tar members in one streaming pass, validated as they are read.
 fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), Error> {
-    let mut spool = tempfile::tempfile().map_err(Error::Io)?;
-    super::extract::copy_bounded(reader, &mut spool)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
     let root = std::env::current_dir().map_err(Error::Io)?;
-    super::extract::validate_tar(&mut spool, &root)?;
-    spool.seek(SeekFrom::Start(0)).map_err(Error::Io)?;
-    let mut archive = ::tar::Archive::new(spool);
+    let mut validator = super::extract::MemberValidator::new();
+    let mut archive = ::tar::Archive::new(reader);
     for item in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
@@ -302,6 +302,7 @@ fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), 
             ("special", None)
         };
         let name = normalize_tar_name(&entry)?;
+        validator.accept(&entry, &root, Path::new(&name))?;
         members.push(ListMember {
             name,
             member_type: member_type.to_string(),

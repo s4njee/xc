@@ -621,3 +621,83 @@ fn system_tar_zstd_opens_with_xc() {
         b"from tar\n"
     );
 }
+
+/// S1: reading an archive must not be capped by temporary space.
+///
+/// `list`, `check`, `info` and `unpack` used to spool the whole decoded tar to
+/// a temporary file and read it twice, which capped every one of them at 8 GiB
+/// of decoded content — `xc` could produce archives it then refused to read.
+/// This packs a tree that decodes to ~9 GiB and round-trips it.
+///
+/// Ignored by default: it writes ~18 GiB and takes about a minute. Run with
+/// `cargo test --release --test extract -- --ignored decodes_larger_than`.
+#[test]
+#[ignore = "writes ~18 GiB; run explicitly"]
+fn decodes_larger_than_the_old_eight_gib_ceiling() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    // Highly compressible, so the archive stays tiny while the decoded tar is
+    // far past the old ceiling.
+    let chunk = vec![b'a'; 64 * 1024 * 1024];
+    for i in 0..144 {
+        fs::write(src.join(format!("f{i:03}.dat")), &chunk).unwrap();
+    }
+
+    let archive = dir.path().join("big.tar.zst");
+    xc().current_dir(dir.path())
+        .args(["pack", "src", "big.tar.zst", "-q", "--level", "3"])
+        .assert()
+        .success();
+
+    // Each of these previously failed with exit 4.
+    xc().current_dir(dir.path())
+        .args(["list", "big.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["check", "big.tar.zst"])
+        .assert()
+        .success();
+    xc().current_dir(dir.path())
+        .args(["info", "big.tar.zst"])
+        .assert()
+        .success();
+
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    xc().current_dir(dir.path())
+        .args(["unpack", "big.tar.zst", "--output", "out", "-q"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(out.join("src").join("f000.dat")).unwrap().len(),
+        chunk.len()
+    );
+    assert!(archive.exists());
+}
+
+/// An in-place restore validates the whole archive first, which needs to read
+/// it twice. stdin cannot be re-read, so the combination is refused with a
+/// pointer at the staged restore rather than silently reintroducing a spool.
+#[test]
+fn in_place_from_stdin_is_refused_with_guidance() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"hi").unwrap();
+    xc().current_dir(dir.path())
+        .args(["pack", "src", "a.tar", "-q"])
+        .assert()
+        .success();
+
+    let archive = fs::read(dir.path().join("a.tar")).unwrap();
+    let dest = dir.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    xc().current_dir(&dest)
+        .args(["-x", "-", "--here"])
+        .write_stdin(archive)
+        .assert()
+        .failure()
+        .stderr(contains("--here"));
+}

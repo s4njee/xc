@@ -494,7 +494,7 @@ the gap is a constant factor, not a parallelism deficit.
 | --- | ---:|
 | `xc` producer, total | **5.78** |
 | ├─ walk (`--dry-run`) | 2.02 (35%) |
-| ├─ extended-attribute probing | ~1.14 (20%) |
+| ├─ extended-attribute probing | ~1.14 (20%), of which ~0.4 removable — see S21 |
 | └─ read + framing | ~2.62 (45%) |
 | **GNU `tar` doing the same job serially** | **3.39** |
 
@@ -532,29 +532,61 @@ Acceptance:
 still the ceiling. Parallelizing it then starts from an efficient baseline, and
 the `sevenz_pool` ordered-emit pattern already in the tree is the model.
 
-### S21 — Stop probing extended attributes that cannot exist · P1 · S
+### S21 — Stop probing extended attributes that cannot exist · P1 · S · Done (2026-09-02)
 
 **As a** user packing a tree with no extended attributes
 **I want** `xc` not to ask about them once per file
-**so that** a metadata feature nobody used is not 20% of the pack cost.
+**so that** a metadata feature nobody used is not paid for on every entry.
 
-`attrs::collect_unix` issues `llistxattr` and then, on Linux, an unconditional
-`lgetxattr(system.posix_acl_access)` for every entry. On `corpora/split` that is
-**783,690 syscalls returning nothing**, about **1.14 CPU-seconds of 5.78** — the
-second-largest item in the producer after the walk.
+`attrs::collect_unix` issued `llistxattr` and then, on Linux, an unconditional
+`lgetxattr(system.posix_acl_access)` for every entry. On `corpora/split` that
+second call ran 391,845 times and returned `ENODATA` every time.
+
+**The fix is exact rather than heuristic.** `listxattr` reports POSIX ACLs under
+their own names, so the listing already says whether an ACL exists — there is no
+need to guess from an empty listing. `xc` now fetches `system.posix_acl_access`
+or `system.posix_acl_default` only when the listing named it.
+
+The assumption was verified before relying on it, as this story required, on
+every filesystem to hand:
+
+| filesystem | file with ACL lists | directory with default ACL lists |
+| --- | --- | --- |
+| ext4 | `system.posix_acl_access` | `system.posix_acl_default` |
+| ZFS (`acltype=posix`) | `system.posix_acl_access` | `system.posix_acl_default` |
+| tmpfs | `system.posix_acl_access` | `system.posix_acl_default` |
+| ZFS (`acltype` off) | — (`setfacl` unsupported, so no ACL to miss) | — |
+
+Where the listing cannot be taken at all — the filesystem does not support
+extended attributes — the old unconditional probe is kept rather than assuming
+absence.
+
+Result: **2 xattr syscalls per entry → 1** (1006 → 502 on a 500-file fixture).
+The remaining `llistxattr` is not removable; it is how `xc` learns there is
+nothing to store.
+
+Producer CPU on `split`, uncompressed tar, single-threaded:
+
+| | CPU-s |
+| --- | ---:|
+| before S2 | 11.06 |
+| after S2 + S3 | 5.78 |
+| **after S21** | **5.40** |
+| GNU `tar` reference | 3.39 |
+
+**S21 is worth ~0.4 CPU-seconds, ~7% of the producer — not the 20% S7
+projected.** That estimate counted both xattr syscalls as removable; only one
+is. Recorded because the smaller number is the true one.
 
 Acceptance:
 
-- When `llistxattr` reports no attributes, the ACL probe is skipped — **only if**
-  it can be shown that `listxattr` reports `system.posix_acl_access` when an ACL
-  is present. Verify against a file with a real ACL before relying on it;
-  POSIX ACLs live in the `system` namespace and its listing behaviour is not
-  uniform, so this must be measured, not assumed
-- If that does not hold, cache per-filesystem support instead: probe once per
-  device and skip when the filesystem reports no ACL support
-- A tree carrying real xattrs and ACLs still round-trips them; `tests/xattr.rs`
-  passes unmodified
-- Re-measure the producer against GNU tar afterwards
+- ~~Skip the ACL probe only if verified that `listxattr` reports ACLs~~ done,
+  measured on four filesystems rather than assumed
+- ~~Fall back when the filesystem reports no xattr support~~ done
+- ~~A tree carrying real xattrs and ACLs still round-trips~~ verified on Linux:
+  a file ACL, a directory default ACL and a `user.*` xattr all restore, and a
+  plain file still gets none; `tests/xattr.rs`, `links` and `create` pass
+- ~~Re-measure against GNU tar~~ done — the gap is now 1.6×, from 1.7×
 
 ---
 

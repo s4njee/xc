@@ -293,28 +293,35 @@ snapshot is captured as the walk arrives.)
 Measured on `freya.local`, both binaries interleaved run-for-run so machine
 noise hits both arms equally. **Every archive byte-identical to before.**
 
-| corpus | config | before | after | speedup |
-| --- | --- | ---:| ---:| ---:|
-| `large1gb` | zstd-3 `-T0` | 0.63s | **0.34s** | 1.85× |
-| `large1gb` | zstd-11 `-T0` | 0.74s | **0.52s** | 1.42× |
-| `split` | zstd-3 `-T0` | 10.79s | **7.37s** | 1.46× |
-| `split` | zstd-11 `-T0` | 11.00s | **7.49s** | 1.47× |
-| `models` | zstd-3 `-T0` | 0.80s | **0.45s** | 1.78× |
-| `models` | zstd-11 `-T0` | 4.77s | 4.75s | 1.00× |
-
-`models` at level 11 is unchanged because that configuration is genuinely
-codec-bound (22.88 CPU): the spool was hidden behind compression work.
-
-Wall clock on the sub-second corpora proved unusable on that host — the same
-command measured 0.34s and 3.59s under IO pressure from other processes — so
-the durable figure is CPU-seconds, n=5 interleaved, which is what the spool
-actually wasted:
+The durable figure is **CPU-seconds** — the work the spool actually wasted.
+Reproduced exactly across two independent sessions, n=5 each:
 
 | corpus | CPU-s before | CPU-s after | reduction |
 | --- | ---:| ---:| ---:|
-| `large1gb` | 0.82 | 0.58 | **−29%** |
-| `split` | 12.39 | 9.05 | **−27%** |
-| `models` | 3.82 | 3.68 | −4% |
+| `large1gb` | 0.89 | 0.65 | **−27%** |
+| `split` | 12.42 | 9.05 | **−27%** |
+| `models` | 3.62 | 3.52 | −3% |
+
+Wall clock, zstd-3 `--threads 0`:
+
+| corpus | before | after | speedup | reproducible? |
+| --- | ---:| ---:| ---:| --- |
+| `split` | 10.83s | **7.40s** | 1.46× | yes — 1.46× in both sessions |
+| `models` | 0.74s | **0.45s** | 1.64× | yes — 1.64× and 1.78× |
+| `large1gb` | — | — | — | **no — see below** |
+
+`models` at level 11 is unchanged (4.77s → 4.75s) because that configuration is
+genuinely codec-bound at 22.88 CPU: the spool was hidden behind compression work.
+Its 3% CPU reduction says the same thing.
+
+**`large1gb` wall clock is not a usable metric on this host.** It is
+write-bandwidth-bound — 847 MB in, ~888 MB out — so a benchmark loop writing
+that repeatedly hits writeback throttling and the number stops reflecting the
+program. Eight consecutive runs of one binary gave a tight 0.34–0.38s, while an
+interleaved two-binary loop over the same work gave 3.6–3.9s for both arms. Its
+CPU-second reduction (−27%) is the figure that means something. An earlier
+draft of this item quoted 1.85× wall for this corpus; that did not reproduce
+and has been removed.
 
 Acceptance:
 
@@ -322,8 +329,8 @@ Acceptance:
 - ~~A source that changes mid-read still fails closed~~ done, verified by
   experiment; the atomic temp-and-rename commit is what makes aborting sufficient
 - ~~Bulk pack within 20% of `tar | zstd -3 -T0`~~ met on the quiet host: 0.37s
-  against 0.42s, i.e. faster. Not restatable on `freya` at present, where
-  sub-second wall clock is dominated by IO contention
+  against 0.42s, i.e. faster. Not restatable on `freya`, where this corpus is
+  write-bandwidth-bound rather than CPU-bound (see above)
 - ~~Spooling kept where it is genuinely needed~~ done — selected by mode
   (`--allow-partial`) rather than unconditionally; 7z and ZIP are untouched
 - ~~A7's change-detection tests pass unmodified~~ done, full suite green

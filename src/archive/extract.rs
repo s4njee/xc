@@ -239,22 +239,26 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             });
             continue;
         }
-        if let Err(e) = materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref()) {
-            if job.in_place {
-                eprintln!("xc: {}: {e}", rel.display());
-                skipped += 1;
-                continue;
-            } else {
-                return Err(Error::io_path(&out, e));
+        let written = match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref()) {
+            Ok(written) => written,
+            Err(e) => {
+                if job.in_place {
+                    eprintln!("xc: {}: {e}", rel.display());
+                    skipped += 1;
+                    continue;
+                } else {
+                    return Err(Error::io_path(&out, e));
+                }
             }
-        }
+        };
         if incoming == IncomingKind::Directory {
             directories.push(DirectoryMetadata {
                 path: target.final_root().join(&rel),
                 metadata,
             });
-        } else if restore_metadata(
+        } else if restore_metadata_on(
             &out,
+            written.as_ref(),
             &metadata,
             job.metadata,
             job.strict_metadata,
@@ -335,12 +339,40 @@ pub(crate) fn restore_metadata(
     strict: bool,
     is_symlink: bool,
 ) -> Result<bool, Error> {
+    restore_metadata_on(path, None, metadata, policy, strict, is_symlink)
+}
+
+/// Apply a member's metadata, preferring an open descriptor for the parts that
+/// can take one.
+///
+/// Mode and mtime are the two the caller pays for on every regular file, and
+/// both have descriptor-based syscalls. Going through the path instead made
+/// the kernel resolve the member's full path twice more, and `set_mtime` had
+/// to reopen the file it had just finished writing -- an `openat` and a
+/// `close` per member for a descriptor the caller was still holding.
+///
+/// Ownership and extended attributes stay path-based. Neither is on by
+/// default, so neither is worth the extra surface here.
+pub(crate) fn restore_metadata_on(
+    path: &Path,
+    file: Option<&File>,
+    metadata: &RestoreMetadata,
+    policy: MetadataPolicy,
+    strict: bool,
+    is_symlink: bool,
+) -> Result<bool, Error> {
     #[cfg(unix)]
     if policy.mode && !is_symlink {
         if let Some(mode) = metadata.mode {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
-                .map_err(|e| Error::io_path(path, e))?;
+            let permissions = fs::Permissions::from_mode(mode & 0o7777);
+            match file {
+                Some(file) => file
+                    .set_permissions(permissions)
+                    .map_err(|e| Error::io_path(path, e))?,
+                None => fs::set_permissions(path, permissions)
+                    .map_err(|e| Error::io_path(path, e))?,
+            }
         }
     }
     #[cfg(not(unix))]
@@ -349,10 +381,17 @@ pub(crate) fn restore_metadata(
     if policy.ownership {
         restore_ownership(path, metadata.uid, metadata.gid, is_symlink)?;
     }
+    // Extended attributes are set before the times: they move ctime, not
+    // mtime, but keeping mtime last preserves the original ordering exactly.
     let dropped = super::attrs::apply(path, &metadata.extended, policy, strict)?;
     if policy.times {
         if let Some(modified) = metadata.modified {
-            set_mtime(path, modified, is_symlink)?;
+            match file {
+                Some(file) if !is_symlink => file
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .map_err(|e| Error::io_path(path, e))?,
+                _ => set_mtime(path, modified, is_symlink)?,
+            }
         }
     }
     Ok(dropped)
@@ -444,6 +483,9 @@ fn set_mtime(path: &Path, modified: SystemTime, is_symlink: bool) -> Result<(), 
             return Ok(());
         }
     }
+    // Reached only when the caller has no descriptor -- directories, hard
+    // links, and the non-tar extractors. Regular tar members go through
+    // `restore_metadata_on` with the descriptor they were just written to.
     let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
     file.set_times(fs::FileTimes::new().set_modified(modified))
         .map_err(|e| Error::io_path(path, e))
@@ -597,15 +639,19 @@ fn tar_restore_metadata<R: Read>(entry: &mut ::tar::Entry<'_, R>) -> RestoreMeta
     }
 }
 
+/// Write one member and return the descriptor it was written through, so the
+/// caller can apply mode and mtime without resolving the path again. Members
+/// with no descriptor of their own -- directories and symlinks -- return
+/// `None`.
 fn materialize_tar_entry<R: Read>(
     entry: &mut ::tar::Entry<'_, R>,
     out: &Path,
     pax_sparse: Option<&PaxSparseMember>,
-) -> Result<(), io::Error> {
+) -> Result<Option<File>, io::Error> {
     let ty = entry.header().entry_type();
     if ty.is_dir() {
         fs::create_dir_all(out)?;
-        return Ok(());
+        return Ok(None);
     }
     // No `create_dir_all` here: `prepare_output_path` created every
     // intermediate directory for this member when the path was prepared, so
@@ -619,26 +665,27 @@ fn materialize_tar_entry<R: Read>(
         };
         let target = path_from_bytes(&bytes);
         crate::links::create_link(&target, out)?;
-        return Ok(());
+        return Ok(None);
     }
     let mut file = File::create(out)?;
     if let Some(sparse) = pax_sparse {
         // A10: libarchive/GNU PAX sparse member — replay its in-band map and
         // packed data, rejecting impossible maps before trust.
-        return if let Some(map) = &sparse.map_record {
-            crate::sparse::copy_pax_sparse_map(entry, &mut file, sparse.realsize, map)
+        if let Some(map) = &sparse.map_record {
+            crate::sparse::copy_pax_sparse_map(entry, &mut file, sparse.realsize, map)?;
         } else {
-            crate::sparse::copy_pax_sparse(entry, &mut file, sparse.realsize)
-        };
+            crate::sparse::copy_pax_sparse(entry, &mut file, sparse.realsize)?;
+        }
+        return Ok(Some(file));
     }
     if ty.is_gnu_sparse() {
         // A10: GNU old-format sparse member. Replay the logical stream but
         // leave all-zero runs unwritten so holes are recreated.
         crate::sparse::copy_sparse(entry, &mut file, entry.size())?;
-        return Ok(());
+        return Ok(Some(file));
     }
     io::copy(entry, &mut file)?;
-    Ok(())
+    Ok(Some(file))
 }
 
 /// The per-member safety rules (A3), applied incrementally.
@@ -949,11 +996,85 @@ pub(crate) struct TreeTarget {
     final_root: PathBuf,
     write_root: PathBuf,
     transaction: Option<TreeTransaction>,
-    /// Relative parent whose staging directories `prepare_output_path` last
-    /// walked and created. Members arrive grouped by directory, so remembering
-    /// one saves re-walking the same chain — a `symlink_metadata` per
-    /// component, per member.
-    prepared_parent: Option<PathBuf>,
+    /// The staging tree's parent chain, resolved incrementally. Only used for
+    /// a staged restore; see `StageStack`.
+    stage_parents: StageStack,
+}
+
+/// The staging tree's current parent chain, resolved once and then extended.
+///
+/// This is `DirStack`'s problem one phase earlier. The previous version
+/// remembered a single parent path and, whenever it changed, re-walked the
+/// whole chain from the staging root with a `symlink_metadata` per component.
+/// At 4.1 files per directory that walk ran for roughly every fourth member
+/// and repeated three components it had already verified.
+///
+/// Keeping the resolved chain means a directory change costs only the
+/// components that differ. It holds paths rather than descriptors because the
+/// caller still needs a path to create the member at.
+///
+/// The trust model is the previous memo's, made finer-grained: a shared prefix
+/// was verified — or created — by this same walk, and the staging tree only
+/// ever grows while extraction runs, so nothing can move out from under it.
+#[derive(Default)]
+struct StageStack {
+    names: Vec<OsString>,
+    /// `paths[i]` is the resolved directory after `names[..=i]`. It is not
+    /// simply the root joined with those names: following a symlink re-roots
+    /// the walk at the canonical target.
+    paths: Vec<PathBuf>,
+}
+
+impl StageStack {
+    /// The directory a member with this relative parent should be written
+    /// into, creating what is missing.
+    fn resolve<'a>(&'a mut self, root: &'a Path, parent_rel: &Path) -> Result<&'a Path, Error> {
+        let mut wanted: Vec<&OsStr> = Vec::new();
+        for component in parent_rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::unsafe_path(parent_rel, "invalid path component"));
+            };
+            wanted.push(name);
+        }
+        let mut shared = 0;
+        while shared < self.names.len()
+            && shared < wanted.len()
+            && self.names[shared].as_os_str() == wanted[shared]
+        {
+            shared += 1;
+        }
+        self.names.truncate(shared);
+        self.paths.truncate(shared);
+        for name in &wanted[shared..] {
+            let base = self.paths.last().map_or(root, |path| path.as_path());
+            let mut cur = base.join(name);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.is_symlink() => {
+                    // A member can name a symlink as its own parent. Resolve
+                    // it and re-check containment before descending; every
+                    // component after this one is joined onto the verified
+                    // target, so the destination stays closed under the walk.
+                    let real = fs::canonicalize(&cur).map_err(|e| Error::io_path(&cur, e))?;
+                    sanitize::ensure_inside(root, &real)?;
+                    cur = real;
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(Error::io_path(
+                        &cur,
+                        io::Error::new(io::ErrorKind::AlreadyExists, "not a directory"),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|e| Error::io_path(&cur, e))?;
+                }
+                Err(e) => return Err(Error::io_path(&cur, e)),
+            }
+            self.paths.push(cur);
+            self.names.push(name.to_os_string());
+        }
+        Ok(self.paths.last().map_or(root, |path| path.as_path()))
+    }
 }
 
 struct TreeTransaction {
@@ -992,7 +1113,7 @@ impl TreeTarget {
                 final_root: write_root.clone(),
                 write_root,
                 transaction: None,
-                prepared_parent: None,
+                stage_parents: StageStack::default(),
             });
         }
 
@@ -1012,7 +1133,7 @@ impl TreeTarget {
                 final_root,
                 entries: Vec::new(),
             }),
-            prepared_parent: None,
+            stage_parents: StageStack::default(),
         })
     }
 
@@ -1038,23 +1159,21 @@ impl TreeTarget {
             apply_conflict_policy(&final_path, incoming, incoming_mtime, policy)?
         };
         let ConflictAction::Skip { reason } = action else {
-            // Members arrive grouped by directory. When this one shares the
-            // parent the previous member already prepared, that chain has been
-            // walked, checked and created -- re-walking it only re-issues a
-            // `symlink_metadata` per component. The leaf itself is never
-            // memoized, so its own conflict and symlink checks always run.
-            let parent_rel = rel.parent().unwrap_or(Path::new(""));
-            // Only safe for a staged restore. `--here` writes into the real
-            // destination, where the walk is a live safety check against paths
-            // that changed underneath us; there it always runs.
-            let memoized = self.transaction.is_some()
-                && self.prepared_parent.as_deref() == Some(parent_rel);
-            let out = if memoized {
-                self.write_root.join(rel)
+            // A staged restore writes into a tree this process created and
+            // only ever adds to, so the parent chain can be carried forward
+            // between members. `--here` writes into the real destination,
+            // where the walk is a live safety check against paths that changed
+            // underneath us, so there it runs in full for every member.
+            let out = if self.transaction.is_some() {
+                let leaf = rel.file_name().ok_or_else(|| {
+                    Error::unsafe_path(rel, "member has no final path component")
+                })?;
+                let parent_rel = rel.parent().unwrap_or(Path::new(""));
+                self.stage_parents
+                    .resolve(&self.write_root, parent_rel)?
+                    .join(leaf)
             } else {
-                let out = prepare_output_path(&self.write_root, rel)?;
-                self.prepared_parent = Some(parent_rel.to_path_buf());
-                out
+                prepare_output_path(&self.write_root, rel)?
             };
             if let Some(txn) = &mut self.transaction {
                 txn.entries.push(StagedEntry {

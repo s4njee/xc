@@ -795,6 +795,100 @@ after the file is closed; doing it on the descriptor that is still open in
 earlier. The rest — the writes, the `linkat`, the 95k `mkdir` — is work the job
 actually requires.
 
+### The two tractable items from that profile (2026-09-02)
+
+Both were the same shape as the commit-phase fix: a path being resolved by the
+kernel that the process already had a handle on, or a chain being re-walked
+that it had already walked.
+
+**Metadata on the descriptor that is already open.** `restore_metadata` applied
+mode and mtime by path *after* `materialize_tar_entry` had written and closed
+the file — and `set_mtime` had to **reopen the file it had just finished
+writing** to call `set_times` on it. `materialize_tar_entry` now returns that
+descriptor and `restore_metadata_on` prefers it: `fchmod` and `futimens`
+instead of `chmod` and `utimensat`, and the reopen is gone outright.
+
+Ownership and extended attributes stay path-based. Neither is on by default, so
+neither earns the extra surface.
+
+**`StageStack`.** `prepare_output_path` had exactly the problem `DirStack` had
+fixed one phase later: a memo of a single parent that, whenever it changed,
+re-walked the staging chain from the root with a `symlink_metadata` per
+component. It now carries the resolved chain forward and walks only the
+components that differ.
+
+It holds resolved *paths*, not descriptors, because the caller still needs a
+path to create the member at — and the paths are not simply the root joined
+with the names. A member can name a symlink as its own parent, and the walk
+re-roots at the canonical target after re-checking containment.
+
+`--here` is untouched and still walks every member in full: there the write
+root is the real destination and the walk is a live check against paths that
+changed underneath us.
+
+I predicted this would remove ~0.7 `statx` per file. **It removed 2.4.** The
+old memo was missing far more often than the "4.1 files per directory" model
+implied — directory members reset it, and the walk also stat'd the final
+component, which no branch could act on.
+
+| per file | baseline | after commit fix | **now** |
+| --- | ---:| ---:| ---:|
+| `openat` | 6.85 | 3.21 | **2.21** |
+| `close` | 6.85 | 3.21 | **2.21** |
+| `statx` | 6.15 | 3.91 | **1.49** |
+| `mkdirat` | 2.42 | 0.49 | 0.49 |
+| `chmod` | 1.24 | 1.24 | **1.00 `fchmod` + 0.24** |
+| `linkat` | 1.00 | 1.00 | 1.00 |
+| **total** | **29.89** | **18.43** | **14.01** |
+
+Three arms, interleaved, n=5:
+
+| arm | wall | CPU | CPU/file |
+| --- | ---:| ---:| ---:|
+| baseline | 23.00s | 21.87s | 55.8 µs |
+| + commit phase, bookkeeping | 18.77s | 17.55s | 44.8 µs |
+| **+ these two** | **16.97s** | **15.89s** | **40.6 µs** |
+| GNU `tar` | 7.00s | 7.63s | 19.5 µs |
+
+**Cumulatively 1.36× on wall and 1.38× on CPU, with 2.13× fewer syscalls. The
+gap to GNU tar is 2.4× on wall, down from 3.3×.**
+
+**A harness bug, found by disbelieving a result.** The first run of this
+measurement reported the baseline at 35.8s wall against 22.1s CPU — a
+13-second gap that no other arm had. The three arms ran in fixed order every
+round, so the baseline always went first, immediately after the `rm -rf` of a
+391,845-file tree, and absorbed that writeback. Rotating the order per round
+brought it to 23.0s wall / 21.9s CPU, in line with every other measurement of
+it. CPU-seconds were right all along, which is the argument for reading them
+on this host.
+
+**Verified unchanged:** restored tree byte-identical to the corpus, all 486,899
+entries matching a baseline restore on type, mode, size and mtime — mode and
+mtime being exactly what moved to the descriptor.
+
+**A contract worth knowing about, now pinned by a test.** The two halves of a
+staged restore disagree about symlinked parents on purpose. The staging walk
+resolves one and re-checks containment, so the member gets written; the commit
+walk opens every destination component `O_NOFOLLOW` and refuses, so the restore
+fails closed with `ENOTDIR` and leaves nothing behind. That is pre-existing
+behaviour — the baseline binary fails identically — but nothing tested the
+*contained* case, only the escaping one, so it would have been easy to
+"fix" into following the link. `tests/extract.rs` now covers both halves.
+
+**What is left**, from the profile of the shipped code:
+
+| | share | |
+| --- | ---:| --- |
+| `materialize_tar_entry` | 40.2% | the writes themselves; S5 |
+| `TreeTarget::commit` | 37.5% | `linkat`/`unlinkat` 12.7% is A2, `mkdir_at` 10.9% is 95k real directory creations |
+| `restore_metadata_on` | 5.9% | was 10.3% |
+| `prepare_member` | 4.7% | was 6.9% |
+
+Nothing cheap is left. The remainder is the writes, the atomic install that
+buys A2, and the directories the job has to create — all work the restore
+actually requires. S5 is the only one of these with an untested hypothesis
+behind it.
+
 ### S5 — Buffer extraction writes to the configured size · P2 · S
 
 **As a** user restoring an archive

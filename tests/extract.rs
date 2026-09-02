@@ -348,6 +348,37 @@ fn commit_refuses_a_symlink_substitution_in_the_destination_tree() {
     assert!(!outside.path().join("payload.txt").exists());
 }
 
+/// A member whose parent is a symlink the archive created — even one pointing
+/// at a directory safely inside the destination — is refused, not followed.
+///
+/// The two halves of the restore disagree on purpose. The staging walk
+/// resolves a symlinked parent and re-checks containment, so the member is
+/// written; the commit walk opens every destination component `O_NOFOLLOW`,
+/// so installing it fails closed with `ENOTDIR`. The stricter half wins, and
+/// nothing is left behind. `zip_slip_symlink_escape_fails_closed` covers the
+/// escaping variant; this pins the contained one, which is the case that could
+/// plausibly be "fixed" into following the link.
+#[cfg(unix)]
+#[test]
+fn symlink_parent_in_the_destination_is_refused_even_when_contained() {
+    let dir = tempdir().unwrap();
+    let mut tar = ustar_entry("real", b"", b'5', "");
+    tar.extend(ustar_entry("alias", b"", b'2', "real"));
+    tar.extend(ustar_file("alias/one.txt", b"first\n"));
+    let tar = tar_close(tar);
+    fs::write(dir.path().join("alias.tar"), &tar).unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["-x", "alias.tar", "dest"])
+        .assert()
+        .code(3)
+        .stderr(contains("Not a directory"));
+
+    // A2: the failed commit leaves no partial tree behind.
+    assert!(!dir.path().join("dest/real/one.txt").exists());
+    assert!(!dir.path().join("dest/alias/one.txt").exists());
+}
+
 #[test]
 fn zip_slip_symlink_escape_fails_closed() {
     let dir = tempdir().unwrap();

@@ -579,15 +579,20 @@ fn append_entry<W: Write>(
             // The walk saw a regular file but this is not one any more.
             None => return Err(Error::io_path(&entry.src, io::Error::other("source changed while it was being archived"))),
         };
-        if let Some(sparse_map) = crate::sparse::detect_sparse_file(&file, &meta)
-            .map_err(|e| Error::io_path(&entry.src, e))?
-        {
-            drop(file);
-            return append_sparse_file(builder, entry, &meta, &sparse_map, progress);
+        // Most trees contain no sparse files at all, and `fstat` already
+        // proves it for each one. Skipping the probe also skips the rewind it
+        // would make necessary, so a dense file costs no `lseek` at all.
+        if !crate::sparse::is_provably_dense(&meta) {
+            if let Some(sparse_map) = crate::sparse::detect_sparse_file(&file, &meta)
+                .map_err(|e| Error::io_path(&entry.src, e))?
+            {
+                drop(file);
+                return append_sparse_file(builder, entry, &meta, &sparse_map, progress);
+            }
+            // Probing moved the file offset; rewind before streaming.
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| Error::io_path(&entry.src, e))?;
         }
-        // Sparse probing moves the file offset, so rewind before streaming.
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| Error::io_path(&entry.src, e))?;
         let mut header = ::tar::Header::new_gnu();
         header.set_metadata(&meta);
         if job.allow_partial {
@@ -610,8 +615,10 @@ fn append_entry<W: Write>(
         // A7 still holds: the snapshot is verified before the read starts and
         // again after it finishes, so a source that changed size or identity
         // underneath us fails the archive closed.
-        let reader = progress.reader(file.try_clone().map_err(|e| Error::io_path(&entry.src, e))?);
-        builder.append_data(&mut header, &entry.name, reader)?;
+        // `impl Read for &File` lets the writer borrow the descriptor, so the
+        // A7 check below can still `fstat` it. Duplicating the handle instead
+        // cost an `fcntl` and a second `close` on every entry.
+        builder.append_data(&mut header, &entry.name, progress.reader(&file))?;
         // A7 close-out, again via the descriptor rather than the path.
         let after = file.metadata().map_err(|e| Error::io_path(&entry.src, e))?;
         entry.snapshot.verify_metadata(&entry.src, &after)?;

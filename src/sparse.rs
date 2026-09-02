@@ -80,6 +80,26 @@ pub fn detect_sparse(path: &Path) -> Result<Option<SparseMap>, Error> {
     target_os = "openbsd",
     target_os = "netbsd",
 ))]
+/// Whether `meta` alone proves the file has no holes.
+///
+/// A file with at least as many bytes allocated as it is long cannot contain
+/// one. Callers use this to skip both the `SEEK_DATA`/`SEEK_HOLE` probe and the
+/// rewind it would make necessary. One-directional on purpose: a filesystem
+/// that stores a dense file in fewer blocks (transparent compression) answers
+/// `false` and falls through to probing, which is the safe direction.
+pub fn is_provably_dense(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.len() > 0 && meta.blocks().saturating_mul(512) >= meta.len()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 pub fn detect_sparse_file(file: &File, meta: &std::fs::Metadata) -> io::Result<Option<SparseMap>> {
     let size = meta.len();
     if size == 0 {
@@ -96,6 +116,18 @@ pub fn detect_sparse_file(file: &File, meta: &std::fs::Metadata) -> io::Result<O
                 data_blocks: Vec::new(),
                 on_disk_size: 0,
             }));
+        }
+        // The converse, from the same `fstat`: a file with at least as many
+        // bytes allocated as it is long cannot contain a hole, so there is
+        // nothing for SEEK_DATA/SEEK_HOLE to find. Answering from metadata we
+        // already have avoids probing every file in a tree that has no sparse
+        // files in it -- which is most trees, and cost 2 `lseek` per entry.
+        //
+        // Deliberately one-directional: a filesystem that stores a dense file
+        // in fewer blocks (transparent compression) fails this test and falls
+        // through to the probe, which is the safe direction.
+        if meta.blocks().saturating_mul(512) >= size {
+            return Ok(None);
         }
     }
 

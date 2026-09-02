@@ -406,6 +406,46 @@ Acceptance:
   with `strace` on a fixed fixture. Worth wiring into the suite so a regression
   is caught, but it needs a Linux-only test path
 
+### S22 — Trim the remaining per-entry syscalls · P1 · S · Done (2026-09-02)
+
+**As a** user packing a tree with many files
+**I want** `xc` not to issue syscalls whose answer it already has
+**so that** the producer costs what the work costs.
+
+Found by profiling `xc` against GNU `tar` on the same tree rather than by
+reading code. GNU tar does the same job in **6.6 syscalls per file**; `xc` was
+doing **14.3**. Two of the extras were removable outright:
+
+- **`lseek` ×3 per file — sparse probing on files that cannot be sparse.**
+  `SEEK_DATA`/`SEEK_HOLE` ran on every regular file, plus a rewind afterwards.
+  But `fstat` already answers it: a file with at least as many bytes allocated
+  as it is long has no holes. `sparse::is_provably_dense` checks that, and a
+  dense file now costs **no `lseek` at all**. Deliberately one-directional — a
+  filesystem storing a dense file in fewer blocks (transparent compression)
+  falls through to the probe, which is the safe direction.
+- **`fcntl` + a second `close` per file — self-inflicted, by S3.** That change
+  used `try_clone()` to hand a reader to the writer while keeping the
+  descriptor for the A7 check. `impl Read for &File` does the same job without
+  duplicating the handle.
+
+| per file | before | after | GNU tar |
+| --- | ---:| ---:| ---:|
+| total syscalls | 14.3 | **9.3** | 6.6 |
+| `lseek` | 3.0 | **0** | 0 |
+| `close` | 2.0 | **1.0** | 1.0 |
+| `fcntl` | 1.0 | **0** | 0 |
+
+Producer CPU on `split`: **4.78 → 4.50 CPU-s** (11.06 before S2). Against GNU
+tar's 3.39 the gap is now **1.33×**, from 3.3×.
+
+What remains, and why:
+
+| per file | `xc` | GNU tar | |
+| --- | ---:| ---:| --- |
+| stat family | 4.0 | 3.0 | one more than tar |
+| `read` | 2.0 | 1.0 | the tar crate's `io::copy` runs to EOF; tar reads exactly `st_size` |
+| `llistxattr` | 1.0 | 0 | a feature tar was told to skip — see S23 |
+
 ### S4 — Cache the staging parent across committed members · P1 · M
 
 **As a** user restoring a deep tree with many files

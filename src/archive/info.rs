@@ -211,33 +211,82 @@ pub fn member_names(path: &Path) -> Result<Vec<String>, Error> {
     Ok(members.into_iter().map(|member| member.name).collect())
 }
 
+/// Column the values start in. One constant rather than a padded literal per
+/// line, which is how six of the twelve rows had drifted a column right of the
+/// others. Sized to the longest label, `compressed size:`, plus a space.
+const INFO_LABEL_WIDTH: usize = 17;
+
+/// A size a person can read, with the exact count kept alongside it.
+///
+/// `info` is an inspection command, so the byte count is often the point;
+/// dropping it in favour of "1.00 GiB" would lose information the caller came
+/// for. Below a kibibyte `fmt_bytes` already prints exact bytes, so the
+/// parenthetical would just repeat itself.
+fn human_size(bytes: u64) -> String {
+    let human = crate::stats::fmt_bytes(bytes);
+    if bytes < 1024 {
+        human
+    } else {
+        format!("{human} ({bytes} bytes)")
+    }
+}
+
+/// A member timestamp as an ISO 8601 instant in UTC.
+///
+/// Fixed offset and fixed width, so output stays stable across machines and
+/// stays sortable as text. Archives can carry timestamps outside the range
+/// `time` can represent; those print as the raw epoch value rather than
+/// failing the whole command.
+fn timestamp(seconds: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(seconds) {
+        Ok(at) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            at.year(),
+            at.month() as u8,
+            at.day(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        ),
+        Err(_) => format!("{seconds} (out of range)"),
+    }
+}
+
 fn write_human(report: &InfoReport) -> Result<(), Error> {
     let mut out = io::stdout().lock();
-    writeln!(out, "archive:          {}", report.archive)?;
-    writeln!(out, "format:           {}", report.format)?;
-    writeln!(out, "members:          {}", report.members)?;
-    writeln!(out, "regular files:    {}", report.regular_files)?;
-    writeln!(out, "directories:      {}", report.directories)?;
-    writeln!(out, "links:             {}", report.links)?;
-    writeln!(out, "special files:    {}", report.special_files)?;
-    writeln!(out, "logical size:      {}", report.logical_size)?;
-    writeln!(
-        out,
-        "compressed size:   {}",
-        report
+    let mut row = |label: &str, value: &str| -> Result<(), Error> {
+        writeln!(out, "{:<INFO_LABEL_WIDTH$}{value}", format!("{label}:"))?;
+        Ok(())
+    };
+
+    row("archive", &report.archive)?;
+    row("format", &report.format)?;
+    row("members", &report.members.to_string())?;
+    row("regular files", &report.regular_files.to_string())?;
+    row("directories", &report.directories.to_string())?;
+    row("links", &report.links.to_string())?;
+    row("special files", &report.special_files.to_string())?;
+    row("logical size", &human_size(report.logical_size))?;
+    row(
+        "compressed size",
+        &report
             .compressed_size
-            .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+            .map_or_else(|| "unknown".to_string(), human_size),
     )?;
-    writeln!(out, "encrypted:         {}", report.encrypted)?;
+    row("encrypted", &report.encrypted.to_string())?;
     if let Some(oldest) = report.oldest_mtime {
-        writeln!(
-            out,
-            "mtime range:       {oldest}..{}",
-            report.newest_mtime.unwrap_or(oldest)
-        )?;
+        let newest = report.newest_mtime.unwrap_or(oldest);
+        // A single-member archive, or one written in a single second, has no
+        // range to show.
+        let value = if oldest == newest {
+            timestamp(oldest)
+        } else {
+            format!("{}..{}", timestamp(oldest), timestamp(newest))
+        };
+        row("mtime range", &value)?;
     }
     for warning in &report.warnings {
-        writeln!(out, "warning:           {warning}")?;
+        row("warning", warning)?;
     }
     Ok(())
 }

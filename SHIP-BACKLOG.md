@@ -1402,7 +1402,7 @@ Acceptance:
 - Whichever behaviour is chosen for gzip/bzip2 — refuse, or accept and say the
   count is ignored — is the same on both
 
-### S8 — Fix `xc info` formatting · P2 · S
+### S8 — Fix `xc info` formatting · P2 · S · Done (2026-09-02)
 
 **As a** user inspecting an archive
 **I want** aligned, human-readable output
@@ -1427,12 +1427,41 @@ Three defects, all in `src/archive/info.rs:219-235`:
 3. **Raw epoch seconds.** `1788293156..1788293157` should be dates; the `time`
    crate is already a dependency.
 
+Now:
+
+```
+archive:         demo.tar.zst
+format:          tar.zst
+members:         6
+regular files:   3
+directories:     2
+links:           1
+special files:   0
+logical size:    1.14 MiB (1200012 bytes)
+compressed size: 1.15 MiB (1202223 bytes)
+encrypted:       false
+mtime range:     2020-01-02T09:04:05Z..2026-09-02T21:04:14Z
+```
+
 Acceptance:
 
-- Labels and values are aligned from a single width constant, not per-line literals
-- Sizes render human-readable, with exact bytes still available under `--json`
-- Timestamps render as dates in a stable format
-- A test asserts alignment so it cannot silently drift again
+- ~~Labels and values aligned from a single width constant~~ done —
+  `INFO_LABEL_WIDTH`, sized to the longest label. Six of the twelve rows had
+  been a column right of the other six.
+- ~~Sizes render human-readable, with exact bytes still available under
+  `--json`~~ done, and the exact count is kept in the human view too:
+  `1.14 MiB (1200012 bytes)`. `info` is an inspection command, so dropping the
+  byte count in favour of a rounded figure would lose the thing the caller came
+  for. Matches the `--dry-run` convention already in use for `buf_size`. Below
+  a kibibyte the parenthetical is suppressed, because `3 B` is already exact.
+- ~~Timestamps render as dates in a stable format~~ done — ISO 8601 in UTC,
+  fixed width and sortable as text. A timestamp outside the range `time` can
+  represent prints its raw epoch value rather than failing the command. A
+  single-second archive prints one instant instead of `X..X`.
+- ~~A test asserts alignment so it cannot silently drift~~ done, and the
+  assertion was mutation-checked: adding a row whose label overflows the
+  constant fails it. It splits on the *first* colon only, since values contain
+  colons of their own now that timestamps are dates.
 
 ### S9 — Errors that name the archive and the next step · P2 · S
 

@@ -37,11 +37,20 @@ pub struct SparseMap {
 
 impl SparseMap {
     /// True when there is at least one hole worth representing.
+    ///
+    /// Asked of the coverage, not the shape of the block list. The previous
+    /// form called a map sparse whenever it was anything other than one extent
+    /// spanning the file — which is true of two *adjacent* extents that
+    /// between them cover every byte, a map with no hole in it at all.
+    ///
+    /// That is not hypothetical. APFS can report a hole boundary that the next
+    /// `SEEK_DATA` immediately contradicts, and the scan below then emits two
+    /// touching blocks. The result was a map that answered "sparse" while its
+    /// own extents summed to the full logical size — the intermittent failure
+    /// recorded against S10, which reproduced roughly once in ten full test
+    /// runs and never in isolation.
     pub fn is_sparse(&self) -> bool {
-        self.data_blocks.is_empty()
-            || self.data_blocks.len() != 1
-            || self.data_blocks[0].offset != 0
-            || self.data_blocks[0].len != self.logical_size
+        self.data_blocks.iter().map(|block| block.len).sum::<u64>() < self.logical_size
     }
 
     /// Data blocks plus the trailing zero-length end marker the GNU sparse
@@ -571,6 +580,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The regression behind the S10 flake: a scan that emits two touching
+    /// extents describes a file with no hole, and must not be called sparse
+    /// merely because the list has more than one entry.
+    #[test]
+    fn adjacent_extents_covering_the_file_are_not_sparse() {
+        let whole = SparseMap {
+            logical_size: 8 * 1024 * 1024,
+            data_blocks: vec![
+                SparseBlock {
+                    offset: 0,
+                    len: 2 * 1024 * 1024,
+                },
+                SparseBlock {
+                    offset: 2 * 1024 * 1024,
+                    len: 6 * 1024 * 1024,
+                },
+            ],
+            on_disk_size: 8 * 1024 * 1024,
+        };
+        assert!(
+            !whole.is_sparse(),
+            "two touching extents covering the file leave no hole"
+        );
+
+        // The cases that are genuinely sparse still are.
+        let gap = SparseMap {
+            logical_size: 8 * 1024 * 1024,
+            data_blocks: vec![
+                SparseBlock {
+                    offset: 0,
+                    len: 2 * 1024 * 1024,
+                },
+                SparseBlock {
+                    offset: 5 * 1024 * 1024,
+                    len: 2 * 1024 * 1024,
+                },
+            ],
+            on_disk_size: 4 * 1024 * 1024,
+        };
+        assert!(gap.is_sparse(), "a gap between extents is a hole");
+
+        let trailing = SparseMap {
+            logical_size: 8 * 1024 * 1024,
+            data_blocks: vec![SparseBlock {
+                offset: 0,
+                len: 2 * 1024 * 1024,
+            }],
+            on_disk_size: 2 * 1024 * 1024,
+        };
+        assert!(trailing.is_sparse(), "a trailing hole is a hole");
+
+        let all_hole = SparseMap {
+            logical_size: 6 * 1024 * 1024,
+            data_blocks: Vec::new(),
+            on_disk_size: 0,
+        };
+        assert!(all_hole.is_sparse(), "an entirely unallocated file is sparse");
+
+        let dense = SparseMap {
+            logical_size: 8 * 1024 * 1024,
+            data_blocks: vec![SparseBlock {
+                offset: 0,
+                len: 8 * 1024 * 1024,
+            }],
+            on_disk_size: 8 * 1024 * 1024,
+        };
+        assert!(!dense.is_sparse(), "one full-file extent is dense");
     }
 
     #[test]

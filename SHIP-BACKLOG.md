@@ -1503,22 +1503,52 @@ Acceptance:
   runs of the sparse tests alone, and passed all 6 of the runs whose full
   output was being saved.
 
-  That last detail is the frustrating one. The assertion text is *still*
-  uncaptured, because both sightings happened during runs that were being
-  grepped for `FAILED` rather than written to disk — the same mistake twice in
-  one day, and probably the same mistake behind the earlier "35+ attempts".
+  **Caught, diagnosed and fixed, 2026-09-02.** Twenty full runs with every
+  run's stdout written to a file — instead of grepped live, which is how the
+  earlier sightings were lost — reproduced it twice and finally showed the
+  assertion:
 
-  **It affects two tests, not one, so the cause is in shared sparse machinery
-  or in the environment, not in one test's assertions.** The rate being nearer
-  10% than 1-3% also makes it far more catchable than the story assumed:
-  roughly one in ten full runs, so ~20 runs with complete output retained
-  should produce a captured failure. Save every run's stdout to a file and read
-  back the failing one. Do not grep live.
+  ```
+  panicked at src/sparse.rs:570:21:
+  trail: skeleton covers whole file      (run 5)
+  mid: skeleton covers whole file        (run 10)
+  ```
+
+  That is the last assertion in
+  `detects_leading_middle_trailing_and_allhole_layouts`: `detect_sparse_file`
+  returned a map, `map.is_sparse()` agreed it was sparse, and then the map's
+  own extents summed to the full logical size — a "sparse" file with no hole in
+  it.
+
+  **The bug was in `is_sparse`, not in the test.** It asked whether the block
+  list was shaped like one full-file extent, rather than whether the extents
+  actually leave a hole:
+
+  ```rust
+  self.data_blocks.is_empty() || self.data_blocks.len() != 1 || ...
+  ```
+
+  Two *adjacent* extents that between them cover every byte satisfy
+  `len() != 1`, so that map answered "sparse" while describing a dense file.
+  APFS produces exactly that: it can report a hole boundary that the next
+  `SEEK_DATA` immediately contradicts, and the scan emits two touching blocks.
+  That is why it needed load to reproduce, never appeared in isolation, and hit
+  two different tests in the family — the flaw was in the shared map, not in
+  either test.
+
+  Now defined as coverage: `sum(block.len) < logical_size`. Behaviour changes
+  only for maps that were never sparse to begin with, which are now stored
+  dense instead of as a pointless GNU sparse member with no holes.
+  `adjacent_extents_covering_the_file_are_not_sparse` pins it.
 
 Acceptance:
 
-- `cargo test` is green
-- `cargo build` and `cargo clippy --all-targets` are warning-free
+- `cargo test` is green — **the sparse flake is fixed** (see above); the one
+  remaining failure is `readme_documents_e0_shorthand_reference`, which is a
+  decision about the README, not a defect
+- `cargo build` and `cargo clippy --all-targets` are warning-free — still open:
+  34 build warnings, **25 of them in `src/external.rs`**, which has zero
+  references outside itself, plus 62 clippy warnings
 - CI fails on new warnings (`-D warnings`) so the tree stays clean
 
 ### S11 — Tune the release profile · P3 · S

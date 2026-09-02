@@ -29,6 +29,14 @@ listed directory and double-counts every member.
 | `meta` | `split` | 391,845 files, 2.6 GB | yes — congressional JSON/XML |
 | `models` | `models` | 48 files, 1,147,230,752 B (9.7–58 MB each, median 22.3 MB) | yes — GLB, ~75% at zstd-3 |
 
+`meta` is **the congress dataset**: exactly congresses 115–118 of a
+93–119 collection (`unitedstates/congress`-style bulk data, one `data.json` and
+`data.xml` per bill, amendment, vote and nomination). File counts match the
+source per congress: 81,714 / 93,613 / 106,903 / 109,615. The **full set is
+1,318,771 files and 13 GB — 3.4× this subset** and available for a scale point;
+since the metadata-heavy shape is the binding case for both the ratio gate and
+the serial-producer ceiling, it is the natural stress test for S16/S17.
+
 `bulk` is a throughput corpus, not a ratio corpus: zstd `-3` and xz `-6` both
 *grow* a 100 MB sample of it (+0.002% and +0.005%). It isolates the pipeline
 from the codec, which is useful, but it cannot exercise E10's ratio gate. See

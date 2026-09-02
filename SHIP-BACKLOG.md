@@ -539,36 +539,72 @@ Acceptance:
 - **Within 15% of `zstd -dc \| tar x` — not met.** Restore is 27.55s against
   6.68s, still ~4×. See S24.
 
-### S24 — Close the rest of the restore gap · P1 · M
+### S24 — Close the rest of the restore gap · P1 · M · Partly done (2026-09-02)
 
 **As a** user restoring a large tree
 **I want** restore to cost what the writes cost
 **so that** the transactional guarantee is not paid for many times over.
 
-After S4, restore still issues **28.5 syscalls per file against GNU tar's 4.2**.
-What the profile shows, on a 500-file fixture:
+Three sources of repetition, all the same shape: work correct for the *first*
+member of a directory was redone for every later member of it.
 
-| per file | `xc` | GNU tar | suspected source |
-| --- | ---:| ---:| --- |
-| `statx` | 7.0 | 0 | per-component `symlink_metadata` in `prepare_output_path`, plus conflict-policy checks on the final path |
-| `openat` | 5.1 | 1.0 | staged write, read-back, and the commit walk on a cache miss |
-| `close` | 5.1 | 1.0 | matches the opens |
-| `mkdirat` + `mkdir` | 3.0 | 0 | directories appear to be created per member rather than once |
-| `read` | 3.0 | 0.1 | |
+- **`create_dir_all` on the staged parent, per member.** `prepare_output_path`
+  already creates every intermediate directory when the path is prepared, so
+  this only ever issued a `mkdir` that returned `EEXIST`. Removed.
+- **`ensure_directory_relative` walked the destination chain per member**,
+  issuing a `mkdirat` (`EEXIST`) and an `openat` for each component.
+  `ParentCache` now remembers which parent it has already ensured.
+- **`prepare_output_path` re-walked and re-`stat`ed every component per
+  member.** `TreeTarget` remembers the parent it last prepared.
 
-Some of this is inherent: `xc` stages into a temporary tree and installs each
-member with `linkat`, which `tar` does not do, and that is the A2 transactional
-guarantee rather than waste. But **3 directory-creation calls per file on a tree
-with one directory** is not inherent, and neither is 7 `statx`.
+That last one is **restricted to staged restores**. Under `--here` the write
+root *is* the destination, where the walk is a live check against paths that
+changed underneath us — so there it always runs. Skipping it there would have
+traded a real safety property for speed.
+
+| per file | before S4 | after S4 | **now** | GNU tar |
+| --- | ---:| ---:| ---:| ---:|
+| total syscalls | 42.5 | 28.5 | **15.5** | 4.2 |
+| `statx` | 7.0 | 7.0 | **3.0** | 0 |
+| `openat` | 8.0 | 5.1 | **2.1** | 1.0 |
+| `mkdirat`+`mkdir` | 3.0 | 3.0 | **0** | 0 |
+| `readlink` | 8.0 | 0 | 0 | 0 |
+
+Restore of `corpora/split` (391,845 files), three arms interleaved, n=3:
+
+| | wall |
+| --- | ---:|
+| before S4 | 32.57s |
+| **now** | **22.30s** |
+| GNU `tar` | 6.88s |
+
+**1.46× faster than before S4, 2.7× faster than where restore started.**
 
 Acceptance:
 
-- Directory creation happens once per directory, not once per member
-- The per-component walk in `prepare_output_path` reuses what the previous
-  member already established, as `ParentCache` does for commit
-- Restore of `corpora/split` lands within 50% of `zstd -dc \| tar x`
-- A2, A3 and the conflict policy are unchanged; `tests/extract.rs` passes
-  unmodified
+- ~~Directory creation happens once per directory~~ done — `mkdirat`/`mkdir`
+  are gone from the per-member profile entirely
+- ~~The per-component walk reuses what the previous member established~~ done,
+  for staged restores; `--here` deliberately still walks every member
+- **Within 50% of `zstd -dc \| tar x` — not met.** 22.30s against 6.88s is
+  3.2×, down from 4.7×
+- ~~A2, A3 and the conflict policy unchanged~~ done — all 22 tests in
+  `tests/extract.rs` pass unmodified, and both staged and `--here` restores
+  round-trip identically
+
+**What is left**, at 15.5 syscalls per file against tar's 4.2:
+
+| per file | `xc` | GNU tar | |
+| --- | ---:| ---:| --- |
+| `read` | 3.0 | 0.1 | tar reads the stream in large blocks; `xc` reads per member |
+| `statx` | 3.0 | 0 | conflict-policy checks on the destination path |
+| `openat`/`close` | 2.1 | 1.0 | staged write plus the `linkat` install |
+| `chmod` | 1.0 | 0 | metadata applied as a separate step rather than on the open descriptor |
+
+Part of that is A2 and cannot go: staging a member and installing it with
+`linkat` is two operations where `tar` does one, and that is what makes an
+interrupted restore leave nothing behind. The `read` and `chmod` counts are not
+inherent and are where a further pass should start.
 
 ### S5 — Buffer extraction writes to the configured size · P2 · S
 

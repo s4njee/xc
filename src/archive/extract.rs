@@ -579,9 +579,9 @@ fn materialize_tar_entry<R: Read>(
         fs::create_dir_all(out)?;
         return Ok(());
     }
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    // No `create_dir_all` here: `prepare_output_path` created every
+    // intermediate directory for this member when the path was prepared, so
+    // this only ever issued a `mkdir` that returned EEXIST -- once per file.
     if ty.is_symlink() {
         let Some(bytes) = entry.link_name_bytes() else {
             return Err(io::Error::new(
@@ -919,6 +919,11 @@ pub(crate) struct TreeTarget {
     final_root: PathBuf,
     write_root: PathBuf,
     transaction: Option<TreeTransaction>,
+    /// Relative parent whose staging directories `prepare_output_path` last
+    /// walked and created. Members arrive grouped by directory, so remembering
+    /// one saves re-walking the same chain — a `symlink_metadata` per
+    /// component, per member.
+    prepared_parent: Option<PathBuf>,
 }
 
 struct TreeTransaction {
@@ -957,6 +962,7 @@ impl TreeTarget {
                 final_root: write_root.clone(),
                 write_root,
                 transaction: None,
+                prepared_parent: None,
             });
         }
 
@@ -976,6 +982,7 @@ impl TreeTarget {
                 final_root,
                 entries: Vec::new(),
             }),
+            prepared_parent: None,
         })
     }
 
@@ -1001,7 +1008,24 @@ impl TreeTarget {
             apply_conflict_policy(&final_path, incoming, incoming_mtime, policy)?
         };
         let ConflictAction::Skip { reason } = action else {
-            let out = prepare_output_path(&self.write_root, rel)?;
+            // Members arrive grouped by directory. When this one shares the
+            // parent the previous member already prepared, that chain has been
+            // walked, checked and created -- re-walking it only re-issues a
+            // `symlink_metadata` per component. The leaf itself is never
+            // memoized, so its own conflict and symlink checks always run.
+            let parent_rel = rel.parent().unwrap_or(Path::new(""));
+            // Only safe for a staged restore. `--here` writes into the real
+            // destination, where the walk is a live safety check against paths
+            // that changed underneath us; there it always runs.
+            let memoized = self.transaction.is_some()
+                && self.prepared_parent.as_deref() == Some(parent_rel);
+            let out = if memoized {
+                self.write_root.join(rel)
+            } else {
+                let out = prepare_output_path(&self.write_root, rel)?;
+                self.prepared_parent = Some(parent_rel.to_path_buf());
+                out
+            };
             if let Some(txn) = &mut self.transaction {
                 txn.entries.push(StagedEntry {
                     rel: rel.to_path_buf(),
@@ -1086,6 +1110,13 @@ impl TreeTransaction {
         #[cfg(unix)] cache: &mut ParentCache,
     ) -> Result<(), Error> {
         let final_path = self.final_root.join(&entry.rel);
+        #[cfg(unix)]
+        cache.ensure(
+            &self.final_root,
+            entry.rel.parent().unwrap_or(Path::new("")),
+            journal,
+        )?;
+        #[cfg(not(unix))]
         ensure_directory_relative(
             &self.final_root,
             entry.rel.parent().unwrap_or(Path::new("")),
@@ -1287,10 +1318,29 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 pub(crate) struct ParentCache {
     key: Option<PathBuf>,
     dir: Option<File>,
+    ensured: Option<PathBuf>,
 }
 
 #[cfg(unix)]
 impl ParentCache {
+    /// Create the destination directory chain for `parent_rel`, unless the
+    /// previous member already did. Consecutive members share a parent, so
+    /// without this every member re-walked the chain issuing a `mkdirat` that
+    /// returned `EEXIST` and an `openat` for each component.
+    fn ensure(
+        &mut self,
+        root: &Path,
+        parent_rel: &Path,
+        journal: &mut CommitJournal,
+    ) -> Result<(), Error> {
+        if self.ensured.as_deref() == Some(parent_rel) {
+            return Ok(());
+        }
+        ensure_directory_relative(root, parent_rel, journal)?;
+        self.ensured = Some(parent_rel.to_path_buf());
+        Ok(())
+    }
+
     fn open(&mut self, root: &Path, parent_rel: &Path) -> io::Result<&File> {
         if self.key.as_deref() != Some(parent_rel) {
             let mut parent = open_directory_no_follow(root).map_err(|e| match e {

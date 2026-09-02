@@ -294,6 +294,7 @@ transactional staging and rollback guarantee for not needing temporary space.
 | `--preserve <GROUP>` | Restore a metadata group (repeatable, comma-separated) |
 | `--no-preserve <GROUP>` | Do not restore a metadata group |
 | `--strict-metadata` | Fail if extended metadata cannot be stored or restored |
+| `--xattrs` | Store extended attributes and ACLs from the sources when packing |
 
 Groups are `mode`, `times`, `ownership`, `xattrs`, `acls`, `security`, and
 `all`. Defaults on extract:
@@ -309,6 +310,13 @@ Groups are `mode`, `times`, `ownership`, `xattrs`, `acls`, `security`, and
 
 Ownership is deliberately opt-in and strict: requesting it asks the platform to
 apply the archive's uid/gid, and any failure aborts extraction.
+
+**Storing extended attributes is opt-in for `pack`, automatic for `backup`.**
+Asking whether a file has extended attributes costs a syscall per file, and
+most trees have none — on a 391,845-file corpus it found nothing every time. So
+`xc pack` stores them only with `--xattrs`, matching GNU `tar`, while
+`xc backup` always stores them, because a backup exists to be restored
+faithfully. This covers POSIX ACLs too, which travel as extended attributes.
 
 #### Comparing archive sizes against macOS `tar`
 

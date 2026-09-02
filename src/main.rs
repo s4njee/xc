@@ -282,6 +282,9 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
         OsString::from("--threads"),
         OsString::from(resolved.threads().to_string()),
     ]);
+    if pack.xattrs {
+        args.push(OsString::from("--xattrs"));
+    }
     if pack.dry_run {
         args.push(OsString::from("--dry-run"));
     }

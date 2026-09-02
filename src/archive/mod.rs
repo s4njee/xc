@@ -415,7 +415,11 @@ fn create_raw(
         eprintln!("xc: gzip is single-threaded; -T is accepted and ignored");
     }
 
-    let attrs = attrs::collect(src, job.dereference)?;
+    let attrs = if job.store_xattrs {
+        attrs::collect(src, job.dereference)?
+    } else {
+        attrs::ExtendedAttrs::default()
+    };
     let dropped_metadata =
         if let Some(reason) = attrs::drop_reason(&attrs, "raw streams", job.strict_metadata)? {
             eprintln!("xc: {}: {reason}", src.display());
@@ -652,7 +656,11 @@ fn create_raw_stdout(
         }
         *slot = Some((meta.is_file().then_some(meta.len()).unwrap_or(0), counts));
     }
-    let attrs = attrs::collect(src, job.dereference)?;
+    let attrs = if job.store_xattrs {
+        attrs::collect(src, job.dereference)?
+    } else {
+        attrs::ExtendedAttrs::default()
+    };
     let dropped =
         if let Some(reason) = attrs::drop_reason(&attrs, "raw streams", job.strict_metadata)? {
             eprintln!("xc: {}: {reason}", src.display());

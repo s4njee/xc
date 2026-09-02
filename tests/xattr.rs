@@ -70,7 +70,7 @@ fn tar_round_trips_extended_attributes() {
     set_test_xattr(&file, b"keep-me");
 
     xc().current_dir(dir.path())
-        .args(["source", "archive.tar.zst"])
+        .args(["--xattrs", "source", "archive.tar.zst"])
         .assert()
         .success();
     xc().current_dir(dir.path())
@@ -95,7 +95,7 @@ fn no_preserve_xattrs_skips_restoration() {
     set_test_xattr(&file, b"keep-me");
 
     xc().current_dir(dir.path())
-        .args(["source", "archive.tar.zst"])
+        .args(["--xattrs", "source", "archive.tar.zst"])
         .assert()
         .success();
     xc().current_dir(dir.path())
@@ -123,7 +123,7 @@ fn zip_drops_xattrs_with_exit_2() {
     set_test_xattr(&file, b"keep-me");
 
     xc().current_dir(dir.path())
-        .args(["--zip", "source", "archive.zip"])
+        .args(["--xattrs", "--zip", "source", "archive.zip"])
         .assert()
         .code(2)
         .stderr(contains("ZIP does not store extended attributes"));
@@ -131,6 +131,9 @@ fn zip_drops_xattrs_with_exit_2() {
 
 #[test]
 fn zip_strict_metadata_fails_closed() {
+    // `--xattrs` is what asks for them to be stored; `--strict-metadata` then
+    // refuses a format that cannot hold them. Without `--xattrs` there is
+    // nothing to drop, so nothing to fail about.
     let dir = tempdir().unwrap();
     let source = dir.path().join("source");
     fs::create_dir(&source).unwrap();
@@ -139,7 +142,7 @@ fn zip_strict_metadata_fails_closed() {
     set_test_xattr(&file, b"keep-me");
 
     xc().current_dir(dir.path())
-        .args(["--zip", "--strict-metadata", "source", "archive.zip"])
+        .args(["--xattrs", "--zip", "--strict-metadata", "source", "archive.zip"])
         .assert()
         .code(1)
         .stderr(contains("strict-metadata"));
@@ -271,7 +274,7 @@ fn tar_round_trips_resource_fork() {
     xattr::set(&file, "com.apple.ResourceFork", b"FORKDATA").unwrap();
 
     xc().current_dir(dir.path())
-        .args(["source", "archive.tar.zst"])
+        .args(["--xattrs", "source", "archive.tar.zst"])
         .assert()
         .success();
     xc().current_dir(dir.path())
@@ -307,7 +310,7 @@ fn tar_round_trips_posix_acl() {
     }
 
     xc().current_dir(dir.path())
-        .args(["source", "archive.tar.zst"])
+        .args(["--xattrs", "source", "archive.tar.zst"])
         .assert()
         .success();
     xc().current_dir(dir.path())

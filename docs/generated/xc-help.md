@@ -68,4 +68,5 @@ Codec switches, compression levels, thread counts, metadata policy, and compatib
 | `--zstd --gzip --xz --bzip2 --7z --zip --tar` | Select a compatibility format explicitly when the job requires it. |
 | `--level N --threads N` | Override profile compression level or codec workers; -T0 means one worker per logical core. Reading and framing sources is single-threaded, so -T scales the codec, not the whole pack. |
 | `--dry-run` | Validate the operation and print the resolved plan without writing. |
+| `--xattrs` | Store extended attributes and ACLs from the sources. Off by default for pack, since probing costs a syscall per file and most trees carry none; xc backup always stores them so a restore is faithful. |
 | `--quiet` | Suppress progress and warnings while retaining errors. |

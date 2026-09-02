@@ -446,6 +446,42 @@ What remains, and why:
 | `read` | 2.0 | 1.0 | the tar crate's `io::copy` runs to EOF; tar reads exactly `st_size` |
 | `llistxattr` | 1.0 | 0 | a feature tar was told to skip — see S23 |
 
+### S23 — Extended attributes: opt-in for `pack`, automatic for `backup` · P1 · S · Done (2026-09-02)
+
+**As a** user packing an ordinary tree
+**I want** not to pay for a metadata feature I am not using
+**so that** `pack` costs what the archive costs — while a backup stays faithful.
+
+Asking whether a file has extended attributes costs one `llistxattr` per entry
+and, on `corpora/split`, found nothing 391,845 times. Measured at **0.28 CPU-s
+of the producer's 4.50, about 6%** — worth having, but not worth silently
+dropping ACLs for.
+
+**Split by intent rather than by flag default.** `xc pack` is ad-hoc archiving
+and now matches GNU `tar`: extended attributes and ACLs are stored only with
+`--xattrs`. `xc backup` always stores them, without being asked, because a
+backup exists to be restored faithfully. The two commands mean different things,
+so they get different defaults.
+
+This also keeps `--strict-metadata` coherent: it fails when a format cannot hold
+metadata **you asked to store**. Without `--xattrs` there is nothing to drop, so
+nothing to fail about.
+
+Verified on Linux:
+
+| | `SCHILY.acl.access` | `SCHILY.xattr.user.*` |
+| --- | --- | --- |
+| `xc pack` (default) | absent | absent |
+| `xc pack --xattrs` | stored, restores | stored, restores |
+| `xc backup` (no flag) | stored | stored |
+
+Producer CPU on `split`: **4.50 → 4.13 CPU-s**, against GNU tar's 3.39 — a
+**1.22×** gap. End to end, `pack split` at zstd-3 `-T0` is **4.22s** against
+`tar | zstd`'s 2.91s.
+
+The four tests that encoded the old default now pass `--xattrs` explicitly,
+which is a better statement of what they are testing.
+
 ### S4 — Cache the staging parent across committed members · P1 · M
 
 **As a** user restoring a deep tree with many files

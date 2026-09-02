@@ -199,7 +199,11 @@ fn write_entry<W: Write + Seek>(
     progress: &crate::progress::Progress,
 ) -> Result<EntryResult, Error> {
     entry.snapshot.verify(&entry.src)?;
-    let attrs = super::attrs::collect(&entry.src, job.dereference)?;
+    let attrs = if job.store_xattrs {
+        super::attrs::collect(&entry.src, job.dereference)?
+    } else {
+        super::attrs::ExtendedAttrs::default()
+    };
     let dropped_metadata =
         if let Some(reason) = super::attrs::drop_reason(&attrs, "ZIP", job.strict_metadata)? {
             eprintln!("xc: {}: {reason}", entry.src.display());

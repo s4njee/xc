@@ -501,7 +501,11 @@ fn plan_entry(
     tracker: &mut crate::links::HardLinkTracker,
 ) -> Result<(EntryPlan, bool), Error> {
     entry.snapshot.verify(&entry.src)?;
-    let attrs = super::attrs::collect(&entry.src, job.dereference)?;
+    let attrs = if job.store_xattrs {
+        super::attrs::collect(&entry.src, job.dereference)?
+    } else {
+        super::attrs::ExtendedAttrs::default()
+    };
     let dropped =
         if let Some(reason) = super::attrs::drop_reason(&attrs, "7z", job.strict_metadata)? {
             eprintln!("xc: {}: {reason}", entry.src.display());

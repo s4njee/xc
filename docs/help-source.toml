@@ -84,5 +84,9 @@ flag = "--dry-run"
 description = "Validate the operation and print the resolved plan without writing."
 
 [[option]]
+flag = "--xattrs"
+description = "Store extended attributes and ACLs from the sources. Off by default for pack, since probing costs a syscall per file and most trees carry none; xc backup always stores them so a restore is faithful."
+
+[[option]]
 flag = "--quiet"
 description = "Suppress progress and warnings while retaining errors."

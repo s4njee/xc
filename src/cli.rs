@@ -169,6 +169,12 @@ pub struct Cli {
     #[arg(long)]
     pub strict_metadata: bool,
 
+    /// Store extended attributes and ACLs from the sources. Off by default:
+    /// probing costs a syscall per file and most trees carry none. `xc backup`
+    /// enables it automatically, since a restore should be faithful
+    #[arg(long)]
+    pub xattrs: bool,
+
     /// Keep sources (default; present for muscle memory)
     #[arg(short = 'k', long, conflicts_with = "remove")]
     pub keep: bool,
@@ -355,6 +361,11 @@ pub struct PackCli {
     /// sources stays single-threaded (see --explain)
     #[arg(long, value_name = "N")]
     pub threads: Option<u32>,
+
+    /// Store extended attributes and ACLs from the sources (off by default;
+    /// `xc backup` always stores them)
+    #[arg(long)]
+    pub xattrs: bool,
 
     /// Exclude glob (repeatable)
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]

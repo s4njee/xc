@@ -3263,7 +3263,15 @@ fn bounded_output(bytes: &[u8]) -> String {
 }
 
 fn make_create_job(sources: &[PathBuf], archive: &Path, cli: &BackupCli) -> Result<Job, Error> {
-    let mut args = vec!["xc".to_string(), "--manifest".to_string()];
+    // A backup exists to be restored faithfully, so extended attributes and
+    // ACLs are always captured here -- unlike `xc pack`, where they are opt-in
+    // because most ad-hoc archives carry none and probing costs a syscall per
+    // file.
+    let mut args = vec![
+        "xc".to_string(),
+        "--manifest".to_string(),
+        "--xattrs".to_string(),
+    ];
     args.extend(["--format".to_string(), format_value(cli.format).to_string()]);
     args.extend(["--threads".to_string(), cli.threads.to_string()]);
     if let Some(level) = cli.level {

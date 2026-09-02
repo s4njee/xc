@@ -552,7 +552,9 @@ fn append_entry<W: Write>(
     #[cfg(not(unix))]
     let _ = (job, seen_inos, &meta);
 
-    append_extended_metadata(builder, &entry.src, job.dereference, meta.is_dir())?;
+    if job.store_xattrs {
+        append_extended_metadata(builder, &entry.src, job.dereference, meta.is_dir())?;
+    }
 
     // B7: if memory cache is present, use it for file data
     if let Some(cache) = memory_cache

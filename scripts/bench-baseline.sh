@@ -15,7 +15,7 @@ set -uo pipefail
 WS=${WS:-/mnt/nvme/tmp/xc-bench}
 XC=$WS/xc/target/release/xc
 OUT=$WS/out
-RESULTS=$WS/results.tsv
+RESULTS=${RESULTS:-$WS/results.tsv}
 LISTS=$WS/lists
 NPROC=$(nproc)
 
@@ -126,6 +126,20 @@ matrix() {
   bench meta "$C/split"    xz   6  0 3
 }
 
+
+# The large-and-compressible shape E10's ratio gate actually needs: few large
+# files that a codec can do real work on. `bulk` (CBZ comics) is already
+# compressed and `meta` is 391k small files, so neither exercises zstd's
+# jobSize/overlapLog or xz's block size the way this does.
+matrix_models() {
+  local C=$WS/corpora
+  bench models "$C/models" zstd 3  1 3
+  bench models "$C/models" zstd 3  0 3
+  bench models "$C/models" zstd 11 1 3
+  bench models "$C/models" zstd 11 0 3
+  bench models "$C/models" xz   6  1 1
+  bench models "$C/models" xz   6  0 3
+}
 echo
 echo "== runs =="
 "$@"

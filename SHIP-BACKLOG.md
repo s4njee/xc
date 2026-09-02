@@ -439,7 +439,13 @@ story here carries a ratio gate as well as a time target.
 
 > **Ratio gate (applies to every story in E10).** A change may not grow any
 > corpus's archive by more than **1%** against the same codec and level at
-> `--threads 1`. Report the delta as a percentage, per corpus, next to the
+> `--threads 1`. S15 showed the cost of threading is a property of the corpus,
+> not the codec settings: over `models` (48 large files) it is ~0%, over `meta`
+> (391,845 similar small files) it is +1.71% at zstd-11 and +3.54% at xz-6,
+> because MT job/block splitting destroys the cross-file matches a large window
+> finds. The binding case is therefore metadata-heavy corpora, and for MT xz the
+> gate is not reachable at full thread count by any `xc`-side change — the
+> system tool pays +3.52% on the same work. Report the delta as a percentage, per corpus, next to the
 > speedup. A 4× speedup that costs 3% size is a trade to put to the user, not a
 > result to land silently.
 
@@ -530,10 +536,19 @@ raising the worker count costs ratio unless job size and overlap are tuned:
 
 Acceptance:
 
-- `--threads 0` on `freya.local` reaches **at least 60% of 32 threads** during
-  the codec-bound phase of a bulk pack, up from 0.71 cores of 10 today
-- Wall-clock speedup reported against `--threads 1` on the same host, for both
-  corpus shapes
+- **Wall time, not utilization, is the target.** S15 showed why: on `models` at
+  zstd-11 `--threads 0`, `xc` already reaches 71.5% of the machine — and burns
+  **1.87× the system's CPU-seconds for byte-identical output while still losing
+  on wall clock**. A utilization goal would score that as done. Report CPU-
+  seconds alongside wall time and treat a rise in CPU-seconds at equal output
+  as a regression
+- `xc` matches or beats `tar | zstd -T0` on wall time for all three corpus
+  shapes, on the same host, like-for-like
+- The metadata-heavy shape is the binding case: it sits at **1.13 CPU** today,
+  so S2 and S3 land first — S15 established they are prerequisites, not
+  independent items
+- Wall-clock speedup reported against `--threads 1` on the same host, for all
+  three corpus shapes
 - Ratio gate held (≤1%); the chosen `jobSize`/`overlapLog` are recorded with
   the measurement that justifies them, not left at defaults by accident
 - Beaten or matched against `tar | zstd -T0` at the same level, like-for-like

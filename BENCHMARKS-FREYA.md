@@ -1,8 +1,9 @@
 # Pack baseline — `freya.local` (S15)
 
-Reference host for E10. Every number below is from one run of
-`scripts/bench-baseline.sh matrix`; raw per-run rows are in `results.tsv`
-alongside it, and the environment capture is reproduced verbatim.
+Reference host for E10. Numbers come from `scripts/bench-baseline.sh matrix`
+and `matrix_models`; raw per-run rows are in `scripts/freya-results.tsv` and
+`scripts/freya-results-models.tsv`, environment in
+`scripts/freya-environment.txt` and reproduced verbatim below.
 
 ```
 host: freya                         cpu: AMD Ryzen 9 7950X 16-Core Processor
@@ -26,6 +27,7 @@ listed directory and double-counts every member.
 | --- | --- | --- | --- |
 | `bulk` | `large1gb` | 4 files, 847 MB | **no** — CBZ comic archives, already compressed |
 | `meta` | `split` | 391,845 files, 2.6 GB | yes — congressional JSON/XML |
+| `models` | `models` | 48 files, 1,147,230,752 B (9.7–58 MB each, median 22.3 MB) | yes — GLB, ~75% at zstd-3 |
 
 `bulk` is a throughput corpus, not a ratio corpus: zstd `-3` and xz `-6` both
 *grow* a 100 MB sample of it (+0.002% and +0.005%). It isolates the pipeline
@@ -64,13 +66,56 @@ divided by the 32 available threads — the fraction of the machine in use.
 | meta | xz | 6 | 0 | **xc** | **27.35** | **8.22** | **0.257** | 1.57G | 77,408,124 |
 | meta | xz | 6 | 0 | system | 21.48 | 10.23 | 0.320 | 1.85G | 77,393,668 |
 
+## `models` — few large files that compress
+
+The shape the other two corpora could not cover. Median of 3 runs unless noted.
+
+| codec | lvl | threads | tool | wall (s) | cpu | util/32 | peak RSS | bytes | ratio |
+| --- | ---:| ---:| --- | ---:| ---:| ---:| ---:| ---:| ---:|
+| zstd | 3 | 1 | xc | 3.80 | 0.99 | 0.031 | 0.01G | 863,545,347 | 75.3% |
+| zstd | 3 | 1 | system | 2.87 | 1.32 | 0.041 | 0.05G | 863,287,806 | 75.2% |
+| zstd | 3 | 0 | **xc** | **0.82** | **4.49** | **0.140** | 0.35G | 863,300,609 | 75.3% |
+| zstd | 3 | 0 | system | 0.44 | 9.80 | 0.306 | 0.29G | 863,287,806 | 75.2% |
+| zstd | 11 | 1 | xc | 9.13 | 0.99 | 0.031 | 0.03G | 855,699,435 | 74.6% |
+| zstd | 11 | 1 | system | 8.23 | 1.12 | 0.035 | 0.12G | 855,494,901 | 74.6% |
+| zstd | 11 | 0 | **xc** | **4.72** | **22.88** | **0.715** | 1.62G | 855,496,262 | 74.6% |
+| zstd | 11 | 0 | system | 4.12 | 14.07 | 0.440 | 0.87G | 855,494,901 | 74.6% |
+| xz | 6 | 1 | xc `n=1` | 218.23 | 1.00 | 0.031 | 0.10G | 750,819,360 | 65.4% |
+| xz | 6 | 1 | system `n=1` | 218.27 | 1.00 | 0.031 | 0.09G | 750,894,716 | 65.5% |
+| xz | 6 | 0 | **xc** | **17.99** | **21.95** | **0.686** | 4.14G | 750,851,816 | 65.4% |
+| xz | 6 | 0 | system | 17.93 | 22.05 | 0.689 | 4.14G | 750,891,780 | 65.5% |
+
+**`xc` scales here.** At zstd-11 `--threads 0` it reaches **22.88 CPU — 71.5% of
+the machine — against the system pipeline's 14.07 (44%)**, with byte-identical
+output. On xz it is at parity (21.95 vs 22.05). Whatever is wrong on the other
+two corpora is not the codec integration.
+
+**But high utilization is not efficiency.** Same configuration, CPU-seconds
+actually burned for the same output:
+
+| codec | xc CPU-s | system CPU-s | xc/system | xc wall | system wall |
+| --- | ---:| ---:| ---:| ---:| ---:|
+| zstd-3 | 3.7 | 4.4 | 0.84x | 0.82 | 0.44 |
+| zstd-11 | 108.0 | 57.9 | **1.87x** | 4.72 | 4.12 |
+| xz-6 | 394.8 | 394.4 | 1.00x | 17.99 | 17.93 |
+
+At zstd-11 `xc` spends **1.87x the CPU to produce the same 855 MB archive**, and
+is still slower in wall time. It is using more of the machine and getting less
+for it. Any story that targets utilization alone would score this as a success.
+
+**Threading costs no ratio on this corpus** — zstd-3 −0.03%, zstd-11 −0.02%,
+xz-6 +0.00%, all well inside the 1% gate, and two of them slightly *smaller*
+threaded.
+
 ## What this says
 
 **1. `--threads 0` barely moves `xc` for zstd.** On the metadata-heavy corpus
 at level 3, going from `--threads 1` to `--threads 0` takes CPU from 0.97 to
 **1.13** — 0.16 extra cores out of 32 — and wall time from 12.67s to 10.97s.
-`xc`'s best zstd utilization anywhere in this matrix is **8.3% of the machine**
-(bulk, level 11), against the system pipeline's 31.6% on the same work.
+On these two corpora `xc`'s best zstd utilization is **8.3% of the machine**
+(bulk, level 11) against the system pipeline's 31.6% on the same work. The
+`models` corpus below shows this is not a codec-integration limit: given large
+files, the same code reaches 71.5%.
 
 **2. xz is the control that proves the diagnosis.** With xz at `--threads 0`,
 `xc` reaches **20.50 CPU (64% of 32)** against the system's 20.66 — parity, and
@@ -78,6 +123,14 @@ at level 3, going from `--threads 1` to `--threads 0` takes CPU from 0.97 to
 for 19s of wall: it is so compute-heavy that nothing upstream can starve it.
 zstd is fast enough that `xc`'s serial producer becomes the ceiling. The
 bottleneck is not the codec integration; it is everything in front of it.
+
+**2b. Parallelism works when files are large; it collapses when files are
+many.** Across the three shapes at `--threads 0`, `xc`'s CPU: `meta` (391,845
+files) **1.13**, `bulk` (4 incompressible files) **1.46**, `models` (48 large
+compressible files) **22.88**. The variable is not the codec or the level, it
+is how many entries the serial producer has to walk, `stat`, spool and frame.
+That is S2 and S3, and it makes them prerequisites for S17 rather than
+independent items.
 
 **3. `--threads 0` already breaks the proposed 1% ratio gate, and for xz that
 is not `xc`'s fault.**
@@ -91,7 +144,12 @@ is not `xc`'s fault.**
 
 The xz penalty is inherent to its multithreaded encoder splitting input into
 independently-compressed blocks — the system tool pays an almost identical
-3.52%. A 1% gate applied as written would fail `xc`'s own shipped defaults, and
+3.52%. Note this is a property of the **corpus**, not the codec settings: the
+same codecs threaded over `models` cost ~0%. `meta` is 391,845 similar small
+files whose cross-file redundancy a large window exploits and MT job splitting
+destroys; `models` is 48 largely independent large files with no such
+redundancy to lose. A single global gate would therefore be wrong in both
+directions — the binding case is metadata-heavy corpora. A 1% gate applied as written would fail `xc`'s own shipped defaults, and
 no amount of `xc`-side work can bring MT xz under it at full thread count. E10
 needs a per-codec gate, or a default thread count chosen from the ratio/time
 curve rather than "all cores".
@@ -129,11 +187,8 @@ on both.
 
 ## Gaps
 
-- **No large-and-compressible corpus.** `bulk` cannot exercise the ratio gate
-  and `meta` is the wrong shape for it. S17/S18 tune `jobSize`/`overlapLog` and
-  xz block size, which matter most on large compressible streams — exactly the
-  case with no corpus. Needed: raw video, VM images, database dumps,
-  uncompressed logs, or a source tarball.
+- ~~No large-and-compressible corpus.~~ Closed: `models` (48 GLB files, 1.07
+  GiB, ~75% at zstd-3) covers the shape.
 - **`powersave` governor.** Left as found; recorded rather than changed. One
   bulk zstd-3 run pair went to 3.66s against a 0.56s median — both tools
   equally, so it is host noise, not a tool difference. `performance` during

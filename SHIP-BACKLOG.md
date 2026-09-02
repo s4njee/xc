@@ -592,19 +592,49 @@ Acceptance:
   `tests/extract.rs` pass unmodified, and both staged and `--here` restores
   round-trip identically
 
-**What is left**, at 15.5 syscalls per file against tar's 4.2:
+**Buffered the tar reader too.** The crate reads a member as three separate
+calls — 512-byte header, data, padding — so an unbuffered reader turned every
+member into three tiny reads where GNU tar reads the stream in 10 KiB records.
+Wrapping it in `BufReader::with_capacity(job.buf_size, …)` removes them, and
+finally makes `--buf-size` mean something on the restore side.
+
+**It bought almost nothing, and that is the useful result.** Isolated A/B:
+
+| archive | before | after |
+| --- | ---:| ---:|
+| `split.tar` (uncompressed) | 22.28s | 21.54s (3%) |
+| `split.tar.zst` | 22.45s | 22.27s (noise) |
+
+For a compressed archive those three reads never reached the kernel — they were
+calls into the zstd decoder, which buffers already. Removing ~1.5 M syscalls
+changed the wall clock by 3% at best.
+
+**Restore is no longer syscall-bound.** It is CPU-bound, and the gap is
+userspace work per member:
+
+| restore of 391,845 files | wall | CPU | CPU per file |
+| --- | ---:| ---:| ---:|
+| `xc` | 22.21s | 21.46s | **54.8 µs** |
+| GNU `tar` | 6.81s | 7.71s | **19.7 µs** |
+
+Both are CPU-bound (CPU ≈ wall). Further syscall trimming will not move this;
+the remaining 35 µs per member is allocation and bookkeeping — `PathBuf` joins
+per member, the validator's `HashSet<PathBuf>` insert per member, the staged
+entry list that grows to one record per member. **That is where a further pass
+should start, not on the syscall counts below.**
+
+**What is left syscall-wise**, at 12.5 per file against tar's 4.2:
 
 | per file | `xc` | GNU tar | |
 | --- | ---:| ---:| --- |
-| `read` | 3.0 | 0.1 | tar reads the stream in large blocks; `xc` reads per member |
 | `statx` | 3.0 | 0 | conflict-policy checks on the destination path |
 | `openat`/`close` | 2.1 | 1.0 | staged write plus the `linkat` install |
 | `chmod` | 1.0 | 0 | metadata applied as a separate step rather than on the open descriptor |
 
 Part of that is A2 and cannot go: staging a member and installing it with
 `linkat` is two operations where `tar` does one, and that is what makes an
-interrupted restore leave nothing behind. The `read` and `chmod` counts are not
-inherent and are where a further pass should start.
+interrupted restore leave nothing behind. But on the evidence above, none of it
+is worth chasing before the userspace cost is.
 
 ### S5 — Buffer extraction writes to the configured size · P2 · S
 

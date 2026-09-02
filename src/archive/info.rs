@@ -248,6 +248,8 @@ fn write_human(report: &InfoReport) -> Result<(), Error> {
 /// rather than from a spooled copy of the decoded tar. Temporary-space use is
 /// O(1) in archive size.
 fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error> {
+    // See `extract_tar`: unbuffered, each member costs three tiny reads.
+    let reader = std::io::BufReader::with_capacity(1 << 20, reader);
     let root = std::env::current_dir().map_err(Error::Io)?;
     let mut validator = super::extract::MemberValidator::new();
     let mut archive = ::tar::Archive::new(reader);
@@ -281,6 +283,7 @@ fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error>
 
 /// Collect tar members in one streaming pass, validated as they are read.
 fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), Error> {
+    let reader = std::io::BufReader::with_capacity(1 << 20, reader);
     let root = std::env::current_dir().map_err(Error::Io)?;
     let mut validator = super::extract::MemberValidator::new();
     let mut archive = ::tar::Archive::new(reader);

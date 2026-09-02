@@ -127,6 +127,12 @@ fn chdir(job: &Job) -> Result<(), Error> {
 /// late rejection cannot be undone, so it validates the whole archive first.
 /// That pass re-decodes the archive instead of spooling it.
 fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome, Error> {
+    // The tar crate reads a member as three separate calls -- 512-byte header,
+    // data, padding -- so an unbuffered reader turns every member into three
+    // tiny reads. GNU tar reads the stream in large records and slices members
+    // out of the buffer; this does the same, and finally makes `--buf-size`
+    // mean something on the restore side.
+    let reader = io::BufReader::with_capacity(job.buf_size, reader);
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
 
     if job.in_place {
@@ -723,6 +729,7 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
 /// are decoded rather than from a spooled copy. Temporary-space use is O(1) in
 /// archive size.
 fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
+    let reader = io::BufReader::with_capacity(job.buf_size, reader);
     let root = std::env::current_dir().map_err(Error::Io)?;
     let mut validator = MemberValidator::new();
     let mut archive = ::tar::Archive::new(reader);
@@ -1693,6 +1700,7 @@ fn remove_existing(out: &Path) -> Result<(), Error> {
 /// members are checked as they are read and `--member` requests are confirmed
 /// once the stream ends. Temporary-space use is O(1) in archive size.
 fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
+    let reader = io::BufReader::with_capacity(job.buf_size, reader);
     let root = std::env::current_dir().map_err(Error::Io)?;
     let mut validator = MemberValidator::new();
     let mut archive = ::tar::Archive::new(reader);

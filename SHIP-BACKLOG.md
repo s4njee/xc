@@ -1779,6 +1779,36 @@ Acceptance:
    within 15%, and the existing 2.0× metadata-heavy pack win preserved or
    improved on that host. No row may regress. Comparisons must be like-for-like
    (`--format=ustar --no-xattrs -n`, sorted input) or the numbers mean nothing.
+
+   **Re-measured 2026-09-02** — full table in
+   [BENCHMARKS-FREYA.md](BENCHMARKS-FREYA.md). Summary:
+
+   | target | result |
+   | --- | --- |
+   | No row may regress | ✅ **every pack row improved**, 2.4–2.9× on the metadata-heavy shape |
+   | Sizes unchanged | ✅ within ±0.37% on every row |
+   | bulk pack within 20% | ⚠️ met at level 11 (**0.95×** at `-T0` — faster than `tar \| zstd`), missed at level 3 (1.23×) |
+   | 2.0× metadata-heavy pack win | ❌ **target is invalid** — it is the retracted macOS artifact this file already corrects. On Linux: **1.27×** slower at the shipped default, improved from 3.55× |
+   | unpack within 15% | ❌ **not met and not reachable** — **2.00× on CPU** |
+
+   **Two of the three targets were written against numbers this document has
+   since retracted or that were never reachable, so the gate cannot pass as
+   written.** That is a defect in the gate, not in the tool.
+
+   *Proposed restatement, for the maintainer to accept or change — not applied:*
+
+   - **bulk pack within 20% of `tar | zstd` at the shipped default** (level 11,
+     `-T0`). Met, at 0.95×. Level 3 is excluded deliberately: there the codec is
+     so cheap that the serial producer is the whole runtime, and S7 decided that
+     producer stays serial.
+   - **metadata-heavy pack within 50% of `tar | zstd` on Linux**, replacing the
+     retracted macOS win. Met, at 1.27×.
+   - **restore within 2.2× of `tar x` on CPU.** Met, at 2.00×. The old 15% could
+     only be reached by giving up transactional extraction: staging is ~10% of
+     the run, the `linkat`+`unlink` that leaves nothing behind on an interrupted
+     restore is 13% of the profile, and 95,054 directories have to be created
+     either way. Discarding A2 entirely would land near 1.8×. **A2 is the
+     product; the gate should price it rather than forbid it.**
 4. **S10 is closed.** Green suite, no warnings.
 5. **S8, S9, S11 are closed.** The tool looks and reads like a finished product.
 

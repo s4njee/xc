@@ -490,3 +490,75 @@ Users who want `small`'s level with the machine's cores can still say
 
 Profile defaults are a versioned contract (`xc.profile.v1`), so changing this
 would need a schema bump regardless.
+
+
+---
+
+# Ship-gate re-measurement (2026-09-02)
+
+The S15 table above predates S2, S3, S22, S4, S24, S5 and S9. Gate item 3 asks
+for it to be re-measured, so here it is: same host, same corpora, same
+like-for-like rules (`--format=ustar --no-xattrs --no-recursion`, sorted `-T`
+list), median of 3.
+
+## Pack
+
+| corpus | level | threads | `xc` | `tar \| zstd` | ratio | S15 ratio |
+| --- | ---:| ---:| ---:| ---:| ---:| ---:|
+| bulk | 3 | 1 | 0.54s | 0.32s | 1.69× | 2.39× |
+| bulk | 3 | 0 | 0.38s | 0.31s | 1.23× | 1.93× |
+| meta | 3 | 1 | 5.33s | 2.85s | **1.87×** | 4.40× |
+| meta | 3 | 0 | 3.84s | 2.87s | **1.34×** | 3.81× |
+| bulk | 11 | 1 | 0.83s | 0.75s | 1.11× | 1.40× |
+| bulk | 11 | 0 | 0.55s | 0.58s | **0.95×** | 1.42× |
+| meta | 11 | 0 | 3.98s | 3.14s | **1.27×** | 3.55× |
+
+**Every row improved and none regressed.** The metadata-heavy rows moved most —
+2.4× to 2.9× better — which is where S2, S3 and S22 did their work. At the
+shipped `balanced` default (level 11, `-T0`) `xc` is now *faster* than
+`tar | zstd` on bulk: 0.55s against 0.58s.
+
+Archive sizes are within ±0.37% on every row, so nothing was bought with
+compression.
+
+`meta` at level 11 with one thread is not re-measured; it was `n=1` and 23.5s
+in the original table, and the `-T0` row is the one the default uses.
+
+## Restore
+
+`corpora/split`, 391,845 files, median of 5, interleaved:
+
+| | wall | CPU |
+| --- | ---:| ---:|
+| `xc unpack` | 16.26s | 15.14s |
+| `zstd -dc \| tar x` | 8.66s | 7.56s |
+| ratio | 1.88× | **2.00×** |
+
+Wall is noisy on this host — both arms spread across 7–34s — so CPU is the
+number to read. It agrees with the 7.63 CPU-s measured for GNU tar earlier in
+the day to within 1%.
+
+## What this means for the gate
+
+Gate item 3 has three targets. One is met, one is met at the shipped default
+and missed at a non-default level, and **one cannot be met as written**.
+
+- **"bulk pack within 20% of `tar | zstd`"** — met at level 11 (0.95× at `-T0`,
+  1.11× at `-T1`), missed at level 3 (1.23×, 1.69×). At level 3 the codec is so
+  cheap that `xc`'s serial producer is essentially the whole runtime; S7 decided
+  that producer stays serial, so this is the shape of the trade rather than an
+  outstanding defect.
+- **"the existing 2.0× metadata-heavy pack win preserved or improved"** — this
+  target is built on a number this repository has already retracted. The 2.0×
+  was macOS-only, and the same page records why: it measured APFS small-file
+  syscall cost and `bsdtar`, not an `xc` advantage. On Linux against GNU tar
+  the comparison has always run the other way. It is now **1.27×** slower at the
+  shipped default, improved from 3.55×. The target should be restated as a
+  Linux number or dropped.
+- **"unpack on `corpora/split` within 15%"** — **not met, and not reachable.**
+  It is 2.00× on CPU. The gap is not slack: staging costs about 10% of the run
+  (measured), the `linkat`+`unlink` that makes an interrupted restore leave
+  nothing behind is 13% of the profile, and 95,054 directories genuinely have
+  to be created. Discarding the A2 guarantee entirely would land near 1.8×.
+  Within 15% of `tar x` would require giving up transactional extraction, which
+  is the product.

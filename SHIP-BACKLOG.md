@@ -120,26 +120,21 @@ recording provenance (upstream `e7b2aa1`, tag `v0.20.0`) and
 (`ccad752`); it is 62 GB in the repo root and the only rule had been `/target`.
 A clean clone of the new `HEAD` builds, verified.
 
-**Remaining.** `HEAD` is still not the project:
-
-| | tracked | still uncommitted |
-|---|---|---|
-| `src/` files | 22 | **16** |
-| tracked files modified | — | **29** |
-
-ZIP, backup, sparse, links, manifest, password, profile, selection, xattrs,
-volumes, and the 7z worker pool exist only in one working tree. A clone gets a
-coherent but much older `xc`.
+**Closed except for CI (2026-09-02).** The working tree is clean, all 38
+source files are tracked, and a scratch `git clone` of `HEAD` builds — verified
+by cloning to a temp directory and running `cargo build --release` there, not
+by inspecting the index.
 
 Acceptance:
 
 - ~~`vendor/lzma-rust2` committed with `Cargo.toml`'s patch section~~ done
 - ~~`vendor/` records upstream revision and local delta~~ done
 - ~~`.gitignore` covers `corpora/`~~ done
-- The remaining 16 source files and 29 modified files are committed, so `HEAD`
-  builds the `xc` this backlog describes
-- CI builds from a scratch clone, not an incremental working tree, so a future
-  manifest/vendor split cannot ship silently
+- ~~The remaining source files are committed, so `HEAD` builds the `xc` this
+  backlog describes~~ done — 38/38 tracked, clean clone builds
+- **CI builds from a scratch clone**, not an incremental working tree, so a
+  future manifest/vendor split cannot ship silently — still open, and the only
+  thing keeping this story alive. There is no CI at all yet
 
 ### S14 — Keep the `lzma-rust2` fork minimal · P3 · S · Settled (2026-09-01)
 
@@ -1441,9 +1436,9 @@ Acceptance:
 
 `xc` is shippable when:
 
-1. **S13 is closed.** `HEAD` builds, but it is an older `xc`: 16 source files,
-   the vendored fork, and every recent feature live only in one working tree.
-   Nothing else on this list is real until the code is in git.
+1. **S13 is closed.** ~~`HEAD` is an older `xc`~~ — as of 2026-09-02 a scratch
+   clone builds the `xc` this backlog describes. What remains is CI doing that
+   clone build, so the hazard cannot come back unnoticed.
 2. ~~**S1 is closed.**~~ Done 2026-09-01 — `xc` can read the archives it
    writes, at any size.
 3. **S2–S4 are closed** and the baseline table is re-measured against both

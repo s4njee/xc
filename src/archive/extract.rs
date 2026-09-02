@@ -16,7 +16,9 @@ use tempfile::TempDir;
 use std::ffi::CString;
 use std::ffi::OsStr;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
@@ -173,13 +175,24 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
         }
-        let Some(stripped) = sanitize::strip_components(&normalized, job.strip_components) else {
-            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
-            continue;
-        };
         // A10: resolve sparse wrappers to the logical member name. Selection
         // was evaluated against the normalized pre-strip name.
-        let rel = sanitize::normalize_member(&stripped)?;
+        //
+        // With nothing stripped the name is already this function's own
+        // output, so re-normalizing only re-walks and re-allocates the same
+        // path. Stripping produces a genuinely different name and must be
+        // rechecked: dropping a leading component can expose a Windows drive
+        // prefix that was inert in the middle of a path.
+        let rel = if job.strip_components == 0 {
+            normalized
+        } else {
+            let Some(stripped) = sanitize::strip_components(&normalized, job.strip_components)
+            else {
+                io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+                continue;
+            };
+            sanitize::normalize_member(&stripped)?
+        };
         check_link_target(&entry, target.final_root(), &rel)?;
         let incoming = incoming_kind(entry.header().entry_type());
         if incoming != IncomingKind::File && pax_sparse.is_some() {
@@ -202,7 +215,7 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
                 }
             };
         progress.log_entry(job, rel.display(), Some(display_size));
-        progress.set_message(rel.display().to_string());
+        progress.set_message(rel.display());
         progress.inc(1);
         let ty = entry.header().entry_type();
         if ty.is_hard_link() {
@@ -240,7 +253,14 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
                 path: target.final_root().join(&rel),
                 metadata,
             });
-        } else if restore_metadata(&out, &metadata, job.metadata, job.strict_metadata)? {
+        } else if restore_metadata(
+            &out,
+            &metadata,
+            job.metadata,
+            job.strict_metadata,
+            // Hard links were diverted above, so a link here is a symlink.
+            incoming == IncomingKind::Link,
+        )? {
             skipped += 1;
         }
     }
@@ -256,6 +276,7 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             &pending.metadata,
             job.metadata,
             job.strict_metadata,
+            false,
         )? {
             skipped += 1;
         }
@@ -303,16 +324,17 @@ struct PendingHardLink {
     metadata: RestoreMetadata,
 }
 
+/// `is_symlink` is supplied by the caller rather than discovered here. Every
+/// caller already knows the member's type from the archive header, and asking
+/// the filesystem for it cost a `statx` per member -- one of the three that
+/// restore was issuing for every file.
 pub(crate) fn restore_metadata(
     path: &Path,
     metadata: &RestoreMetadata,
     policy: MetadataPolicy,
     strict: bool,
+    is_symlink: bool,
 ) -> Result<bool, Error> {
-    let is_symlink = fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false);
-
     #[cfg(unix)]
     if policy.mode && !is_symlink {
         if let Some(mode) = metadata.mode {
@@ -436,7 +458,7 @@ pub(crate) fn apply_directory_metadata(
     directories.sort_by_key(|directory| std::cmp::Reverse(directory.path.components().count()));
     let mut dropped = false;
     for directory in directories {
-        dropped |= restore_metadata(&directory.path, &directory.metadata, policy, strict)?;
+        dropped |= restore_metadata(&directory.path, &directory.metadata, policy, strict, false)?;
     }
     Ok(dropped)
 }
@@ -628,14 +650,12 @@ fn materialize_tar_entry<R: Read>(
 /// is reached, before anything it would have written is committed.
 pub(crate) struct MemberValidator {
     plan: sanitize::MemberPlan,
-    members: HashSet<PathBuf>,
 }
 
 impl MemberValidator {
     pub(crate) fn new() -> Self {
         Self {
             plan: sanitize::MemberPlan::new(),
-            members: HashSet::new(),
         }
     }
 
@@ -650,14 +670,17 @@ impl MemberValidator {
     ) -> Result<(), Error> {
         self.plan.add(rel)?;
         check_link_target(entry, root, rel)?;
-        self.members.insert(rel.to_path_buf());
         Ok(())
     }
 
     /// Members seen so far. Complete only once the stream is exhausted, which
     /// is why `--member` requests are confirmed at end of stream.
     pub(crate) fn members(&self) -> &HashSet<PathBuf> {
-        &self.members
+        self.plan.members()
+    }
+
+    pub(crate) fn into_members(self) -> HashSet<PathBuf> {
+        self.plan.into_members()
     }
 }
 
@@ -720,7 +743,7 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
         let rel = sanitize::normalize_member(&member_rel)?;
         validator.accept(&entry, root, &rel)?;
     }
-    Ok(validator.members)
+    Ok(validator.into_members())
 }
 
 /// Verify an archive in one streaming pass.
@@ -1060,7 +1083,7 @@ impl TreeTransaction {
         let result = self.commit_inner(&mut journal);
         set_transaction_committing(false);
         if result.is_err() || super::was_interrupted() {
-            journal.rollback();
+            self.rollback(&mut journal);
             if super::was_interrupted() {
                 return Err(Error::Interrupted);
             }
@@ -1080,8 +1103,15 @@ impl TreeTransaction {
         }
         // Move leaves first. Directories are created afterwards, which avoids
         // moving a staged directory out from underneath its staged children.
+        //
+        // Both trees are held open as descriptor stacks for the whole commit.
+        // Installing a leaf then costs one `linkat` and one `unlinkat` against
+        // an already-open parent on each side, and changing directory costs
+        // only the components that actually differ from the last one.
         #[cfg(unix)]
-        let mut cache = ParentCache::default();
+        let mut dest = DirStack::new(&self.final_root, true)?;
+        #[cfg(unix)]
+        let mut stage = DirStack::new(self.stage.path(), false)?;
         for entry in self
             .entries
             .iter()
@@ -1091,7 +1121,9 @@ impl TreeTransaction {
                 entry,
                 journal,
                 #[cfg(unix)]
-                &mut cache,
+                &mut dest,
+                #[cfg(unix)]
+                &mut stage,
             )?;
             if super::was_interrupted() {
                 return Err(Error::Interrupted);
@@ -1102,7 +1134,12 @@ impl TreeTransaction {
             .iter()
             .filter(|entry| entry.incoming == IncomingKind::Directory)
         {
-            self.commit_directory(entry, journal)?;
+            self.commit_directory(
+                entry,
+                journal,
+                #[cfg(unix)]
+                &mut dest,
+            )?;
             if super::was_interrupted() {
                 return Err(Error::Interrupted);
             }
@@ -1110,20 +1147,64 @@ impl TreeTransaction {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn commit_leaf(
         &self,
         entry: &StagedEntry,
         journal: &mut CommitJournal,
-        #[cfg(unix)] cache: &mut ParentCache,
+        dest: &mut DirStack,
+        stage: &mut DirStack,
+    ) -> Result<(), Error> {
+        let parent_rel = entry.rel.parent().unwrap_or(Path::new(""));
+        let leaf = entry.rel.file_name().ok_or_else(|| {
+            Error::unsafe_path(&entry.rel, "member has no final path component")
+        })?;
+        if entry.action == ConflictAction::Replace {
+            let final_path = self.final_root.join(&entry.rel);
+            backup_existing(
+                &self.final_root,
+                &final_path,
+                &self.stage,
+                &entry.rel,
+                journal,
+            )?;
+            // A backup renames the destination out of the way, which can
+            // invalidate a descriptor either stack is holding. Rare enough
+            // that dropping both and re-walking is the honest thing to do.
+            dest.reset();
+            stage.reset();
+        }
+        // Raw descriptors, because the two stacks cannot be borrowed at once.
+        // Both stay valid until the next `descend`, which is after the link.
+        let dest_fd = dest.descend(parent_rel, journal)?.as_raw_fd();
+        let stage_fd = stage.descend(parent_rel, journal)?.as_raw_fd();
+        // There used to be an `exists()` probe here -- a `statx` per member --
+        // to catch a destination that appeared while the restore was staged.
+        // `linkat` without AT_SYMLINK_FOLLOW already refuses to replace, so
+        // the probe was both redundant and racy: this reports the same
+        // conflict, decided atomically by the kernel.
+        link_staged_leaf(stage_fd, dest_fd, leaf).map_err(|e| {
+            let final_path = self.final_root.join(&entry.rel);
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Error::conflict(
+                    &final_path,
+                    "destination changed while extraction was staged",
+                )
+            } else {
+                Error::io_path(&final_path, e)
+            }
+        })?;
+        journal.installed_leaves += 1;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn commit_leaf(
+        &self,
+        entry: &StagedEntry,
+        journal: &mut CommitJournal,
     ) -> Result<(), Error> {
         let final_path = self.final_root.join(&entry.rel);
-        #[cfg(unix)]
-        cache.ensure(
-            &self.final_root,
-            entry.rel.parent().unwrap_or(Path::new("")),
-            journal,
-        )?;
-        #[cfg(not(unix))]
         ensure_directory_relative(
             &self.final_root,
             entry.rel.parent().unwrap_or(Path::new("")),
@@ -1144,15 +1225,9 @@ impl TreeTransaction {
             ));
         }
         let staged = self.stage.path().join(&entry.rel);
-        move_staged_leaf(
-            &self.final_root,
-            &staged,
-            &entry.rel,
-            #[cfg(unix)]
-            cache,
-        )
-        .map_err(|e| Error::io_path(&final_path, e))?;
-        journal.created_files.push(final_path);
+        move_staged_leaf(&self.final_root, &staged, &entry.rel)
+            .map_err(|e| Error::io_path(&final_path, e))?;
+        journal.installed_leaves += 1;
         Ok(())
     }
 
@@ -1160,9 +1235,10 @@ impl TreeTransaction {
         &self,
         entry: &StagedEntry,
         journal: &mut CommitJournal,
+        #[cfg(unix)] dest: &mut DirStack,
     ) -> Result<(), Error> {
-        let final_path = self.final_root.join(&entry.rel);
         if entry.action == ConflictAction::Replace {
+            let final_path = self.final_root.join(&entry.rel);
             backup_existing(
                 &self.final_root,
                 &final_path,
@@ -1170,23 +1246,49 @@ impl TreeTransaction {
                 &entry.rel,
                 journal,
             )?;
+            #[cfg(unix)]
+            dest.reset();
         }
+        #[cfg(unix)]
+        {
+            dest.descend(&entry.rel, journal)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
         ensure_directory_relative(&self.final_root, &entry.rel, journal)
+    }
+
+    /// Undo a commit that failed partway.
+    ///
+    /// Leaves are installed in `entries` order with directories filtered out,
+    /// so a count names every file that was created. Retaining a `PathBuf` per
+    /// member for a path taken only on failure cost an allocation each and
+    /// tens of megabytes on a large restore.
+    fn rollback(&self, journal: &mut CommitJournal) {
+        let installed: Vec<&StagedEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.incoming != IncomingKind::Directory)
+            .take(journal.installed_leaves)
+            .collect();
+        for entry in installed.into_iter().rev() {
+            let _ = fs::remove_file(self.final_root.join(&entry.rel));
+        }
+        journal.rollback();
     }
 }
 
 #[derive(Default)]
 struct CommitJournal {
-    created_files: Vec<PathBuf>,
+    /// How many leaves have been installed, in `entries` order. See
+    /// `TreeTransaction::rollback`.
+    installed_leaves: usize,
     created_dirs: Vec<PathBuf>,
     backups: Vec<(PathBuf, PathBuf)>,
 }
 
 impl CommitJournal {
     fn rollback(&mut self) {
-        for path in self.created_files.iter().rev() {
-            let _ = fs::remove_file(path);
-        }
         for (backup, original) in self.backups.iter().rev() {
             let _ = fs::rename(backup, original);
         }
@@ -1215,35 +1317,16 @@ fn backup_existing(
 /// Create destination directories relative to a no-follow root handle. The
 /// fallback is intentionally conservative: it rechecks each existing parent
 /// and rejects a symlink rather than traversing it.
+/// The Unix commit path walks the chain with `DirStack` instead, which reuses
+/// the descriptors it already holds.
+#[cfg(not(unix))]
 fn ensure_directory_relative(
     root: &Path,
     rel: &Path,
     journal: &mut CommitJournal,
 ) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        let mut dir = open_directory_no_follow(root)?;
-        let mut assembled = PathBuf::new();
-        for component in rel.components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(Error::unsafe_path(rel, "invalid destination component"));
-            };
-            assembled.push(name);
-            match mkdir_at(&dir, name) {
-                Ok(()) => journal.created_dirs.push(root.join(&assembled)),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(Error::io_path(root.join(&assembled), err)),
-            }
-            dir = open_child_directory_no_follow(&dir, name)
-                .map_err(|e| Error::io_path(root.join(&assembled), e))?;
-        }
-        return Ok(());
-    }
-    #[cfg(not(unix))]
-    {
-        let path = root.join(rel);
-        ensure_directory(&path, journal)
-    }
+    let path = root.join(rel);
+    ensure_directory(&path, journal)
 }
 
 #[cfg(unix)]
@@ -1304,108 +1387,136 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
     c_name(path.as_os_str())
 }
 
-/// Remembers the directory a member was just installed into.
+/// The destination (or staging) directory chain, held open as a stack of
+/// descriptors.
 ///
-/// Committing walked the whole chain from the destination root for every
-/// member: one `openat` per path component, per file. Members arrive in sorted
-/// order, so consecutive ones nearly always share a parent, and the walk is
-/// pure repetition.
+/// Members arrive grouped by directory, and consecutive directories normally
+/// differ only in their last component. The previous cache remembered one
+/// parent and re-walked from the root whenever it changed: an `open` on the
+/// root plus a `mkdirat` and an `openat` per component. In a tree averaging
+/// four files per directory that walk ran once every four members -- 95k
+/// full-depth walks on the 391,845-member corpus, which the profile showed
+/// as roughly a sixth of the entire restore.
 ///
-/// The cache only ever holds a descriptor produced by that same no-follow walk
-/// and is keyed on the exact relative parent path, so a hit reuses a directory
-/// that was already validated rather than re-resolving a path — the safety
-/// property is unchanged.
+/// Keeping the chain open turns a directory change into work proportional to
+/// the components that actually differ, which is usually one.
 ///
-/// It needs no invalidation because of how `commit_inner` is ordered: every
-/// leaf is installed before any directory is committed, so no directory can
-/// move out from under a cached descriptor while the cache is live. The cache
-/// does not outlive that loop.
+/// It needs no invalidation from the leaf loop: `commit_inner` installs every
+/// leaf before it commits any directory, so no directory can move out from
+/// under a held descriptor. The one thing that can is a backup renaming a
+/// destination aside, and both call sites `reset` when that happens.
 #[cfg(unix)]
-#[derive(Default)]
-pub(crate) struct ParentCache {
-    key: Option<PathBuf>,
-    dir: Option<File>,
-    ensured: Option<PathBuf>,
+struct DirStack {
+    root_path: PathBuf,
+    root: File,
+    /// Components of the currently open chain, parallel to `dirs`.
+    names: Vec<OsString>,
+    dirs: Vec<File>,
+    /// Whether a missing component should be created. True for the
+    /// destination, false for the staging tree, where every directory was
+    /// already made when the member was staged.
+    create: bool,
 }
 
 #[cfg(unix)]
-impl ParentCache {
-    /// Create the destination directory chain for `parent_rel`, unless the
-    /// previous member already did. Consecutive members share a parent, so
-    /// without this every member re-walked the chain issuing a `mkdirat` that
-    /// returned `EEXIST` and an `openat` for each component.
-    fn ensure(
-        &mut self,
-        root: &Path,
-        parent_rel: &Path,
-        journal: &mut CommitJournal,
-    ) -> Result<(), Error> {
-        if self.ensured.as_deref() == Some(parent_rel) {
-            return Ok(());
-        }
-        ensure_directory_relative(root, parent_rel, journal)?;
-        self.ensured = Some(parent_rel.to_path_buf());
-        Ok(())
+impl DirStack {
+    fn new(root: &Path, create: bool) -> Result<Self, Error> {
+        Ok(Self {
+            root_path: root.to_path_buf(),
+            root: open_directory_no_follow(root)?,
+            names: Vec::new(),
+            dirs: Vec::new(),
+            create,
+        })
     }
 
-    fn open(&mut self, root: &Path, parent_rel: &Path) -> io::Result<&File> {
-        if self.key.as_deref() != Some(parent_rel) {
-            let mut parent = open_directory_no_follow(root).map_err(|e| match e {
-                Error::IoPath { source, .. } => source,
-                other => io::Error::other(other.to_string()),
-            })?;
-            for component in parent_rel.components() {
-                let std::path::Component::Normal(name) = component else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid member path",
-                    ));
-                };
-                parent = open_child_directory_no_follow(&parent, name)?;
+    /// Drop the whole cached chain. Used when something outside this stack
+    /// may have renamed a directory it is holding open.
+    fn reset(&mut self) {
+        self.names.clear();
+        self.dirs.clear();
+    }
+
+    /// A descriptor for `rel` beneath the root, reusing however much of the
+    /// open chain `rel` still shares.
+    fn descend(&mut self, rel: &Path, journal: &mut CommitJournal) -> Result<&File, Error> {
+        let mut wanted: Vec<&OsStr> = Vec::new();
+        for component in rel.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::unsafe_path(rel, "invalid destination component"));
+            };
+            wanted.push(name);
+        }
+        let mut shared = 0;
+        while shared < self.names.len()
+            && shared < wanted.len()
+            && self.names[shared].as_os_str() == wanted[shared]
+        {
+            shared += 1;
+        }
+        self.names.truncate(shared);
+        self.dirs.truncate(shared);
+        for name in &wanted[shared..] {
+            let parent = self.dirs.last().unwrap_or(&self.root);
+            if self.create {
+                match mkdir_at(parent, name) {
+                    Ok(()) => journal.created_dirs.push(self.assemble(name)),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(Error::io_path(self.assemble(name), err)),
+                }
             }
-            self.dir = Some(parent);
-            self.key = Some(parent_rel.to_path_buf());
+            let child = open_child_directory_no_follow(self.dirs.last().unwrap_or(&self.root), name)
+                .map_err(|e| Error::io_path(self.assemble(name), e))?;
+            self.dirs.push(child);
+            self.names.push(name.to_os_string());
         }
-        Ok(self.dir.as_ref().expect("parent cached above"))
+        Ok(self.dirs.last().unwrap_or(&self.root))
+    }
+
+    /// The full path of a child of the currently open chain. Only used to
+    /// name a directory in the journal or in an error, both rare.
+    fn assemble(&self, name: &OsStr) -> PathBuf {
+        let mut path = self.root_path.clone();
+        path.extend(&self.names);
+        path.push(name);
+        path
     }
 }
 
-fn move_staged_leaf(
-    root: &Path,
-    staged: &Path,
-    rel: &Path,
-    #[cfg(unix)] cache: &mut ParentCache,
-) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let parent_rel = rel.parent().unwrap_or(Path::new(""));
-        let leaf = rel
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing member name"))?;
-        let parent = cache.open(root, parent_rel)?;
-        let from = c_path(staged)?;
-        let to = c_name(leaf)?;
-        // linkat is an atomic no-replace install: an attacker creating the
-        // destination wins with EEXIST instead of being overwritten.
-        let rc = unsafe {
-            libc::linkat(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                parent.as_raw_fd(),
-                to.as_ptr(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        fs::remove_file(staged)?;
-        return Ok(());
+/// Install one staged leaf into the destination, both parents already open.
+///
+/// `linkat` without `AT_SYMLINK_FOLLOW` is an atomic no-replace install: an
+/// attacker who creates the destination first wins with `EEXIST` rather than
+/// being silently overwritten. Addressing both sides by descriptor also keeps
+/// the kernel from resolving a full path twice per member.
+#[cfg(unix)]
+fn link_staged_leaf(stage_fd: RawFd, dest_fd: RawFd, leaf: &OsStr) -> io::Result<()> {
+    let name = c_name(leaf)?;
+    // SAFETY: both descriptors are open directories owned by the caller's
+    // stacks, and `name` is NUL-terminated and alive across both calls.
+    let rc = unsafe {
+        libc::linkat(
+            stage_fd,
+            name.as_ptr(),
+            dest_fd,
+            name.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
-    #[cfg(not(unix))]
-    {
-        fs::rename(staged, root.join(rel))
+    // SAFETY: as above.
+    let rc = unsafe { libc::unlinkat(stage_fd, name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn move_staged_leaf(root: &Path, staged: &Path, rel: &Path) -> io::Result<()> {
+    fs::rename(staged, root.join(rel))
 }
 
 fn move_existing_to_backup(root: &Path, rel: &Path, backup: &Path) -> io::Result<()> {

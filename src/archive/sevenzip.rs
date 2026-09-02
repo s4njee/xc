@@ -407,7 +407,7 @@ fn handle_entry(
             eprintln!("{}", rel.display());
         }
     }
-    progress.set_message(rel.display().to_string());
+    progress.set_message(rel.display());
     progress.inc(1);
     if !opts.write {
         io::copy(data, &mut io::sink())
@@ -450,7 +450,7 @@ fn handle_entry(
     let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
     io::copy(data, &mut file).map_err(|e| Error::io_path(&out, e))?;
     drop(file);
-    restore_metadata(&out, &metadata, opts.metadata, opts.strict_metadata)
+    restore_metadata(&out, &metadata, opts.metadata, opts.strict_metadata, false)
 }
 
 /// 7z publishes a complete member table before decoding, so validate that
@@ -872,7 +872,7 @@ fn log_entry(job: &Job, entry: &SourceEntry, progress: &crate::progress::Progres
         }
     });
     progress.log_entry(job, entry.name.display(), size);
-    progress.set_message(entry.name.display().to_string());
+    progress.set_message(entry.name.display());
 }
 
 fn reject_unapproved_partial(job: &Job, skipped: u32) -> Result<(), Error> {

@@ -623,6 +623,10 @@ per member, the validator's `HashSet<PathBuf>` insert per member, the staged
 entry list that grows to one record per member. **That is where a further pass
 should start, not on the syscall counts below.**
 
+> **Wrong on both counts.** Profiling put that bookkeeping at ~6% and the
+> commit phase at 42%, and there were still 30 syscalls per file to remove, not
+> zero. See "Where the userspace time actually goes" below.
+
 **What is left syscall-wise**, at 12.5 per file against tar's 4.2:
 
 | per file | `xc` | GNU tar | |
@@ -663,6 +667,133 @@ Part of the syscall gap is A2 and cannot go: staging a member and installing it
 with `linkat` is two operations where `tar` does one, and that is what makes an
 interrupted restore leave nothing behind. But on the evidence above, none of it
 is worth chasing before the userspace cost is.
+
+### Where the userspace time actually goes (2026-09-02)
+
+The line above — that the remaining cost is "allocation and bookkeeping,
+`PathBuf` joins, the validator's `HashSet<PathBuf>` insert" — was a guess, and
+profiling contradicted it. **Those together were about 6% of the run. The
+commit phase was 42%.**
+
+There is no `perf` on freya and `yama/ptrace_scope=1` blocks attaching to a
+sibling, so the profile came from sampling the main thread with `gdb` while the
+restore ran, launched through a shim that calls `prctl(PR_SET_PTRACER_ANY)`
+(`scripts/`-adjacent helpers live in the bench workspace). ~960 samples over
+three runs. Crude, but a 22-second CPU-bound run does not need better
+resolution to say which call site is worth opening.
+
+Baseline, by the frame `extract_tar` called directly:
+
+| | share |
+| --- | ---:|
+| `TreeTarget::commit` | **41.8%** |
+| `materialize_tar_entry` | 29.5% |
+| `restore_metadata` | 10.3% |
+| `prepare_member` | 6.9% |
+| `MemberValidator::accept` | 4.3% |
+| `normalize_member` | 1.0% |
+| `progress::set_message` | 0.4% |
+
+Inside commit, the surprise was directory work: `mkdir_at` 9.4%,
+`open_child_directory_no_follow` 6.0%, `ensure_directory_relative` 2.1% —
+**about a sixth of the whole restore spent walking directory chains**, in a
+phase that S24 had already been through.
+
+**Why the corpus shape mattered.** `corpora/split` is 391,845 files in 95,054
+directories, essentially all at depth 4 — **4.1 files per directory**. The
+parent cache from S24 held exactly one entry, so it missed on roughly every
+fourth member, and every miss re-walked the chain *from the root*: an `open`
+plus a `mkdirat` and an `openat` per component. Then `commit_directory` ran the
+same full walk for all 95,054 directories with no cache at all. A cache sized
+for "consecutive members share a parent" does nothing for a tree that changes
+directory every four members.
+
+**`DirStack`.** Both trees are now held open as a stack of descriptors for the
+whole commit, and a directory change costs only the components that actually
+differ — normally one. The same machinery serves the staging side, so a member
+is installed with `linkat`/`unlinkat` between two already-open parents instead
+of making the kernel resolve two full paths.
+
+Two further removals fell out of it:
+
+- **The per-leaf `exists()` probe is gone.** It was a `statx` per member
+  guarding against a destination appearing while the restore was staged.
+  `linkat` without `AT_SYMLINK_FOLLOW` already refuses to replace, so the probe
+  was redundant *and* racy; `EEXIST` now reports the same conflict, decided
+  atomically by the kernel. Strictly safer, one syscall cheaper.
+- **`restore_metadata` no longer stats to learn the member type.** Every caller
+  already knew it from the archive header.
+
+And the journal stopped retaining a `PathBuf` per installed leaf for a rollback
+path that is almost never taken; leaves are installed in `entries` order, so a
+count names them all.
+
+**Then the bookkeeping, which was the original target.** The validator kept a
+`HashSet<PathBuf>` holding exactly the same paths as the member plan's own set
+— two allocations, two hashes and two 391k-entry tables per restore, for one
+set of names. `normalize_member` rewrote every path to swap backslashes that
+almost never exist, and built an upper-cased `String` per component to compare
+against seven short literals. `portable_collision_key` ran NFC normalization
+and Unicode case folding over names that are ASCII. And with
+`--strip-components 0` — the default — the member name was normalized twice,
+the second time on `normalize_member`'s own output.
+
+The second normalize is skipped **only** when nothing is stripped. Stripping
+produces a genuinely different name that has to be rechecked: dropping a
+leading component can expose a Windows drive prefix that was inert mid-path.
+
+Three arms, interleaved, n=5, `corpora/split` restored from `.tar.zst`. Wall
+clock on this host has ZFS flush noise in it, so CPU is the number to read:
+
+| arm | wall | CPU | CPU/file |
+| --- | ---:| ---:| ---:|
+| baseline | 23.57s | 21.92s | 55.9 µs |
+| + commit phase | 19.55s | 18.27s | 46.6 µs |
+| + bookkeeping | **19.25s** | **17.54s** | **44.8 µs** |
+| GNU `tar` | 7.00s | 7.63s | 19.5 µs |
+
+**1.25× on CPU, and the gap to GNU tar is 2.3× rather than 2.9×.** The
+bookkeeping work — what this pass set out to do — accounts for 0.73 CPU-s of
+the 4.4 saved. The commit phase accounted for the rest.
+
+Syscalls per file (`strace -f -c`, whole run; this counts more than the older
+S24 table, which did not follow threads, so read it against itself):
+
+| per file | baseline | now |
+| --- | ---:| ---:|
+| `openat` | 6.85 | **3.21** |
+| `close` | 6.85 | **3.21** |
+| `statx` | 6.15 | **3.91** |
+| `mkdirat` | 2.42 | **0.49** |
+| `linkat` | 1.00 | 1.00 |
+| **total** | **29.89** | **18.43** |
+
+`mkdirat` at 0.49 is 2 × 95,054 — one pass in the leaf loop and one in the
+directory loop, against 95,054 directories that genuinely have to be created.
+That is the floor without tracking which directories the leaf loop already
+made.
+
+**Verified unchanged:** the restored tree is byte-identical to the corpus and
+its 486,899 entries carry identical type, mode, size and mtime to a baseline
+restore. All 22 tests in `tests/extract.rs` pass unmodified, plus new unit
+tests pinning the rewritten device-name check and the collision-key fast path
+against the Unicode path it skips.
+
+**Where a next pass should start**, from the profile of the shipped code:
+
+| | share |
+| --- | ---:|
+| `materialize_tar_entry` | 36.0% — the writes themselves; see S5 |
+| `TreeTarget::commit` | 33.7% — of which `linkat`/`unlinkat` 13.5% is A2, `mkdir_at` 8.4% is real directory creation |
+| `restore_metadata` | ~10% — `set_mtime` is 6.7%, a path-resolved `utimensat` per file |
+| `prepare_output_path` | 7.9% — the same single-parent memo problem, now on the staging side |
+
+Two of those are tractable. `restore_metadata` applies mode and mtime by path
+after the file is closed; doing it on the descriptor that is still open in
+`materialize_tar_entry` would drop two path resolutions per member.
+`prepare_output_path` is exactly the case `DirStack` just fixed, one phase
+earlier. The rest — the writes, the `linkat`, the 95k `mkdir` — is work the job
+actually requires.
 
 ### S5 — Buffer extraction writes to the configured size · P2 · S
 

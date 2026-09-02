@@ -9,6 +9,10 @@ const MAX_PLANNED_PATH_BYTES: usize = 64 * 1024 * 1024;
 /// separate from the actual writer: every member name and declared shape is
 /// accepted before extraction begins materializing member data.
 pub(crate) struct MemberPlan {
+    /// Doubles as the archive's member list. `MemberValidator` used to keep
+    /// its own `HashSet<PathBuf>` alongside this one holding exactly the same
+    /// paths, which cost a second allocation, a second hash and a second
+    /// table of one entry per member.
     exact: HashSet<PathBuf>,
     portable: HashSet<String>,
     members: usize,
@@ -54,14 +58,57 @@ impl MemberPlan {
         }
         Ok(())
     }
+
+    /// Every member accepted so far.
+    pub(crate) fn members(&self) -> &HashSet<PathBuf> {
+        &self.exact
+    }
+
+    pub(crate) fn into_members(self) -> HashSet<PathBuf> {
+        self.exact
+    }
 }
 
 fn portable_collision_key(path: &Path) -> String {
+    // NFC normalization and Unicode case folding are both identity operations
+    // on ASCII, which is what nearly every member name is. Taking the fast
+    // path avoids two passes over the string and two extra allocations per
+    // member.
+    let text = path.to_string_lossy();
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization;
-    path.to_string_lossy()
-        .nfc()
-        .collect::<String>()
-        .to_lowercase()
+    text.nfc().collect::<String>().to_lowercase()
+}
+
+/// Whether a path component is a Windows reserved device name.
+///
+/// Checked without allocating: the old form built an upper-cased `String` for
+/// every component of every member just to compare it against seven short
+/// literals. Reserved names are 3, 4 or 6 bytes, so a length test rejects
+/// essentially every real component before it looks at the contents.
+fn is_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.']);
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+                && matches!(bytes[3], b'1'..=b'9')
+        }
+        6 => stem.eq_ignore_ascii_case("CLOCK$"),
+        _ => false,
+    }
 }
 
 /// Convert the separator spelling used by archive formats into a portable
@@ -76,7 +123,13 @@ pub fn normalize_member(path: &Path) -> Result<PathBuf, Error> {
         // spell the ASCII-only Windows prefixes or reserved device names.
         return sanitize_member(path);
     };
-    let portable = text.replace('\\', "/");
+    // Backslashes are vanishingly rare in real member names, so only pay for
+    // a rewritten copy of the path when there is actually one to rewrite.
+    let portable: std::borrow::Cow<'_, str> = if text.contains('\\') {
+        std::borrow::Cow::Owned(text.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     if portable.starts_with("//") {
         return Err(Error::unsafe_path(path, "Windows UNC path"));
     }
@@ -86,24 +139,11 @@ pub fn normalize_member(path: &Path) -> Result<PathBuf, Error> {
         return Err(Error::unsafe_path(path, "Windows drive prefix"));
     }
     for component in portable.split('/') {
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches([' ', '.'])
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
-            || stem
-                .strip_prefix("COM")
-                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-            || stem
-                .strip_prefix("LPT")
-                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-        {
+        if is_reserved_device_name(component) {
             return Err(Error::unsafe_path(path, "Windows reserved device name"));
         }
     }
-    sanitize_member(Path::new(&portable))
+    sanitize_member(Path::new(portable.as_ref()))
 }
 
 /// Normalize a symlink target while retaining `..` components for the caller's
@@ -285,6 +325,48 @@ mod tests {
             normalize_member(Path::new(r"dir\\file")).unwrap(),
             PathBuf::from("dir/file")
         );
+    }
+
+    /// The device-name check was rewritten to compare in place rather than
+    /// build an upper-cased `String` per component. It guards a real hazard on
+    /// Windows destinations, so pin both what it rejects and what it lets by.
+    #[test]
+    fn reserved_device_names_are_rejected_in_any_case_or_position() {
+        for name in [
+            "CON", "con", "Con", "PRN", "AUX", "NUL", "CLOCK$", "clock$", "COM1", "com9", "LPT1",
+            "lpt9", "con.txt", "COM1.tar.gz", "nul.", "con ", "aux. .",
+        ] {
+            assert!(
+                is_reserved_device_name(name),
+                "{name} should be a reserved device name"
+            );
+            assert!(
+                normalize_member(Path::new(&format!("dir/{name}"))).is_err(),
+                "{name} should be rejected in any position"
+            );
+        }
+        for name in [
+            "CONS", "CO", "COM", "COM0", "COM10", "LPT0", "CLOCK", "CLOCK$$", "conf", "console",
+            "readme", "a", "", "CØN", "コン",
+        ] {
+            assert!(
+                !is_reserved_device_name(name),
+                "{name} is not a reserved device name"
+            );
+        }
+        // A multi-byte component of the same byte length must not be mistaken
+        // for one, which a naive byte slice could do.
+        assert!(normalize_member(Path::new("é/file")).is_ok());
+    }
+
+    /// The ASCII fast path has to agree with the Unicode one it skips.
+    #[test]
+    fn collision_key_fast_path_matches_the_unicode_path() {
+        use unicode_normalization::UnicodeNormalization;
+        for name in ["Readme", "A/B/C.TXT", "plain", "MiXeD.Case-1_2"] {
+            let slow: String = name.nfc().collect::<String>().to_lowercase();
+            assert_eq!(portable_collision_key(Path::new(name)), slow, "{name}");
+        }
     }
 
     #[test]

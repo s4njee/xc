@@ -83,6 +83,13 @@ impl Progress {
     }
 
     pub fn set_message(&self, msg: impl Display) {
+        // Formatting the member name and sanitizing it costs two allocations
+        // and a scan of the path. With no bar to draw, nothing ever reads the
+        // result -- so do not build it. On a 391k-member restore this was
+        // ~800k allocations thrown away.
+        if self.bar.is_none() {
+            return;
+        }
         set_current(&self.bar, &self.state, safe_message(&msg.to_string()));
     }
 
@@ -135,11 +142,17 @@ impl Progress {
 }
 
 fn record_input(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>, n: u64) {
+    if bar.is_none() {
+        return;
+    }
     state.lock().expect("progress state poisoned").uncompressed += n;
     refresh(bar, state);
 }
 
 fn record_output(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>, n: u64) {
+    if bar.is_none() {
+        return;
+    }
     state.lock().expect("progress state poisoned").compressed += n;
     refresh(bar, state);
 }

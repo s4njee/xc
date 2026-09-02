@@ -140,7 +140,7 @@ fn write_entries<W: Write + Seek>(
             .ok()
             .map(|metadata| metadata.is_file().then_some(metadata.len()).unwrap_or(0));
         progress.log_entry(job, entry.name.display(), size);
-        progress.set_message(entry.name.display().to_string());
+        progress.set_message(entry.name.display());
         match write_entry(writer, job, entry, &mut tracker, progress) {
             Ok(EntryResult::Written {
                 dropped_metadata: true,
@@ -346,7 +346,7 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
                 eprintln!("{}", rel.display());
             }
         }
-        progress.set_message(rel.display().to_string());
+        progress.set_message(rel.display());
         progress.inc(1);
 
         let incoming = if entry.is_dir() {
@@ -396,7 +396,7 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
             }
             let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
             io::copy(&mut entry, &mut file).map_err(|e| Error::io_path(&out, e))?;
-            if restore_metadata(&out, &metadata, job.metadata, job.strict_metadata)? {
+            if restore_metadata(&out, &metadata, job.metadata, job.strict_metadata, false)? {
                 skipped += 1;
             }
         }

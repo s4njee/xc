@@ -371,7 +371,7 @@ fn write_tar<W: Write>(
             0
         });
         progress.log_entry(job, entry.name.display(), size);
-        progress.set_message(entry.name.display().to_string());
+        progress.set_message(entry.name.display());
         match append_entry(
             &mut builder,
             job,

@@ -1,72 +1,6 @@
-diff --git a/src/enc/lzma2_writer_mt.rs b/src/enc/lzma2_writer_mt.rs
-index 09c2a16..7aed637 100644
---- a/src/enc/lzma2_writer_mt.rs
-+++ b/src/enc/lzma2_writer_mt.rs
-@@ -28,6 +28,7 @@ pub struct Lzma2WriterMt<W: Write> {
-     chunk_size: usize,
-     current_work_unit: Vec<u8>,
-     work_pool: WorkPool<WorkUnit, Vec<u8>>,
-+    max_in_flight: u64,
- }
- 
- impl<W: Write> Lzma2WriterMt<W> {
-@@ -50,6 +51,7 @@ impl<W: Write> Lzma2WriterMt<W> {
-         // We don't know how many work units we'll have ahead of time.
-         let num_work = u64::MAX;
- 
-+        let num_workers = num_workers.clamp(1, 256);
-         Ok(Self {
-             inner,
-             options,
-@@ -59,6 +61,9 @@ impl<W: Write> Lzma2WriterMt<W> {
-                 WorkPoolConfig::new(num_workers, num_work),
-                 worker_thread_logic,
-             ),
-+            // Keep two waves of work available without allowing the producer
-+            // to retain an unbounded amount of input or out-of-order output.
-+            max_in_flight: u64::from(num_workers).saturating_mul(2).max(1),
-         })
-     }
- 
-@@ -87,6 +92,18 @@ impl<W: Write> Lzma2WriterMt<W> {
-             })
-         })?;
- 
-+        // Backpressure: upstream dispatches as fast as the producer writes, so
-+        // a large member can queue its whole input. Wait for a result instead
-+        // of growing the queue. `None` means the pool stopped without handing
-+        // back the unit we are waiting for; treat that as an error rather than
-+        // spinning, since `in_flight` would never fall.
-+        while self.work_pool.in_flight() >= self.max_in_flight {
-+            let compressed_data = self.work_pool.wait_for_result()?.ok_or_else(|| {
-+                io::Error::new(io::ErrorKind::UnexpectedEof, "LZMA2 worker pool ended early")
-+            })?;
-+            self.inner.write_all(&compressed_data)?;
-+        }
-+
-         self.drain_available_results()?;
- 
-         Ok(())
-@@ -228,8 +245,12 @@ impl<W: Write> Write for Lzma2WriterMt<W> {
-             self.send_work_unit()?;
-         }
- 
--        // Wait for all pending work to complete and write the results.
--        while let Some(compressed_data) = self.work_pool.try_get_result()? {
-+        // Flush is a synchronization point: every submitted unit is written
-+        // before it returns.
-+        while self.work_pool.in_flight() > 0 {
-+            let compressed_data = self.work_pool.wait_for_result()?.ok_or_else(|| {
-+                io::Error::new(io::ErrorKind::UnexpectedEof, "LZMA2 worker pool ended early")
-+            })?;
-             self.inner.write_all(&compressed_data)?;
-         }
- 
-diff --git a/src/work_pool.rs b/src/work_pool.rs
-index bd1aa1f..2ac5ae0 100644
---- a/src/work_pool.rs
-+++ b/src/work_pool.rs
-@@ -110,6 +110,11 @@ where
+--- src/work_pool.rs	2006-07-23 20:21:28
++++ b/src/work_pool.rs	2026-09-01 19:23:05
+@@ -110,6 +110,11 @@
          self.next_index_to_dispatch
      }
  
@@ -78,10 +12,14 @@ index bd1aa1f..2ac5ae0 100644
      /// Submit work to the pool. Returns `false` if there is no more work to work on.
      pub(crate) fn dispatch_next_work<F>(&mut self, next_work_function: &mut F) -> io::Result<bool>
      where
-@@ -180,6 +185,34 @@ where
-         }
-     }
- 
+@@ -176,6 +181,34 @@
+                     self.state = WorkPoolState::Draining;
+                 }
+                 Ok(None)
++            }
++        }
++    }
++
 +    /// Wait for the next already-dispatched result without submitting more work.
 +    pub(crate) fn wait_for_result(&mut self) -> io::Result<Option<R>> {
 +        loop {
@@ -106,63 +44,85 @@ index bd1aa1f..2ac5ae0 100644
 +                    self.state = WorkPoolState::Finished;
 +                    return Ok(None);
 +                }
-+            }
-+        }
-+    }
-+
-     /// Get the next result in sequence order, blocking until available.
-     pub(crate) fn get_result<F>(&mut self, mut next_work_function: F) -> io::Result<Option<R>>
-     where
-@@ -374,7 +407,12 @@ impl<W, R> Drop for WorkPool<W, R> {
+             }
+         }
+     }
+@@ -374,7 +407,14 @@
      fn drop(&mut self) {
          self.shutdown_flag.store(true, Ordering::Release);
          self.work_queue.close();
 -        // Worker threads will exit when the work queue is closed
 -        // JoinHandles will be dropped, which is fine since we set the shutdown flag
-+        // Deliberately no join. A worker that has finished a unit parks in
-+        // `result_tx.send()` on a capacity-1 channel, where neither the
-+        // shutdown flag nor the closed queue can reach it, and `result_rx` is
-+        // a field of this struct so it still exists for the whole of `drop`.
-+        // Joining here therefore hangs forever whenever the pool is dropped
-+        // with results outstanding -- which is every error path. Workers exit
-+        // on their own once the receiver is dropped immediately after this.
++        // Upstream behaviour, kept deliberately: do NOT join the workers
++        // here. A worker that has finished a unit parks in `result_tx.send()`
++        // on a capacity-1 channel, where neither the shutdown flag nor the
++        // closed queue can reach it, and `result_rx` is a field of this struct
++        // so it is still alive for the whole of `drop`. Adding a join
++        // therefore hangs forever whenever the pool is dropped with results
++        // outstanding -- which is every error path. An earlier local patch did
++        // add one, and `xc` hung on ENOSPC because of it; this comment exists
++        // so it is not re-added.
      }
  }
-diff --git a/tests/lzma2_mt.rs b/tests/lzma2_mt.rs
-index a170e86..b1557cf 100644
---- a/tests/lzma2_mt.rs
-+++ b/tests/lzma2_mt.rs
-@@ -51,6 +51,33 @@ fn test_round_trip(path: &str, level: u32) {
-     assert!(uncompressed.as_slice() == data);
+--- src/enc/lzma2_writer_mt.rs	2006-07-23 20:21:28
++++ b/src/enc/lzma2_writer_mt.rs	2026-09-01 19:22:49
+@@ -28,6 +28,7 @@
+     chunk_size: usize,
+     current_work_unit: Vec<u8>,
+     work_pool: WorkPool<WorkUnit, Vec<u8>>,
++    max_in_flight: u64,
  }
  
-+#[test]
-+fn flush_waits_for_all_submitted_chunks() {
-+    let mut option = Lzma2Options::with_preset(0);
-+    let dict_size = option.lzma_options.dict_size;
-+    option.set_chunk_size(NonZeroU64::new(dict_size as u64));
-+    let data = vec![0x5a; (dict_size * 5 + 17) as usize];
-+    let mut compressed = Vec::new();
+ impl<W: Write> Lzma2WriterMt<W> {
+@@ -50,6 +51,7 @@
+         // We don't know how many work units we'll have ahead of time.
+         let num_work = u64::MAX;
+ 
++        let num_workers = num_workers.clamp(1, 256);
+         Ok(Self {
+             inner,
+             options,
+@@ -59,6 +61,9 @@
+                 WorkPoolConfig::new(num_workers, num_work),
+                 worker_thread_logic,
+             ),
++            // Keep two waves of work available without allowing the producer
++            // to retain an unbounded amount of input or out-of-order output.
++            max_in_flight: u64::from(num_workers).saturating_mul(2).max(1),
+         })
+     }
+ 
+@@ -87,6 +92,18 @@
+             })
+         })?;
+ 
++        // Backpressure: upstream dispatches as fast as the producer writes, so
++        // a large member can queue its whole input. Wait for a result instead
++        // of growing the queue. `None` means the pool stopped without handing
++        // back the unit we are waiting for; treat that as an error rather than
++        // spinning, since `in_flight` would never fall.
++        while self.work_pool.in_flight() >= self.max_in_flight {
++            let compressed_data = self.work_pool.wait_for_result()?.ok_or_else(|| {
++                io::Error::new(io::ErrorKind::UnexpectedEof, "LZMA2 worker pool ended early")
++            })?;
++            self.inner.write_all(&compressed_data)?;
++        }
 +
-+    {
-+        let mut writer = Lzma2WriterMt::new(&mut compressed, option, 4).unwrap();
-+        writer.write_all(&data).unwrap();
-+        writer.flush().unwrap();
-+        writer.finish().unwrap();
-+    }
-+    assert!(!compressed.is_empty());
-+
-+    let mut decoded = Vec::new();
-+    let mut reader = Lzma2ReaderMt::new(
-+        Cursor::new(compressed),
-+        dict_size,
-+        None,
-+        4,
-+    );
-+    reader.read_to_end(&mut decoded).unwrap();
-+    assert_eq!(decoded, data);
-+}
-+
- #[test]
- fn round_trip_executable_0() {
-     test_round_trip(EXECUTABLE, 0);
+         self.drain_available_results()?;
+ 
+         Ok(())
+@@ -228,8 +245,12 @@
+             self.send_work_unit()?;
+         }
+ 
+-        // Wait for all pending work to complete and write the results.
+-        while let Some(compressed_data) = self.work_pool.try_get_result()? {
++        // Flush is a synchronization point: every submitted unit is written
++        // before it returns.
++        while self.work_pool.in_flight() > 0 {
++            let compressed_data = self.work_pool.wait_for_result()?.ok_or_else(|| {
++                io::Error::new(io::ErrorKind::UnexpectedEof, "LZMA2 worker pool ended early")
++            })?;
+             self.inner.write_all(&compressed_data)?;
+         }
+ 

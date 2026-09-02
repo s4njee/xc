@@ -3,53 +3,54 @@
 ## `lzma-rust2`
 
 Upstream: <https://github.com/hasenbanck/lzma-rust2>
-Revision: `e7b2aa18ca9fd5670ca5f1b1859f749a8161b628` (tag `v0.20.0`)
+Vendored version: **0.20.1** (crates.io release)
 
-Vendored because `xc` needs two fixes to the LZMA2 multithreaded writer that
-are not upstream. `Cargo.toml`'s `[patch.crates-io]` points at this directory,
-so **this directory and that patch section must always be committed together** —
-committing one without the other breaks every clone at dependency resolution.
+Vendored for exactly one reason: **producer backpressure in the LZMA2
+multithreaded writer**, which upstream does not have. `Cargo.toml`'s
+`[patch.crates-io]` points at this directory, so **this directory and that
+patch section must always be committed together** — committing one without the
+other breaks every clone at dependency resolution.
 
-The complete delta against upstream is `lzma-rust2.patch`, kept so the fork can
-be rebased onto a later release or retired entirely.
+`lzma-rust2.patch` is the complete delta against 0.20.1, so the fork can be
+rebased onto a later release or retired.
 
-### What is changed, and why
+### The one change
 
-1. **`src/work_pool.rs` — removed the `join()` in `WorkPool::drop`.**
-   This is a deadlock fix. A worker that has finished a unit parks in
-   `result_tx.send()` on a `sync_channel(1)`; neither the shutdown flag nor the
-   closed work queue can reach it there, and `result_rx` is a field of
-   `WorkPool`, so it is still alive for the whole of `drop`. Joining therefore
-   hung forever whenever the pool was dropped with results outstanding — which
-   is every error path. Reproduced end to end: `xc -c --format 7z --threads 8`
-   writing a 400 MB member to a full volume hung indefinitely instead of
-   reporting `ENOSPC`.
+`src/work_pool.rs` gains `in_flight()` and `wait_for_result()`;
+`src/enc/lzma2_writer_mt.rs` uses them to bound how far the producer may run
+ahead of the workers. Upstream dispatches work units as fast as the caller
+writes, so a single large archive member queues its entire input.
 
-   This is an upstream bug, not an `xc`-specific need. Reporting it upstream is
-   the path to retiring this fork.
+Measured on a 400 MB 7z member at `--threads 8`:
 
-2. **`src/enc/lzma2_writer_mt.rs` — added producer backpressure.**
-   Upstream dispatches work units as fast as the producer writes, so a large
-   member can queue its entire input. `max_in_flight` bounds this to two waves
-   per worker, and the backpressure loop treats a pool that stops early as an
-   error rather than spinning.
+| build | peak RSS | wall |
+| --- | --- | --- |
+| upstream 0.20.1 | 755 MB | 15.6s |
+| with backpressure | **407 MB** | 16.8s |
 
-A third file, `tests/lzma2_mt.rs`, gains a flush-semantics test. It is in the
-patch but not in this tree — see below.
+Peak memory without it runs to roughly 1.9x the member size, so a multi-gigabyte
+member needs multi-gigabyte RAM. The cost is about 7% wall time.
+
+### A correction, recorded on purpose
+
+An earlier version of this file, and of commit `173a674`, claimed the fork also
+carried a fix for an **upstream deadlock** in `WorkPool::drop`. **That was
+wrong.** Upstream has never joined its workers in `drop` — 0.20.0 and 0.20.1
+both carry the comment "JoinHandles will be dropped, which is fine since we set
+the shutdown flag". The deadlocking `join()` was introduced by an earlier local
+patch, not inherited; removing it restored upstream's own behaviour. There is
+no upstream bug to report, and nothing here is waiting on upstream except the
+backpressure feature itself.
+
+`work_pool.rs` keeps a comment above `Drop` explaining why a join must not be
+re-added, since that mistake has already been made once and cost a hang on
+`ENOSPC`.
 
 ### What was pruned
 
-Only what `cargo` does not need to build the library, to keep the vendored copy
-around 2 MB rather than 441 MB:
-
-| Removed | Size | Note |
-| --- | --- | --- |
-| `target/` | 325 MB | Build artifacts |
-| `.git/` | 38 MB | Upstream history; re-clone to rebase |
-| `tests/data/` | 76 MB | Test fixtures |
-
-`src/`, `Cargo.toml`, `examples/`, `benches/`, `assets/` and the test sources
-are kept, because the manifest declares explicit `[[example]]` and `[[bench]]`
-targets. The crate's own test suite will not run here without `tests/data/`;
-re-clone upstream at the revision above and apply `lzma-rust2.patch` to work on
-the fork itself.
+Only what `cargo` does not need to build the library, keeping the vendored copy
+at ~1.7 MB rather than 441 MB: `target/`, the upstream `.git/`, and
+`tests/data/` fixtures. `src/`, `Cargo.toml`, `examples/`, `benches/` and
+`assets/` are kept, because the manifest declares explicit `[[example]]` and
+`[[bench]]` targets. To work on the fork itself, clone upstream at 0.20.1 and
+apply `lzma-rust2.patch`.

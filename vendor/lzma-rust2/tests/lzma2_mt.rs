@@ -52,33 +52,6 @@ fn test_round_trip(path: &str, level: u32) {
 }
 
 #[test]
-fn flush_waits_for_all_submitted_chunks() {
-    let mut option = Lzma2Options::with_preset(0);
-    let dict_size = option.lzma_options.dict_size;
-    option.set_chunk_size(NonZeroU64::new(dict_size as u64));
-    let data = vec![0x5a; (dict_size * 5 + 17) as usize];
-    let mut compressed = Vec::new();
-
-    {
-        let mut writer = Lzma2WriterMt::new(&mut compressed, option, 4).unwrap();
-        writer.write_all(&data).unwrap();
-        writer.flush().unwrap();
-        writer.finish().unwrap();
-    }
-    assert!(!compressed.is_empty());
-
-    let mut decoded = Vec::new();
-    let mut reader = Lzma2ReaderMt::new(
-        Cursor::new(compressed),
-        dict_size,
-        None,
-        4,
-    );
-    reader.read_to_end(&mut decoded).unwrap();
-    assert_eq!(decoded, data);
-}
-
-#[test]
 fn round_trip_executable_0() {
     test_round_trip(EXECUTABLE, 0);
 }

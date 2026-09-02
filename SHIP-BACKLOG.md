@@ -136,38 +136,51 @@ Acceptance:
 - CI builds from a scratch clone, not an incremental working tree, so a future
   manifest/vendor split cannot ship silently
 
-### S14 — Retire the `lzma-rust2` fork · P2 · S
+### S14 — Retire the `lzma-rust2` fork · P2 · S · Reduced (2026-09-01)
 
 **As a** maintainer
 **I want** to depend on a released `lzma-rust2`
 **so that** there is no vendored crate to rebase.
 
-The fork carries exactly two changes, and the first is an upstream bug rather
-than an `xc`-specific need:
+*Corrected 2026-09-01. The first draft of this item — and commit `173a674`, and
+`vendor/README.md` — claimed the fork carried a fix for an **upstream deadlock**
+in `WorkPool::drop`, and that reporting it upstream was the route to retiring
+the fork. **That was wrong.** Upstream has never joined its workers in `drop`;
+0.20.0 and 0.20.1 both carry the comment "JoinHandles will be dropped, which is
+fine since we set the shutdown flag". The deadlocking `join()` was introduced by
+an earlier local patch, not inherited from upstream. Removing it restored
+upstream's own behaviour. There was never anything to report.*
 
-**`WorkPool::drop` joins workers that cannot exit.** A worker that has finished
-a unit parks in `result_tx.send()` on a `sync_channel(1)`. Neither the shutdown
-flag nor the closed work queue reaches it there, and `result_rx` is a field of
-`WorkPool`, so it is still alive for the whole of `drop`. The join therefore
-blocks forever whenever the pool is dropped with results outstanding — every
-error path. Upstream's own comment (`0.20.0`) shows the no-join behaviour was
-deliberate; the join is the regression.
+**Done.** The fork is rebased onto **0.20.1** (from 0.20.0), which also picks up
+an upstream decoder fix the old base lacked: an uncompressed LZMA2 chunk is now
+handed over as it is copied rather than only once the dictionary fills. The
+delta is now a single feature in two files.
 
-Reproduction, at the `xc` level: `xc -c --format 7z --threads 8` writing a
-400 MB member to a full volume hung indefinitely instead of reporting `ENOSPC`.
-At the library level: build an `Lzma2WriterMt` with 8 workers, write ~256 MiB,
-then drop it without `finish()`.
+**Remaining.** The fork exists solely for **producer backpressure** in the LZMA2
+multithreaded writer. Upstream dispatches work units as fast as the caller
+writes, so one large archive member queues its whole input. Measured on a 400 MB
+7z member at `--threads 8`:
 
-The second change (producer backpressure in `lzma2_writer_mt.rs`) is a genuine
-behaviour change upstream may not want, and may need to stay local or become an
-option.
+| build | peak RSS | wall |
+| --- | --- | --- |
+| upstream 0.20.1 | 755 MB | 15.6s |
+| with backpressure | **407 MB** | 16.8s |
+
+Peak memory without it is roughly 1.9× the member size, so a multi-gigabyte
+member wants multi-gigabyte RAM. That is worth ~7% wall time, so the fork earns
+its keep and should not simply be dropped.
 
 Acceptance:
 
-- The deadlock is reported upstream with the reproduction above
-- If accepted and released, the fork drops to the backpressure change alone, or
-  disappears if that lands too
-- `vendor/README.md` and `Cargo.toml`'s patch comment are removed with it
+- ~~Rebase onto the latest release~~ done (0.20.1)
+- ~~Establish whether the deadlock is an upstream bug~~ done — it is not
+- Propose backpressure upstream, as a default or an option. It is a behaviour
+  change, so upstream may reasonably decline
+- If declined, consider bounding memory from `xc` instead: large members already
+  take the streaming path in `archive/sevenz_pool.rs`, so capping LZMA2 workers
+  by available memory there could remove the need for the patch
+- The fork disappears, along with `vendor/README.md` and `Cargo.toml`'s patch
+  section, when either lands
 
 ---
 

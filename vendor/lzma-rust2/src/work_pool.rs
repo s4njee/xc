@@ -407,12 +407,14 @@ impl<W, R> Drop for WorkPool<W, R> {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
         self.work_queue.close();
-        // Deliberately no join. A worker that has finished a unit parks in
-        // `result_tx.send()` on a capacity-1 channel, where neither the
-        // shutdown flag nor the closed queue can reach it, and `result_rx` is
-        // a field of this struct so it still exists for the whole of `drop`.
-        // Joining here therefore hangs forever whenever the pool is dropped
-        // with results outstanding -- which is every error path. Workers exit
-        // on their own once the receiver is dropped immediately after this.
+        // Upstream behaviour, kept deliberately: do NOT join the workers
+        // here. A worker that has finished a unit parks in `result_tx.send()`
+        // on a capacity-1 channel, where neither the shutdown flag nor the
+        // closed queue can reach it, and `result_rx` is a field of this struct
+        // so it is still alive for the whole of `drop`. Adding a join
+        // therefore hangs forever whenever the pool is dropped with results
+        // outstanding -- which is every error path. An earlier local patch did
+        // add one, and `xc` hung on ENOSPC because of it; this comment exists
+        // so it is not re-added.
     }
 }

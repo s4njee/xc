@@ -1,0 +1,12 @@
+host: freya
+kernel: Linux 7.1.1-2-cachyos
+cpu: AMD Ryzen 9 7950X 16-Core Processor
+cores: 16 physical / 32 logical
+memory: 61Gi
+governor: powersave
+workspace: /mnt/nvme/tmp/xc-bench (ext4 1.2T free)
+corpora and output on same device: yes
+xc: xc 0.1.0 @ no git
+tar: tar (GNU tar) 1.35
+zstd: *** Zstandard CLI (64-bit) v1.5.7, by Yann Collet ***
+xz: xz (XZ Utils) 5.8.3

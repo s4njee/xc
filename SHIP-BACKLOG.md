@@ -34,9 +34,14 @@ JSON/XML files, 3.1 GiB, ~8 KB average).
 
 Read this table carefully, because it does not say "xc is slow":
 
-- **Pack on metadata-heavy trees is already a win — on speed only.** On the
-  real 391k-file corpus xc beats `tar | zstd` by 2.0×. This is the flagship
-  workload and it does not need rescuing.
+- **Pack on metadata-heavy trees is a win on macOS only — it reverses on
+  Linux.** On this laptop xc beats `tar | zstd` by 2.0× on the 391k-file
+  corpus. On `freya` (16c/32t, ext4, GNU tar) the same like-for-like comparison
+  runs **3.8× the other way**: 10.97s against 2.88s. GNU tar packs 391,845
+  files in 2.88s where bsdtar on APFS took 308s, so the macOS result was
+  measuring the platform's small-file syscall cost and bsdtar, not an xc
+  advantage. See [BENCHMARKS-FREYA.md](BENCHMARKS-FREYA.md). Treat every ratio
+  in this file as platform-scoped until checked on both.
 - **xc has no compression advantage.** An earlier draft of this table claimed a
   22% smaller archive. That was wrong, and the mistake is worth recording so it
   is not repeated: the comparison was not like-for-like. macOS bsdtar stores
@@ -445,30 +450,48 @@ like-for-like or they mean nothing — see "Comparing archive sizes against macO
 so it does not recurse. On this laptop those three corrections moved a
 "22% smaller, 2.2× faster" result to "same size, 2.0× faster".
 
-### S15 — A reproducible benchmark baseline on `freya.local` · P1 · M
+### S15 — A reproducible benchmark baseline on `freya.local` · P1 · M · Done (2026-09-01)
 
 **As a** maintainer tuning parallelism
 **I want** one trustworthy baseline on the 16c/32t host
 **so that** later stories are measured against something, not against memory.
 
-Nothing in E10 can be judged without this, and it must be established before
-any tuning work, or the tuning has no control.
+Done: `scripts/bench-baseline.sh`, results in **[BENCHMARKS-FREYA.md](BENCHMARKS-FREYA.md)**,
+raw rows in `scripts/freya-results.tsv`, environment in
+`scripts/freya-environment.txt`. Host: Ryzen 9 7950X, 16c/32t, 61 GiB, ext4 on
+NVMe at 3.1 GB/s, `xc` @ `b3efc71`, GNU tar 1.35 / zstd 1.5.7 / xz 5.8.3.
+
+Four results shape the rest of E10:
+
+1. **`--threads 0` is nearly inert for zstd.** Metadata-heavy at level 3, CPU
+   goes 0.97 → **1.13** between `--threads 1` and `--threads 0`: 0.16 extra
+   cores out of 32. Best zstd utilization anywhere in the matrix is **8.3% of
+   the machine**, against the system pipeline's 31.6% on the same work.
+2. **xz is the control.** At `--threads 0` xz reaches **20.50 CPU (64% of 32)**
+   against the system's 20.66 — parity. xz `-6` needs ~390 CPU-seconds for 19s
+   of wall, so nothing upstream can starve it. The integration is fine; the
+   producer in front of it is the ceiling.
+3. **The 1% ratio gate already fails at shipped defaults**, and for xz that is
+   not `xc`'s doing: `--threads 0` costs +1.71% (zstd-11) and +3.54% (xz-6),
+   and the system tool pays +3.52% on the same xz workload. See S19.
+4. **The macOS "already a win" claim does not survive.** Corrected below.
 
 Acceptance:
 
-- `xc bench` records host identity, physical and logical core counts, memory,
-  filesystem type, and whether the source is on the same device as the
-  destination — enough that a number from `freya.local` is never confused with
-  one from a laptop
-- Baseline captured for both corpora shapes at `--threads 1` and `--threads 0`:
-  bulk (few large files) and metadata-heavy (`corpora/split`, 391,845 files)
-- For every run: wall time, user time, system time, **CPU utilization as a
-  fraction of the 32 available threads**, peak RSS, and output size
-- System-tool baselines captured the same way for `tar+zstd` and `tar+xz`,
-  using the like-for-like flags above
-- At least three runs per configuration with the spread reported; a single run
-  is not a measurement
-- Results committed, so a regression is visible as a diff
+- ~~Environment captured~~ done, including governor and same-device check
+- ~~Both shapes at `--threads 1` and `--threads 0`~~ done, zstd-3, zstd-11, xz-6
+- ~~Wall/user/sys, CPU as a fraction of 32, peak RSS, output size~~ done
+- ~~System baselines captured through the same harness, like-for-like~~ done —
+  and GNU tar needs `--no-recursion`, not BSD's `-n`; without it tar
+  double-counts every member and the comparison is silently wrong
+- ~~Three runs with spread~~ done, except expensive single-threaded configs at
+  `n=1` (size does not vary between runs, so ratio references stay exact)
+- ~~Committed~~ done
+
+Known gaps, carried into S17/S18: there is **no large-and-compressible
+corpus** — `large1gb` is CBZ comics that both codecs *grow*, so it cannot
+exercise a ratio gate, and `split` is the wrong shape for `jobSize`/block-size
+tuning. The governor is `powersave`, left as found and recorded.
 
 ### S16 — Find out where the cores actually go · P1 · M
 
@@ -731,7 +754,7 @@ Acceptance:
 3. **S2–S4 are closed** and the baseline table is re-measured against both
    corpora: bulk pack within 20% of `tar | zstd`, unpack on `corpora/split`
    within 15%, and the existing 2.0× metadata-heavy pack win preserved or
-   improved. No row may regress. Comparisons must be like-for-like
+   improved on that host. No row may regress. Comparisons must be like-for-like
    (`--format=ustar --no-xattrs -n`, sorted input) or the numbers mean nothing.
 4. **S10 is closed.** Green suite, no warnings.
 5. **S8, S9, S11 are closed.** The tool looks and reads like a finished product.

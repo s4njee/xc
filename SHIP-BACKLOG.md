@@ -631,8 +631,36 @@ should start, not on the syscall counts below.**
 | `openat`/`close` | 2.1 | 1.0 | staged write plus the `linkat` install |
 | `chmod` | 1.0 | 0 | metadata applied as a separate step rather than on the open descriptor |
 
-Part of that is A2 and cannot go: staging a member and installing it with
-`linkat` is two operations where `tar` does one, and that is what makes an
+### How much does staging actually cost?
+
+Worth knowing before anyone proposes trading the A2 guarantee for speed, so it
+was measured rather than assumed. `--here` skips staging entirely, but it also
+runs S1's pre-validation pass, so it decodes the archive twice. With `D` for
+that metadata-only pass (measured as `xc list`), `E` for extract work and `S`
+for staging:
+
+```
+--here  = 2D + E          staged = D + E + S          =>  S = D + (staged − --here)
+```
+
+Solved independently for two archives of the same tree:
+
+| archive | `D` (list) | staged | `--here` | **staging cost `S`** |
+| --- | ---:| ---:| ---:| ---:|
+| `split.tar.zst` | 2.25s | 22.19s | 22.13s | **2.31s** |
+| `split.tar` | 1.68s | 22.09s | 21.72s | **2.05s** |
+
+The two agree, which is the check that matters: staging is a `linkat` plus an
+`unlink` per member and should not depend on the codec, and it does not.
+
+**Staging costs about 2.1 seconds of a 22-second restore — roughly 10%.**
+Removing the transactional guarantee altogether would take restore to ~20s
+against GNU tar's 6.6s, still 3×. **A2 is not what makes restore slow**, and
+trading it away would buy little. The 54.8 µs per file of userspace work is the
+target.
+
+Part of the syscall gap is A2 and cannot go: staging a member and installing it
+with `linkat` is two operations where `tar` does one, and that is what makes an
 interrupted restore leave nothing behind. But on the evidence above, none of it
 is worth chasing before the userspace cost is.
 

@@ -602,10 +602,12 @@ impl Job {
             }
         }
 
-        let entry_count = match &kind {
-            Kind::Create { sources, .. } => count_entries(sources),
-            _ => None,
-        };
+        // Counting entries means walking every source tree, and the only thing
+        // that reads the result is one line of `--dry-run`/`--explain` output.
+        // Paying it on every create -- including `-q`, where nothing prints it
+        // -- cost a full extra traversal and one `statx` per file. `write_plan`
+        // computes it on demand instead.
+        let entry_count = None;
 
         Ok(Self {
             mode,
@@ -716,7 +718,12 @@ impl Job {
                 writeln!(w, "archive:   {}", archive.display())?;
             }
         }
-        if let Some(n) = self.entry_count {
+        // Computed here rather than at construction: this is the only reader.
+        let entries = self.entry_count.or_else(|| match &self.kind {
+            Kind::Create { sources, .. } => count_entries(sources),
+            _ => None,
+        });
+        if let Some(n) = entries {
             writeln!(w, "entries:   {n}")?;
         }
         if let Some(dir) = &self.directory {

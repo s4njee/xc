@@ -88,13 +88,27 @@ fn classify(name: &str) -> AttrClass {
 }
 
 pub fn collect(path: &Path, follow: bool) -> Result<ExtendedAttrs, Error> {
+    collect_with_dir_hint(path, follow, None)
+}
+
+/// As [`collect`], but with the caller's knowledge of whether `path` is a
+/// directory.
+///
+/// Only directories can carry a default ACL, so without the hint this has to
+/// `stat` every entry just to decide whether to look for one — a syscall per
+/// file, on a path that already has the metadata in hand.
+pub fn collect_with_dir_hint(
+    path: &Path,
+    follow: bool,
+    is_dir: Option<bool>,
+) -> Result<ExtendedAttrs, Error> {
     #[cfg(unix)]
     {
-        collect_unix(path, follow)
+        collect_unix(path, follow, is_dir)
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, follow);
+        let _ = (path, follow, is_dir);
         Ok(ExtendedAttrs::default())
     }
 }
@@ -314,7 +328,7 @@ fn metadata_issue(path: &Path, reason: &str, strict: bool) -> Result<bool, Error
 }
 
 #[cfg(unix)]
-fn collect_unix(path: &Path, follow: bool) -> Result<ExtendedAttrs, Error> {
+fn collect_unix(path: &Path, follow: bool, is_dir: Option<bool>) -> Result<ExtendedAttrs, Error> {
     let mut attrs = ExtendedAttrs::default();
     let listed = if follow {
         xattr::list_deref(path)
@@ -351,15 +365,18 @@ fn collect_unix(path: &Path, follow: bool) -> Result<ExtendedAttrs, Error> {
     #[cfg(target_os = "linux")]
     {
         attrs.acl_access = read_posix_acl(path, ACL_EA_ACCESS, follow)?;
-        let is_dir = std::fs::symlink_metadata(path)
-            .map(|meta| meta.is_dir())
-            .unwrap_or(false);
+        let is_dir = is_dir.unwrap_or_else(|| {
+            std::fs::symlink_metadata(path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        });
         if is_dir {
             attrs.acl_default = read_posix_acl(path, ACL_EA_DEFAULT, follow)?;
         }
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = is_dir;
         attrs.acl_nfs4 = darwin_get_acl(path)?;
     }
     let _ = follow;

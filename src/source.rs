@@ -45,9 +45,52 @@ impl SourceSnapshot {
         })
     }
 
+    /// Build a snapshot from metadata already in hand.
+    ///
+    /// Lets a caller that has opened the file verify against `fstat` on that
+    /// descriptor instead of re-`stat`ing the path — fewer syscalls, and not
+    /// subject to the path being swapped between the check and the read.
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            file_type: meta.file_type(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+
+    /// Size recorded during the walk. Avoids a `stat` for callers that only
+    /// need a size for reporting.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.file_type.is_file()
+    }
+
+    pub fn file_type(&self) -> fs::FileType {
+        self.file_type
+    }
+
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
         let now = Self::capture(path)?;
-        if self != &now {
+        self.compare(path, &now)
+    }
+
+    /// Verify against metadata the caller already has, typically from `fstat`
+    /// on the descriptor the data is being read through.
+    pub fn verify_metadata(&self, path: &Path, meta: &fs::Metadata) -> Result<(), Error> {
+        self.compare(path, &Self::from_metadata(meta))
+    }
+
+    fn compare(&self, path: &Path, now: &Self) -> Result<(), Error> {
+        if self != now {
             return Err(Error::io_path(
                 path,
                 io::Error::other("source changed while it was being archived"),
@@ -483,11 +526,11 @@ pub fn summarize_walked(walked: &Walked) -> (u64, EntryCounts) {
     let mut logical_bytes = 0u64;
     let mut counts = EntryCounts::default();
     for e in &walked.entries {
-        let meta = match fs::symlink_metadata(&e.src) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let ft = meta.file_type();
+        // The walk captured all of this already, with the same
+        // `symlink_metadata` semantics. Re-`stat`ing every entry to count it
+        // cost one syscall per file for numbers we were handed.
+        let ft = e.snapshot.file_type();
+        let meta = &e.snapshot;
         counts.total += 1;
         if ft.is_symlink() {
             counts.symlinks += 1;

@@ -363,9 +363,13 @@ fn write_tar<W: Write>(
     let mut seen_inos: HashMap<(u64, u64), PathBuf> = HashMap::new();
 
     for entry in &walked.entries {
-        let size = fs::symlink_metadata(&entry.src)
-            .ok()
-            .map(|m| if m.is_file() { m.len() } else { 0 });
+        // The walk already recorded this; re-`stat`ing purely to report a size
+        // cost one syscall per entry, even under `-q` where nothing reads it.
+        let size = Some(if entry.snapshot.is_file() {
+            entry.snapshot.len()
+        } else {
+            0
+        });
         progress.log_entry(job, entry.name.display(), size);
         progress.set_message(entry.name.display().to_string());
         match append_entry(
@@ -478,6 +482,29 @@ fn write_tar_streaming<W: Write>(
     Ok((builder.into_inner()?, skipped, (logical, counts)))
 }
 
+/// Open a source file for archiving.
+///
+/// `O_NOFOLLOW` on unix: the caller only reaches here when the walk saw a
+/// regular file, so a symlink at this path now means the entry was swapped
+/// between the walk and the read. Refusing to open it turns a potential
+/// symlink-substitution race into a plain error, and the snapshot check on the
+/// resulting descriptor catches the rest.
+fn open_source(path: &Path) -> Result<File, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| Error::io_path(path, e))
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|e| Error::io_path(path, e))
+    }
+}
+
 fn append_entry<W: Write>(
     builder: &mut ::tar::Builder<W>,
     job: &Job,
@@ -486,8 +513,21 @@ fn append_entry<W: Write>(
     memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
     progress: &crate::progress::Progress,
 ) -> Result<(), Error> {
-    entry.snapshot.verify(&entry.src)?;
-    let meta = fs::symlink_metadata(&entry.src)?;
+    // Metadata is obtained once, and verified against the walk snapshot from
+    // that same observation rather than from a second `stat`. For a regular
+    // file it comes from `fstat` on the descriptor the data will be read
+    // through, so the check and the read cannot disagree about which file they
+    // mean.
+    let (meta, source) = if entry.snapshot.is_file() {
+        let file = open_source(&entry.src)?;
+        let meta = file.metadata().map_err(|e| Error::io_path(&entry.src, e))?;
+        entry.snapshot.verify_metadata(&entry.src, &meta)?;
+        (meta, Some(file))
+    } else {
+        let meta = fs::symlink_metadata(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+        entry.snapshot.verify_metadata(&entry.src, &meta)?;
+        (meta, None)
+    };
 
     #[cfg(unix)]
     {
@@ -512,7 +552,7 @@ fn append_entry<W: Write>(
     #[cfg(not(unix))]
     let _ = (job, seen_inos, &meta);
 
-    append_extended_metadata(builder, &entry.src, job.dereference)?;
+    append_extended_metadata(builder, &entry.src, job.dereference, meta.is_dir())?;
 
     // B7: if memory cache is present, use it for file data
     if let Some(cache) = memory_cache
@@ -530,9 +570,24 @@ fn append_entry<W: Write>(
         // A10: preserve holes when the filesystem exposes them. Detection never
         // reads hole bytes; the dense fallback covers filesystems without
         // SEEK_HOLE/SEEK_DATA support.
-        if let Some(sparse_map) = crate::sparse::detect_sparse(&entry.src)? {
+        //
+        // Detection used to open the file itself and the read opened it again.
+        // One descriptor now serves detection, the data read, and the closing
+        // A7 check, so a regular file costs one `openat` rather than two.
+        let mut file = match source {
+            Some(file) => file,
+            // The walk saw a regular file but this is not one any more.
+            None => return Err(Error::io_path(&entry.src, io::Error::other("source changed while it was being archived"))),
+        };
+        if let Some(sparse_map) = crate::sparse::detect_sparse_file(&file, &meta)
+            .map_err(|e| Error::io_path(&entry.src, e))?
+        {
+            drop(file);
             return append_sparse_file(builder, entry, &meta, &sparse_map, progress);
         }
+        // Sparse probing moves the file offset, so rewind before streaming.
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| Error::io_path(&entry.src, e))?;
         let mut header = ::tar::Header::new_gnu();
         header.set_metadata(&meta);
         if job.allow_partial {
@@ -555,10 +610,11 @@ fn append_entry<W: Write>(
         // A7 still holds: the snapshot is verified before the read starts and
         // again after it finishes, so a source that changed size or identity
         // underneath us fails the archive closed.
-        entry.snapshot.verify(&entry.src)?;
-        let file = File::open(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
-        builder.append_data(&mut header, &entry.name, progress.reader(file))?;
-        entry.snapshot.verify(&entry.src)?;
+        let reader = progress.reader(file.try_clone().map_err(|e| Error::io_path(&entry.src, e))?);
+        builder.append_data(&mut header, &entry.name, reader)?;
+        // A7 close-out, again via the descriptor rather than the path.
+        let after = file.metadata().map_err(|e| Error::io_path(&entry.src, e))?;
+        entry.snapshot.verify_metadata(&entry.src, &after)?;
         return Ok(());
     }
 
@@ -659,8 +715,9 @@ fn append_extended_metadata<W: Write>(
     builder: &mut ::tar::Builder<W>,
     path: &Path,
     follow: bool,
+    is_dir: bool,
 ) -> Result<(), Error> {
-    let attrs = super::attrs::collect(path, follow)?;
+    let attrs = super::attrs::collect_with_dir_hint(path, follow, Some(is_dir))?;
     let records = super::attrs::pax_records(&attrs);
     if records.is_empty() {
         return Ok(());

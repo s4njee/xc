@@ -341,33 +341,70 @@ syscalls, not the spool. That is S3. The sparse-file path also still spools
 (`sparse::spool_sparse_extents`); it carries its own packed-size contract and
 was left out of scope.
 
-### S3 — One open and one stat per source entry · P1 · M
+### S3 — One open and one stat per source entry · P1 · M · Done (2026-09-01)
 
 **As a** user packing a tree with many files
 **I want** per-file syscalls proportional to the work
 **so that** metadata-heavy trees are not dominated by redundant probing.
 
-Per regular file, the pack path currently performs:
+Measured before starting, on a fixed 500-file fixture: **9.0 path syscalls per
+file** — 7 `statx` and 2 `openat`. Worse than this item originally estimated.
 
-- `fs::symlink_metadata` in `write_tar` purely to compute a size for
-  `progress.log_entry` (`src/archive/tar.rs:366`) — issued even under `-q`,
-  where `log_entry` returns immediately
-- `entry.snapshot.verify()` (a stat) at `append_entry` entry, and again after
-  append (`src/archive/tar.rs:489`, `:506`, `:525`, `:544`)
-- `fs::symlink_metadata` again inside `append_entry` (`:490`)
-- `File::open` inside `detect_sparse` (`src/sparse.rs:65`), then a **second**
-  `File::open` inside `spool_regular_file` (`src/source.rs:84`)
+Every one of them was found by tracing rather than by reading the code, and two
+were not in the original list:
 
-That is 3–4 stats and 2 opens where 1 stat and 1 open would do.
+| source | cost | fix |
+| --- | --- | --- |
+| `stat` in `write_tar` purely to report a size | 1/file, even under `-q` | the walk snapshot already has it |
+| `verify()` then `symlink_metadata()` at `append_entry` entry | 2/file | one metadata acquisition, verified against itself |
+| `detect_sparse` opened the file, the read opened it again | 2 opens/file | one descriptor serves detection, read, and the A7 check |
+| **`attrs::collect` `stat`ed every entry to ask `is_dir()`** | 1/file | only directories can carry a default ACL; caller passes the hint |
+| **`count_entries` walked every source tree on every create** | a whole extra traversal | it feeds one line of `--dry-run` output; now computed on demand |
+
+Result on the same fixture:
+
+| | before | after |
+| --- | ---:| ---:|
+| `statx` per file | 7.0 | **2.0** |
+| `openat` per file | 2.0 | **1.0** |
+| total | 9.0 | **3.0** |
+
+The two remaining `statx` are the walk itself — `walkdir` and the snapshot
+capture — which is the irreducible cost of learning what a directory entry is.
+`append_entry` now issues **no path-based stat at all**: it opens once and takes
+metadata from `fstat` on that descriptor.
+
+That last part is also a safety improvement, not just a saving. Verifying
+against `fstat` on the descriptor the data is read through cannot be fooled by
+the path being swapped between check and read, which a path-based `stat` can.
+The open is `O_NOFOLLOW` on unix, so a symlink appearing where the walk saw a
+regular file is refused outright rather than followed.
+
+End to end on `freya.local`, three arms interleaved, n=5, zstd-3 `--threads 0`:
+
+| corpus | pre-S2 | S2+S3 | GNU `tar \| zstd` |
+| --- | ---:| ---:| ---:|
+| `split` (391,845 files) | 11.07s | **5.70s** | 2.93s |
+
+| corpus | wall before → after | CPU-s before → after |
+| --- | --- | --- |
+| `split` | 10.79 → **5.49** (1.97×) | 12.37 → **7.13** (−42%) |
+| `large1gb` | 0.57 → **0.36** | 0.82 → **0.57** (−30%) |
+| `models` | 0.75 → **0.45** | 3.62 → 3.84 (48 files; per-entry work is noise here) |
+
+**The gap to GNU tar on metadata-heavy trees is now 1.9×, down from 3.8×.**
 
 Acceptance:
 
-- One `openat`/`fstat` per entry, with the resulting handle and metadata reused
-  by sparse detection, snapshot verification, and the data read
-- Progress-only metadata work is not performed when the bar is disabled
-- Sparse detection runs against the already-open descriptor
-- Syscall count per entry is asserted by a test on a fixed fixture tree so the
-  regression is caught mechanically
+- ~~One `openat`/`fstat` per entry, metadata reused~~ done — 1 `openat`, and
+  `append_entry` issues no path `stat`; the descriptor serves sparse detection,
+  the data read, and the A7 close-out
+- ~~Progress-only metadata work is skipped when the bar is disabled~~ done —
+  removed entirely, the size comes from the walk snapshot
+- ~~Sparse detection runs against the already-open descriptor~~ done
+- Syscall count asserted by a test — **not done**; currently measured by hand
+  with `strace` on a fixed fixture. Worth wiring into the suite so a regression
+  is caught, but it needs a Linux-only test path
 
 ### S4 — Cache the staging parent across committed members · P1 · M
 

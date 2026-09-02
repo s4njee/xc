@@ -21,6 +21,12 @@ pub enum Error {
     #[error("{0} is not implemented yet")]
     #[allow(dead_code)]
     Unimplemented(String),
+    /// A read of the archive itself failed: it is incomplete or damaged.
+    /// Carries a fully composed, already-sanitized message. Exits 3 like the
+    /// `IoPath` these used to be reported as -- S9 changed the wording, not
+    /// the contract.
+    #[error("{0}")]
+    Decode(String),
     #[error("{0}")]
     Corrupt(String),
     #[error("{0}")]
@@ -32,6 +38,25 @@ pub enum Error {
     #[error("interrupted")]
     #[allow(dead_code)]
     Interrupted,
+}
+
+/// Render untrusted text so it cannot rewrite the terminal it is printed on.
+///
+/// Archive member names, and the diagnostics codec and `tar` libraries build
+/// out of raw header bytes, both reach the user's terminal. A corrupt `.tar.bz2`
+/// produced "numeric field did not have utf-8 text:" followed by a screenful of
+/// binary, escape sequences included.
+pub fn safe_message(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\n' => '␊',
+            '\r' => '␍',
+            '\t' => '⇥',
+            character if character.is_control() => '�',
+            character => character,
+        })
+        .collect()
 }
 
 impl Error {
@@ -46,8 +71,11 @@ impl Error {
         }
     }
 
+    /// Sanitized on the way in: most of these messages are built by codec and
+    /// `tar` libraries out of bytes read from the archive itself, so they are
+    /// untrusted input on their way to a terminal.
     pub fn corrupt(msg: impl Into<String>) -> Self {
-        Self::Corrupt(msg.into())
+        Self::Corrupt(safe_message(&msg.into()))
     }
 
     pub fn conflict(path: impl AsRef<Path>, reason: impl Into<String>) -> Self {
@@ -68,7 +96,7 @@ impl Error {
         match self {
             Error::Argv(_) | Error::Usage(_) | Error::Clap(_) | Error::Unimplemented(_) => 1,
             Error::Conflict { .. } => 2,
-            Error::IoPath { .. } | Error::Io(_) => 3,
+            Error::IoPath { .. } | Error::Io(_) | Error::Decode(_) => 3,
             Error::Corrupt(_) | Error::UnsafePath { .. } => 4,
             Error::Incomplete(_) => 5,
             Error::Interrupted => 130,

@@ -1463,7 +1463,7 @@ Acceptance:
   constant fails it. It splits on the *first* colon only, since values contain
   colons of their own now that timestamps are dates.
 
-### S9 — Errors that name the archive and the next step · P2 · S
+### S9 — Errors that name the archive and the next step · P2 · S · Done (2026-09-02)
 
 **As a** user hitting a bad archive
 **I want** the message to say which file and what to do
@@ -1477,14 +1477,79 @@ $ xc unpack /nope/missing.tar.zst
 xc: /nope: No such file or directory       # names the parent, not the argument
 ```
 
+Reproducing all of it first turned up two defects the story had not seen:
+
+```
+$ xc unpack truncated.tar.zst --output out
+xc: /tmp/.xc-stage-bFzU41/tree/b.bin: incomplete frame
+```
+
+The **staging tree leaked into the message**, and it is deleted before anyone
+reads it — the path named does not exist.
+
+```
+$ xc check corrupt.tar.bz2
+xc: numeric field did not have utf-8 text: <200 bytes of raw archive, escapes included>
+```
+
+`tar` builds diagnostics out of header bytes, so a corrupt archive could
+**write escape sequences to the terminal**. `progress.rs` already had
+`safe_message` for exactly this hazard on member names; errors never used it.
+
+Now:
+
+```
+$ xc check cut.tar.zst
+xc: cut.tar.zst: archive ends early — t2/b.bin: incomplete frame
+  the archive is incomplete; copy or download it again, then re-run `xc check`
+
+$ xc unpack cut.tar.zst --output out
+xc: cut.tar.zst: archive ends early — t2/b.bin: incomplete frame
+  the archive is incomplete; if it is still being written, wait for that to finish
+  next: `xc check cut.tar.zst` reports how much of it reads back
+
+$ xc check bad.tar.zst
+xc: bad.tar.zst: archive is damaged — t2/b.bin: Restored data doesn't match checksum
+  the bytes are wrong, not missing; this copy cannot be repaired -- fetch it again
+```
+
 Acceptance:
 
-- Decode failures name the archive path and the offset or member where decoding
-  stopped
-- A truncated archive is distinguished from a corrupt one, and suggests
-  `xc check` / `--partial` where those help
-- Not-found errors name the path the user actually typed
-- Exit codes stay as they are (3 = I/O, 4 = format/limit); only messages change
+- ~~Decode failures name the archive path and where decoding stopped~~ done.
+  The member comes from the inner message rather than being re-parsed out of
+  it, so nothing is lost in translation. Applied at the three read entry points
+  — `extract`, `list`, `test_archive` — including the `open` call, because a
+  codec that fails during format sniffing never reached the rest.
+- ~~A truncated archive is distinguished from a corrupt one~~ done for all five
+  codecs. **`--partial` is not suggested: it is create-only** (`plan.rs` rejects
+  it on any other mode), so the story's suggestion would have been advice that
+  errors out. `xc check` is suggested where it helps, and *not* by `check`
+  itself.
+- ~~Not-found errors name the path the user actually typed~~ done. The cause
+  was volume-part discovery: it `read_dir`s the archive's parent *before* the
+  archive is opened, so a missing parent was reported instead of the file. A
+  directory that does not exist holds no volume parts, so that now returns
+  empty and the open fails on the real path. Permission errors still propagate.
+- ~~Exit codes stay as they are; only messages change~~ done, and this needed
+  care. The same truncation surfaces as `Corrupt` from the format sniff (exit
+  4) and as `IoPath` from the codec mid-stream (exit 3). A first attempt
+  normalized both to 3 and silently changed `tar` and `tar.bz2`; the classifier
+  now rebuilds the *same variant* it received, so every code is byte-for-byte
+  what it was. Pinned by `read_failure_exit_codes_are_unchanged`.
+
+**On the classifier.** Codecs do not expose truncation as a distinguishable
+`io::ErrorKind`, so this matches the phrases they actually emit — five codecs,
+five different sentences, collected by truncating and corrupting real archives
+at seven offsets each. **Two damage phrasings were missed on the first pass and
+found by the tests** (`Data corruption detected`, `bzip2: invalid data`), so
+the list is evidence, not a proof. An unrecognized phrasing keeps its original
+message rather than being relabelled — which also means a destination error
+during `unpack`, such as a full disk, can never be reported as a damaged
+archive.
+
+Not fixed, and worth knowing: corrupting the middle of a plain `.tar` is not
+detected at all, because the format carries no integrity data over member
+content. `xc check` returns success. That is the format, not the message.
 
 ### S10 — Get the tree to zero warnings and green tests · P2 · M · Done (2026-09-02)
 

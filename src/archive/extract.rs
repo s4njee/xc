@@ -22,6 +22,112 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
+/// What the caller was doing, so the suggested next command is one that helps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOp {
+    Unpack,
+    Check,
+    List,
+}
+
+/// Phrases the codecs actually use when the input simply ran out.
+///
+/// None of them expose truncation as a distinguishable `io::ErrorKind`, so this
+/// matches the wording instead. Verified against deliberately truncated `tar`,
+/// `tar.zst`, `tar.gz`, `tar.xz` and `tar.bz2` archives -- five codecs, five
+/// different sentences.
+const TRUNCATION_MARKERS: &[&str] = &[
+    "incomplete frame",                           // zstd
+    "incomplete deflate stream",                  // gzip
+    "premature eof",                              // xz
+    "decompression not finished but eof reached", // bzip2
+    "unexpected eof",                             // tar, and std's UnexpectedEof
+];
+
+/// Phrases that mean the bytes arrived but were wrong.
+///
+/// Collected by corrupting real archives at seven offsets across all five
+/// codecs, not by reading the libraries' source. Two entries here were missed
+/// on a first pass and found by the tests, so treat the list as evidence rather
+/// than as complete: a phrasing that is not here keeps its original message,
+/// which is the direction worth failing in.
+const DAMAGE_MARKERS: &[&str] = &[
+    "doesn't match checksum",   // zstd, mid-member
+    "data corruption detected", // zstd, detected at a frame boundary
+    "lzma data error",          // xz
+    "corrupt deflate stream",   // gzip
+    "bzip2: invalid data",      // bzip2
+    "invalid header",           // tar
+    "numeric field",            // tar, reading a mangled header
+    "cksum",                    // tar
+];
+
+/// Longest detail kept from a library's message. `tar` builds diagnostics out
+/// of raw header bytes, so a corrupt archive can otherwise produce a screenful.
+const MAX_DETAIL: usize = 120;
+
+/// Re-phrase a failure so it names the archive, says whether the file is
+/// incomplete or damaged, and points at a command that helps.
+///
+/// Only failures whose wording identifies them as a decode failure are
+/// rewritten. That is deliberately conservative: `unpack` also writes to the
+/// destination, and a full disk or a refused directory must keep its own
+/// message rather than be relabelled as a damaged archive. The cost is that an
+/// unrecognized codec message keeps today's wording instead of gaining the
+/// archive name -- the safe direction to be wrong in.
+pub(crate) fn describe_read_failure(archive: &Path, op: ReadOp, error: Error) -> Error {
+    // Rebuilt as the same variant it arrived as, so every exit code is exactly
+    // what it was before this wording existed. The same truncation surfaces as
+    // `Corrupt` from the format sniff (exit 4) and as `IoPath` from the codec
+    // mid-stream (exit 3); that split is not this story's to change.
+    let (detail, rewrap): (String, fn(String) -> Error) = match &error {
+        Error::Corrupt(text) => (text.clone(), Error::Corrupt),
+        Error::Decode(text) => (text.clone(), Error::Decode),
+        Error::IoPath { path, source } => (format!("{path}: {source}"), Error::Decode),
+        Error::Io(source) => (source.to_string(), Error::Decode),
+        // Usage, conflict and unsafe-path errors already say what happened and
+        // are not about the archive being unreadable.
+        _ => return error,
+    };
+    let haystack = detail.to_ascii_lowercase();
+    let truncated = TRUNCATION_MARKERS.iter().any(|m| haystack.contains(m));
+    let damaged = !truncated && DAMAGE_MARKERS.iter().any(|m| haystack.contains(m));
+    if !truncated && !damaged {
+        return error;
+    }
+
+    // Some layers already prefix the archive path; the line names it once.
+    let prefix = format!("{}: ", archive.display());
+    let detail = detail.strip_prefix(&prefix).unwrap_or(&detail).to_string();
+    let mut detail = crate::error::safe_message(&detail);
+    if detail.chars().count() > MAX_DETAIL {
+        detail = detail.chars().take(MAX_DETAIL).collect::<String>() + "…";
+    }
+    let archive = archive.display();
+    let cause = if truncated {
+        "archive ends early"
+    } else {
+        "archive is damaged"
+    };
+    let advice = match (truncated, op) {
+        (true, ReadOp::Check) => {
+            "  the archive is incomplete; copy or download it again, then re-run `xc check`"
+                .to_string()
+        }
+        (true, _) => format!(
+            "  the archive is incomplete; if it is still being written, wait for that to finish\n  next: `xc check {archive}` reports how much of it reads back"
+        ),
+        (false, ReadOp::Check) => {
+            "  the bytes are wrong, not missing; this copy cannot be repaired -- fetch it again"
+                .to_string()
+        }
+        (false, _) => format!(
+            "  next: `xc check {archive}` reports how much of it reads back before the damage"
+        ),
+    };
+    rewrap(format!("{archive}: {cause} — {detail}\n{advice}"))
+}
+
 pub fn extract(job: &Job) -> Result<Outcome, Error> {
     let Kind::Extract { archive, dest_dir } = &job.kind else {
         return Err(Error::usage(
@@ -39,8 +145,9 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
         container: job.container,
         codec: job.codec,
     });
-    let (format, opened) = open::open(archive, hint)?;
-    match opened {
+    let (format, opened) =
+        open::open(archive, hint).map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))?;
+    let outcome = match opened {
         Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job),
         Opened::Raw(reader, _volume) => extract_raw(reader, archive, dest_dir, format, job),
         Opened::SevenZ(spool) => {
@@ -49,7 +156,8 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
         Opened::Zip(spool) => {
             super::zip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
         }
-    }
+    };
+    outcome.map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))
 }
 
 pub fn list(job: &Job) -> Result<Outcome, Error> {
@@ -64,8 +172,9 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
         container: job.container,
         codec: job.codec,
     });
-    let (format, opened) = open::open(archive, hint)?;
-    match opened {
+    let (format, opened) =
+        open::open(archive, hint).map_err(|e| describe_read_failure(archive, ReadOp::List, e))?;
+    let outcome = match opened {
         Opened::Tar(reader, _volume) => list_tar(reader, job),
         Opened::Raw(_, _volume) => {
             writeln!(
@@ -77,7 +186,8 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
         }
         Opened::SevenZ(spool) => super::sevenzip::list(spool.as_deref().unwrap_or(archive), job),
         Opened::Zip(spool) => super::zip::list(spool.as_deref().unwrap_or(archive), job),
-    }
+    };
+    outcome.map_err(|e| describe_read_failure(archive, ReadOp::List, e))
 }
 
 pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
@@ -92,8 +202,9 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
         container: job.container,
         codec: job.codec,
     });
-    let (format, opened) = open::open(archive, hint)?;
-    match opened {
+    let (format, opened) =
+        open::open(archive, hint).map_err(|e| describe_read_failure(archive, ReadOp::Check, e))?;
+    let outcome = match opened {
         Opened::Tar(reader, _volume) => test_tar(reader, job),
         Opened::Raw(mut reader, _volume) => {
             io::copy(&mut reader, &mut io::sink())
@@ -105,7 +216,8 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
             super::sevenzip::test_archive(spool.as_deref().unwrap_or(archive), job)
         }
         Opened::Zip(spool) => super::zip::test_archive(spool.as_deref().unwrap_or(archive), job),
-    }
+    };
+    outcome.map_err(|e| describe_read_failure(archive, ReadOp::Check, e))
 }
 
 fn chdir(job: &Job) -> Result<(), Error> {
@@ -252,7 +364,11 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
                         skipped += 1;
                         continue;
                     } else {
-                        return Err(Error::io_path(&out, e));
+                        // `out` lives in the staging tree, which is discarded
+                        // on failure -- naming it pointed the user at a path
+                        // that no longer exists by the time they read the
+                        // message. The member is the part they can act on.
+                        return Err(Error::io_path(&rel, e));
                     }
                 }
             };

@@ -1,5 +1,6 @@
 //! One-line, phase-aware progress on stderr for interactive commands.
 
+use crate::error::safe_message;
 use crate::plan::Job;
 use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use std::fmt::Display;
@@ -206,21 +207,6 @@ fn colors_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Archive member names are untrusted. Keep terminal control characters from
-/// turning a single-line progress display into spoofed output.
-fn safe_message(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| match character {
-            '\n' => '␊',
-            '\r' => '␍',
-            '\t' => '⇥',
-            character if character.is_control() => '�',
-            character => character,
-        })
-        .collect()
-}
-
 /// A reader that advances a byte progress bar as the encoder consumes input.
 pub struct ProgressReader<R> {
     inner: R,
@@ -270,6 +256,7 @@ impl<W: Seek> Seek for ProgressWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::{CompressionState, Progress, safe_message};
+
     use indicatif::ProgressBar;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};

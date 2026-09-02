@@ -123,7 +123,18 @@ fn discover_part_paths(path: &Path) -> Result<Vec<PathBuf>, Error> {
     })?;
     let prefix = format!("{name}.");
     let mut found = Vec::new();
-    for entry in fs::read_dir(parent).map_err(|e| Error::io_path(parent, e))? {
+    // A directory that does not exist holds no volume parts. Reporting the
+    // failure here named the *parent* -- `xc unpack /nope/missing.tar.zst`
+    // answered "/nope: No such file or directory" -- because part discovery
+    // runs before the archive is ever opened. Returning empty lets the open
+    // fail on the path the user actually typed. Any other error still
+    // propagates: an unreadable directory is a real problem, not an absent one.
+    let listing = match fs::read_dir(parent) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io_path(parent, e)),
+    };
+    for entry in listing {
         let entry = entry.map_err(|e| Error::io_path(parent, e))?;
         let candidate = entry.path();
         let Some(candidate_name) = candidate.file_name().and_then(|n| n.to_str()) else {

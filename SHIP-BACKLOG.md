@@ -482,36 +482,93 @@ Producer CPU on `split`: **4.50 → 4.13 CPU-s**, against GNU tar's 3.39 — a
 The four tests that encoded the old default now pass `--xattrs` explicitly,
 which is a better statement of what they are testing.
 
-### S4 — Cache the staging parent across committed members · P1 · M
+### S4 — Cache the staging parent across committed members · P1 · M · Done (2026-09-02)
 
 **As a** user restoring a deep tree with many files
 **I want** commit to not re-walk the directory chain per member
 **so that** restore cost scales with file count, not file count × depth.
 
-`move_staged_leaf` (`src/archive/extract.rs:1157`) reopens the destination root
-with `open_directory_no_follow` and then walks every path component with
-`open_child_directory_no_follow` (`:1164`, `:1175`) for **each** member before
-its `linkat`. `move_existing_to_backup` (`:1209`, `:1220`) repeats the same walk,
-as does the resolver at `:1075`. For a tree 6 levels deep that is ~6 extra
-`openat` calls per file.
+Profiled first, and the profile found something S4 had not: **restore cost
+28.5 syscalls per file against GNU tar's 4.2**, and the largest single item was
+not the chain walk.
 
-On the real 391k-file corpus this shows up as **313.9s of system time against
-12.3s of user time** — 1.5× the system tools' wall clock, or ~256 µs of extra
-kernel time per restored file. Restore is entirely syscall-bound, not
-decode-bound.
+**`readlink` ×8 per file — a `canonicalize` on every member.**
+`prepare_output_path` ended with `fs::canonicalize(parent)`, which resolves
+every component of the *absolute* path — so the cost scaled with how deep the
+destination sits on disk, not with the archive. On this host that was eight
+`readlink` calls per file, from `/mnt` down.
 
-Tar members arrive in sorted order, so consecutive members almost always share
-a parent directory.
+It is only load-bearing when a member actually traversed a symlink: the loop
+above it already validates each component and calls `ensure_inside` whenever it
+resolves one. Otherwise the path is the destination plus normal components that
+were each verified or created on the way down, and is inside by construction.
+Now tracked with a flag and skipped when no symlink was followed. **`readlink`
+went 8.0/file to 0.**
+
+**The chain walk itself — S4 as filed.** `move_staged_leaf` reopened the
+destination root and walked every path component for each member. `ParentCache`
+keys the most recent parent on its exact relative path and reuses the
+descriptor from that same no-follow walk, so a hit never re-resolves a path and
+the safety property is unchanged. It needs no invalidation: `commit_inner`
+installs every leaf before committing any directory, so nothing can move out
+from under a cached descriptor while it is live.
+
+| per file | before | after | GNU tar |
+| --- | ---:| ---:| ---:|
+| total syscalls | 42.5 | **28.5** | 4.2 |
+| `readlink` | 8.0 | **0** | 0 |
+| `openat` | 8.0 | **5.1** | 1.0 |
+| `close` | 8.0 | **5.1** | 1.0 |
+
+Interleaved A/B on `corpora/split` (391,845 files), n=3:
+
+| | wall | CPU-s |
+| --- | ---:| ---:|
+| before | 32.69s | 32.01 |
+| **after** | **27.55s** | **26.86** |
+
+**16% faster, and 16% less CPU.**
 
 Acceptance:
 
-- The most recently used staging parent descriptor is cached and reused when
-  the next member shares it
-- The no-follow safety property is unchanged — the cache holds descriptors
-  obtained through the same validated walk, never a re-resolved path
-- Unpack of `corpora/split` (391,845 files) lands within 15% of
-  `zstd -dc | tar x` — i.e. under ~280s against the 245s baseline, from 372s today
-- Symlink-escape and TOCTOU tests in `tests/extract.rs` still pass
+- ~~Most recent staging parent cached and reused~~ done
+- ~~No-follow property unchanged~~ done — the cache holds descriptors from the
+  validated walk, keyed on the exact relative path, never re-resolved
+- ~~Symlink-escape and TOCTOU tests pass~~ done, all 22 in `tests/extract.rs`
+  unmodified, including `zip_slip_dotdot_fails_closed` and the in-place variant
+- **Within 15% of `zstd -dc \| tar x` — not met.** Restore is 27.55s against
+  6.68s, still ~4×. See S24.
+
+### S24 — Close the rest of the restore gap · P1 · M
+
+**As a** user restoring a large tree
+**I want** restore to cost what the writes cost
+**so that** the transactional guarantee is not paid for many times over.
+
+After S4, restore still issues **28.5 syscalls per file against GNU tar's 4.2**.
+What the profile shows, on a 500-file fixture:
+
+| per file | `xc` | GNU tar | suspected source |
+| --- | ---:| ---:| --- |
+| `statx` | 7.0 | 0 | per-component `symlink_metadata` in `prepare_output_path`, plus conflict-policy checks on the final path |
+| `openat` | 5.1 | 1.0 | staged write, read-back, and the commit walk on a cache miss |
+| `close` | 5.1 | 1.0 | matches the opens |
+| `mkdirat` + `mkdir` | 3.0 | 0 | directories appear to be created per member rather than once |
+| `read` | 3.0 | 0.1 | |
+
+Some of this is inherent: `xc` stages into a temporary tree and installs each
+member with `linkat`, which `tar` does not do, and that is the A2 transactional
+guarantee rather than waste. But **3 directory-creation calls per file on a tree
+with one directory** is not inherent, and neither is 7 `statx`.
+
+Acceptance:
+
+- Directory creation happens once per directory, not once per member
+- The per-component walk in `prepare_output_path` reuses what the previous
+  member already established, as `ParentCache` does for commit
+- Restore of `corpora/split` lands within 50% of `zstd -dc \| tar x`
+- A2, A3 and the conflict policy are unchanged; `tests/extract.rs` passes
+  unmodified
 
 ### S5 — Buffer extraction writes to the configured size · P2 · S
 

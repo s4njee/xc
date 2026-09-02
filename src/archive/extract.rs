@@ -858,6 +858,12 @@ fn check_link_target<R: Read>(
 
 pub(crate) fn prepare_output_path(dest_canon: &Path, rel: &Path) -> Result<PathBuf, Error> {
     let mut cur = dest_canon.to_path_buf();
+    // Whether any component of this member resolved through a symlink. When
+    // none did, `cur` is `dest_canon` plus normal components that were each
+    // verified (or created) as directories on the way down, so it is inside the
+    // destination by construction and the closing `canonicalize` below has
+    // nothing left to discover.
+    let mut followed_symlink = false;
     let comps: Vec<_> = rel.components().collect();
     for (i, comp) in comps.iter().enumerate() {
         let std::path::Component::Normal(part) = comp else {
@@ -875,6 +881,7 @@ pub(crate) fn prepare_output_path(dest_canon: &Path, rel: &Path) -> Result<PathB
                     let real = fs::canonicalize(&cur).map_err(|e| Error::io_path(&cur, e))?;
                     sanitize::ensure_inside(dest_canon, &real)?;
                     cur = real;
+                    followed_symlink = true;
                 }
             }
             Ok(meta) if !last && !meta.is_dir() => {
@@ -892,7 +899,12 @@ pub(crate) fn prepare_output_path(dest_canon: &Path, rel: &Path) -> Result<PathB
             Err(e) => return Err(Error::io_path(&cur, e)),
         }
     }
-    if let Some(parent) = cur.parent() {
+    // `canonicalize` resolves every component of the absolute path, so its cost
+    // scales with how deep the destination sits on disk, not with the archive:
+    // one `readlink` per component, per member. Only a member that actually
+    // traversed a symlink can have moved outside the destination, so only that
+    // case needs re-checking.
+    if followed_symlink && let Some(parent) = cur.parent() {
         let parent = fs::canonicalize(parent).map_err(|e| Error::io_path(parent, e))?;
         sanitize::ensure_inside(dest_canon, &parent)?;
     }
@@ -1037,12 +1049,19 @@ impl TreeTransaction {
         }
         // Move leaves first. Directories are created afterwards, which avoids
         // moving a staged directory out from underneath its staged children.
+        #[cfg(unix)]
+        let mut cache = ParentCache::default();
         for entry in self
             .entries
             .iter()
             .filter(|entry| entry.incoming != IncomingKind::Directory)
         {
-            self.commit_leaf(entry, journal)?;
+            self.commit_leaf(
+                entry,
+                journal,
+                #[cfg(unix)]
+                &mut cache,
+            )?;
             if super::was_interrupted() {
                 return Err(Error::Interrupted);
             }
@@ -1060,7 +1079,12 @@ impl TreeTransaction {
         Ok(())
     }
 
-    fn commit_leaf(&self, entry: &StagedEntry, journal: &mut CommitJournal) -> Result<(), Error> {
+    fn commit_leaf(
+        &self,
+        entry: &StagedEntry,
+        journal: &mut CommitJournal,
+        #[cfg(unix)] cache: &mut ParentCache,
+    ) -> Result<(), Error> {
         let final_path = self.final_root.join(&entry.rel);
         ensure_directory_relative(
             &self.final_root,
@@ -1082,8 +1106,14 @@ impl TreeTransaction {
             ));
         }
         let staged = self.stage.path().join(&entry.rel);
-        move_staged_leaf(&self.final_root, &staged, &entry.rel)
-            .map_err(|e| Error::io_path(&final_path, e))?;
+        move_staged_leaf(
+            &self.final_root,
+            &staged,
+            &entry.rel,
+            #[cfg(unix)]
+            cache,
+        )
+        .map_err(|e| Error::io_path(&final_path, e))?;
         journal.created_files.push(final_path);
         Ok(())
     }
@@ -1236,26 +1266,66 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
     c_name(path.as_os_str())
 }
 
-fn move_staged_leaf(root: &Path, staged: &Path, rel: &Path) -> io::Result<()> {
+/// Remembers the directory a member was just installed into.
+///
+/// Committing walked the whole chain from the destination root for every
+/// member: one `openat` per path component, per file. Members arrive in sorted
+/// order, so consecutive ones nearly always share a parent, and the walk is
+/// pure repetition.
+///
+/// The cache only ever holds a descriptor produced by that same no-follow walk
+/// and is keyed on the exact relative parent path, so a hit reuses a directory
+/// that was already validated rather than re-resolving a path — the safety
+/// property is unchanged.
+///
+/// It needs no invalidation because of how `commit_inner` is ordered: every
+/// leaf is installed before any directory is committed, so no directory can
+/// move out from under a cached descriptor while the cache is live. The cache
+/// does not outlive that loop.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct ParentCache {
+    key: Option<PathBuf>,
+    dir: Option<File>,
+}
+
+#[cfg(unix)]
+impl ParentCache {
+    fn open(&mut self, root: &Path, parent_rel: &Path) -> io::Result<&File> {
+        if self.key.as_deref() != Some(parent_rel) {
+            let mut parent = open_directory_no_follow(root).map_err(|e| match e {
+                Error::IoPath { source, .. } => source,
+                other => io::Error::other(other.to_string()),
+            })?;
+            for component in parent_rel.components() {
+                let std::path::Component::Normal(name) = component else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid member path",
+                    ));
+                };
+                parent = open_child_directory_no_follow(&parent, name)?;
+            }
+            self.dir = Some(parent);
+            self.key = Some(parent_rel.to_path_buf());
+        }
+        Ok(self.dir.as_ref().expect("parent cached above"))
+    }
+}
+
+fn move_staged_leaf(
+    root: &Path,
+    staged: &Path,
+    rel: &Path,
+    #[cfg(unix)] cache: &mut ParentCache,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         let parent_rel = rel.parent().unwrap_or(Path::new(""));
         let leaf = rel
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing member name"))?;
-        let mut parent = open_directory_no_follow(root).map_err(|e| match e {
-            Error::IoPath { source, .. } => source,
-            other => io::Error::other(other.to_string()),
-        })?;
-        for component in parent_rel.components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid member path",
-                ));
-            };
-            parent = open_child_directory_no_follow(&parent, name)?;
-        }
+        let parent = cache.open(root, parent_rel)?;
         let from = c_path(staged)?;
         let to = c_name(leaf)?;
         // linkat is an atomic no-replace install: an attacker creating the

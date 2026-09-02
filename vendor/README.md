@@ -39,8 +39,13 @@ wrong.** Upstream has never joined its workers in `drop` — 0.20.0 and 0.20.1
 both carry the comment "JoinHandles will be dropped, which is fine since we set
 the shutdown flag". The deadlocking `join()` was introduced by an earlier local
 patch, not inherited; removing it restored upstream's own behaviour. There is
-no upstream bug to report, and nothing here is waiting on upstream except the
-backpressure feature itself.
+no upstream bug to report.
+
+The backpressure change is **not** being proposed upstream, and this fork is
+expected to be permanent. On each `lzma-rust2` release, re-apply
+`lzma-rust2.patch` and re-check peak memory with the 400 MB case above; the two
+patched files have been byte-identical across releases so far, so the rebase has
+been mechanical.
 
 `work_pool.rs` keeps a comment above `Drop` explaining why a join must not be
 re-added, since that mistake has already been made once and cost a hang on

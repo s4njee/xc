@@ -136,51 +136,56 @@ Acceptance:
 - CI builds from a scratch clone, not an incremental working tree, so a future
   manifest/vendor split cannot ship silently
 
-### S14 — Retire the `lzma-rust2` fork · P2 · S · Reduced (2026-09-01)
+### S14 — Keep the `lzma-rust2` fork minimal · P3 · S · Settled (2026-09-01)
 
 **As a** maintainer
-**I want** to depend on a released `lzma-rust2`
-**so that** there is no vendored crate to rebase.
+**I want** the vendored fork to be small, current, and obviously justified
+**so that** carrying it indefinitely costs almost nothing.
 
 *Corrected 2026-09-01. The first draft of this item — and commit `173a674`, and
 `vendor/README.md` — claimed the fork carried a fix for an **upstream deadlock**
 in `WorkPool::drop`, and that reporting it upstream was the route to retiring
-the fork. **That was wrong.** Upstream has never joined its workers in `drop`;
-0.20.0 and 0.20.1 both carry the comment "JoinHandles will be dropped, which is
-fine since we set the shutdown flag". The deadlocking `join()` was introduced by
-an earlier local patch, not inherited from upstream. Removing it restored
-upstream's own behaviour. There was never anything to report.*
+it. **That was wrong.** Upstream has never joined its workers in `drop`; 0.20.0
+and 0.20.1 both carry the comment "JoinHandles will be dropped, which is fine
+since we set the shutdown flag". The deadlocking `join()` came from an earlier
+local patch, not from upstream. Removing it restored upstream's own behaviour.*
 
-**Done.** The fork is rebased onto **0.20.1** (from 0.20.0), which also picks up
-an upstream decoder fix the old base lacked: an uncompressed LZMA2 chunk is now
-handed over as it is copied rather than only once the dictionary fills. The
-delta is now a single feature in two files.
+**Settled: the fork is retained deliberately and will not be proposed
+upstream.** Contributing AI-assisted changes to third-party projects carries
+process friction this project does not want to take on. The fork is not
+technical debt to be paid down; it is a small, documented, permanent dependency.
 
-**Remaining.** The fork exists solely for **producer backpressure** in the LZMA2
-multithreaded writer. Upstream dispatches work units as fast as the caller
-writes, so one large archive member queues its whole input. Measured on a 400 MB
-7z member at `--threads 8`:
+**Done.**
+
+- Rebased 0.20.0 → **0.20.1**, picking up an upstream decoder fix the old base
+  lacked (an uncompressed LZMA2 chunk is handed over as it is copied rather
+  than only once the dictionary fills)
+- Delta reduced to a **single feature in two files**: producer backpressure in
+  the LZMA2 multithreaded writer
+- Pruned to ~1.7 MB from 441 MB; `vendor/README.md` records provenance and
+  `vendor/lzma-rust2.patch` the exact delta
+
+Why it is worth keeping — 400 MB 7z member at `--threads 8`:
 
 | build | peak RSS | wall |
 | --- | --- | --- |
 | upstream 0.20.1 | 755 MB | 15.6s |
 | with backpressure | **407 MB** | 16.8s |
 
-Peak memory without it is roughly 1.9× the member size, so a multi-gigabyte
-member wants multi-gigabyte RAM. That is worth ~7% wall time, so the fork earns
-its keep and should not simply be dropped.
+Upstream peaks at roughly 1.9× the member size, so a multi-gigabyte member wants
+multi-gigabyte RAM. Bounded memory is worth ~7% wall time.
 
-Acceptance:
+Standing maintenance, not a milestone:
 
-- ~~Rebase onto the latest release~~ done (0.20.1)
-- ~~Establish whether the deadlock is an upstream bug~~ done — it is not
-- Propose backpressure upstream, as a default or an option. It is a behaviour
-  change, so upstream may reasonably decline
-- If declined, consider bounding memory from `xc` instead: large members already
-  take the streaming path in `archive/sevenz_pool.rs`, so capping LZMA2 workers
-  by available memory there could remove the need for the patch
-- The fork disappears, along with `vendor/README.md` and `Cargo.toml`'s patch
-  section, when either lands
+- On each `lzma-rust2` release, re-apply `vendor/lzma-rust2.patch` and re-run
+  the 400 MB memory check above. The patched files have been stable across
+  releases so far, so this is expected to stay mechanical
+- If the delta ever stops applying cleanly, the cheaper option is to bound
+  memory from `xc` instead: large members already take the streaming path in
+  `archive/sevenz_pool.rs`, so capping LZMA2 workers by available memory there
+  would remove the patch entirely
+- `work_pool.rs` keeps a comment above `Drop` explaining why a join must not be
+  re-added; that mistake has already been made once and cost a hang on `ENOSPC`
 
 ---
 
@@ -540,7 +545,8 @@ Acceptance:
 4. **S10 is closed.** Green suite, no warnings.
 5. **S8, S9, S11 are closed.** The tool looks and reads like a finished product.
 
-S5–S7 and S12 are strongly desirable but not blocking.
+S5–S7 and S12 are strongly desirable but not blocking. S14 is settled
+standing maintenance, not a gate.
 
 ## Sequencing
 

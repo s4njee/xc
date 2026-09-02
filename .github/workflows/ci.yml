@@ -25,9 +25,11 @@ jobs:
       # unnoticed.
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # No toolchain action: `rust-toolchain.toml` pins the version and lists
+      # the components, and rustup installs both on the first cargo call. One
+      # source of truth, and the same one a contributor's machine uses.
+      - name: Toolchain
+        run: rustc --version && cargo clippy --version
 
       - uses: Swatinem/rust-cache@v2
 

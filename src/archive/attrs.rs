@@ -420,12 +420,24 @@ fn collect_unix(path: &Path, follow: bool, is_dir: Option<bool>) -> Result<Exten
     Ok(attrs)
 }
 
+/// Errors that mean "this filesystem has no extended attributes here", as
+/// opposed to a real failure.
+///
+/// Compared rather than pattern-matched: `EOPNOTSUPP` and `ENOTSUP` are the
+/// same number on Linux and different numbers on macOS, so a pattern listing
+/// both is *unreachable* on one platform and *required* on the other. A slice
+/// is the same test on every platform and warns on neither.
 #[cfg(unix)]
 fn unsupported_xattr(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOTTY | libc::ENOENT | libc::EPERM)
-    )
+    const UNSUPPORTED: &[i32] = &[
+        libc::EOPNOTSUPP,
+        libc::ENOTSUP,
+        libc::ENOTTY,
+        libc::ENOENT,
+        libc::EPERM,
+    ];
+    err.raw_os_error()
+        .is_some_and(|code| UNSUPPORTED.contains(&code))
 }
 
 #[cfg(target_os = "linux")]
@@ -472,10 +484,13 @@ fn posix_acl_from_xattr(bytes: &[u8]) -> Result<String, String> {
         return Err(format!("unsupported POSIX ACL version {version}"));
     }
     let mut parts = Vec::new();
-    for chunk in bytes[4..].chunks_exact(8) {
-        let tag = u16::from_le_bytes(chunk[0..2].try_into().unwrap());
-        let perm = u16::from_le_bytes(chunk[2..4].try_into().unwrap());
-        let id = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+    // Fixed-size chunks, so the field reads are array indexing rather than
+    // fallible slice conversions -- three `unwrap`s that could never fire.
+    let (entries, _trailing) = bytes[4..].as_chunks::<8>();
+    for chunk in entries {
+        let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let perm = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let id = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         let perm = perm_text(perm);
         let part = match tag {
             ACL_USER_OBJ => format!("user::{perm}"),
@@ -740,7 +755,8 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
         data.push(0xFF); // padding sentinel
     }
     let mut out = Vec::new();
-    for chunk in data.chunks_exact(4) {
+    let (groups, _trailing) = data.as_chunks::<4>();
+    for chunk in groups {
         let pad = chunk.iter().filter(|&&b| b == 0xFF).count();
         let c0 = if chunk[0] == 0xFF { 0 } else { chunk[0] };
         let c1 = if chunk[1] == 0xFF { 0 } else { chunk[1] };

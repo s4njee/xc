@@ -245,7 +245,10 @@ fn available_space(path: &Path) -> Option<u64> {
     }
     // SAFETY: statvfs returned success and initialized the structure.
     let values = unsafe { values.assume_init() };
-    Some((values.f_bavail as u64).saturating_mul(values.f_frsize))
+    // `f_bavail` is 32-bit on some platforms and 64-bit on others, so the
+    // widening is required on one and redundant on the next. `u64::from` is the
+    // same expression on both.
+    Some(u64::from(values.f_bavail).saturating_mul(values.f_frsize))
 }
 
 #[cfg(not(unix))]

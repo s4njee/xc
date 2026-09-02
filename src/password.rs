@@ -31,9 +31,18 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
+        // Volatile, because this buffer is never read again: a plain loop --
+        // or the `fill(0)` clippy suggests in its place -- is a dead store the
+        // optimizer is free to delete outright, leaving the password in the
+        // freed allocation. Enabling `lto = "fat"` and `codegen-units = 1`
+        // widens what the optimizer can see, so the profile change in S11 makes
+        // that more likely, not less.
         for byte in &mut self.0 {
-            *byte = 0;
+            // SAFETY: `byte` is a valid, aligned, uniquely borrowed `u8`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
         }
+        // Keep the writes from being reordered past the deallocation.
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -1,0 +1,17 @@
+# Pinned deliberately, and bumped deliberately.
+#
+# CI builds with `-D warnings` and runs `clippy -D warnings`, which is only a
+# meaningful gate against a fixed lint set. On a floating `stable` the same
+# unchanged tree went from zero warnings on 1.97 to four on 1.98 -- a redundant
+# cast, a manual slice fill, and two `chunks_exact` calls that 1.98 learned to
+# flag. None of those were regressions; all of them would have failed the build.
+#
+# Pinning also keeps a contributor's machine and CI agreeing about what "clean"
+# means, which is how the Linux-only warnings below went unnoticed on macOS.
+#
+# To bump: raise `channel`, run `cargo clippy --all-targets -- -D warnings` on
+# both Linux and macOS, fix what the new release found, and commit the two
+# together.
+[toolchain]
+channel = "1.98.0"
+components = ["clippy", "rustfmt"]

@@ -2720,6 +2720,9 @@ impl SnapshotCapture {
     }
 }
 
+/// Only the APFS snapshot fallback reports an underlying error this way, and
+/// that path is macOS-only.
+#[cfg(target_os = "macos")]
 fn bounded_error(error: &Error) -> String {
     const MAX_ERROR: usize = 512;
     let text = error.to_string();

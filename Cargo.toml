@@ -56,3 +56,25 @@ assert_cmd = "2.2.2"
 predicates = "3.1.4"
 tempfile = "3.27.0"
 xattr = "1.6.1"
+
+# Symbol stripping is free -- it costs nothing at build time and takes 17% off
+# the binary -- so it belongs in the profile everyone builds.
+#
+# `panic` is deliberately left at `unwind`. `TempGuard` and the extraction
+# staging directory are removed by `Drop`, so `panic = "abort"` would leave a
+# `DEST.xc-tmp-<pid>` or `.xc-stage-*` behind whenever anything panicked
+# mid-operation -- demonstrated, not assumed. It is worth 876 KB. (The SIGINT
+# path is unaffected either way: the handler removes the temp explicitly before
+# calling `exit`, rather than relying on unwinding.)
+[profile.release]
+strip = true
+
+# Tagged builds, where an extra minute of link time is free and the binary is
+# copied many more times than it is built. `codegen-units = 1` does most of the
+# work; fat LTO adds 1.2% on top. Kept out of `release` because it takes an
+# incremental rebuild from 12s to 61s, which is the cost developers pay on
+# every edit. See SHIP-BACKLOG.md S11.
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+lto = "fat"

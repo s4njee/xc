@@ -1659,7 +1659,8 @@ Acceptance:
   allow that says so. `clippy::never_loop` in `volume::preflight` was an
   *error*, not a warning — deny-by-default — so `cargo clippy` had been failing
   outright, not merely complaining.
-- ~~CI fails on new warnings (`-D warnings`)~~ **written, not yet proven.**
+- ~~CI fails on new warnings (`-D warnings`)~~ **written, and since corrected
+  — see the note below.**
   `.github/workflows/ci.yml` runs `cargo fmt --check`, a `-D warnings` build
   and clippy, the full test suite on Linux and macOS, and a
   `git diff --exit-code -- docs/generated` so the checked-in man page and
@@ -1672,24 +1673,78 @@ Acceptance:
 The tree was also not `rustfmt`-clean — 19 sites, most of them drift from this
 session's own commits. `cargo fmt` now passes, and CI enforces it.
 
-### S11 — Tune the release profile · P3 · S
+> **Corrected 2026-09-02, during S11.** "Zero warnings" was true on macOS and
+> false on Linux, which is where CI would first have run it. Building the same
+> unchanged tree on `freya` produced an unreachable `match` arm — `EOPNOTSUPP`
+> and `ENOTSUP` are the same number on Linux and different on macOS, so a
+> pattern listing both is required on one platform and dead on the other — plus
+> a `bounded_error` that only the macOS APFS path calls. A full Linux test run
+> then failed `gnu_tar_reads_xc_xattrs`, broken since S23 made xattrs opt-in for
+> `pack` and never noticed because the test skips where GNU tar is absent, which
+> is every macOS run.
+>
+> All three are fixed. The lesson is the one the CI was written for, arriving
+> before the CI did: a single-platform gate is not a gate. See
+> `rust-toolchain.toml` for the other half — `-D warnings` on a floating
+> `stable` is not a gate either.
+
+### S11 — Tune the release profile · P3 · S · Done (2026-09-02)
 
 **As a** user installing `xc`
 **I want** a smaller, faster binary
 **so that** distribution is cheap.
 
-`Cargo.toml` has no `[profile.release]`, so the build uses `codegen-units=16`,
-no LTO, and no symbol stripping. Measured: adding `lto = "fat"`,
-`codegen-units = 1`, `strip = true` takes the binary from **7,211,696 to
-4,429,136 bytes (−38.6%)**, at a cost of ~1m30s of clean release build time.
+`Cargo.toml` had no `[profile.release]`, so the build used `codegen-units=16`,
+no LTO, and no symbol stripping.
+
+*The **−38.6%** this story quoted does not reproduce, and the reason matters.*
+Re-measured on macOS, each variant a clean build:
+
+| profile | bytes | vs baseline | clean | incremental |
+| --- | ---:| ---:| ---:| ---:|
+| baseline | 7,211,296 | — | 33s | 12s |
+| `strip` | 5,970,336 | −17.2% | 35s | 11s |
+| `strip` + `cgu=1` | 5,405,296 | −25.0% | 58s | — |
+| `strip` + `cgu=1` + thin LTO | 5,646,048 | −21.7% | 63s | — |
+| `strip` + `cgu=1` + fat LTO | **5,338,288** | **−26.0%** | 74s | 61s |
+| … + `panic = "abort"` | 4,462,176 | −38.1% | 67s | — |
+
+**The story's number silently included `panic = "abort"`** — the last row, which
+lands within 0.7% of its quoted 4,429,136 while its own bullet list mentions
+only LTO, `codegen-units` and `strip`. The headline it sold was only reachable
+by taking the setting the same story flags as a hazard.
+
+Two other results worth having:
+
+- **Thin LTO is *larger* than no LTO** at `cgu=1` (5.65 MB against 5.41 MB).
+  Cross-crate inlining grows code faster than it removes it here.
+- **Fat LTO buys 1.2% over `cgu=1` alone** — 67 KB — for 16 more seconds.
 
 Acceptance:
 
-- `[profile.release]` sets LTO, `codegen-units = 1`, and `strip`
-- `panic` strategy is a deliberate choice, recorded — note `panic = "abort"`
-  interacts with the SIGINT temp-file cleanup contract in `ctrlc`
-- A `dist` profile is used for tagged builds if clean-build time becomes a
-  problem for routine development
+- **`[profile.release]` sets LTO, `codegen-units = 1`, and `strip` — split, on
+  the evidence this story asked for.** `release` sets `strip` only: it is free
+  (35s against 33s) and worth 17%. `codegen-units = 1` and fat LTO moved to a
+  `dist` profile, because together they take an **incremental rebuild from 12s
+  to 61s** — 5× on every edit, which is the cost a developer pays all day, for
+  9% of binary size on a build that happens at release time.
+- ~~`panic` strategy is a deliberate choice, recorded~~ **`unwind`, and the
+  story's note is wrong about why.** SIGINT cleanup does *not* depend on
+  unwinding: the `ctrlc` handler removes `CURRENT_TEMP` explicitly and then
+  calls `exit(130)`. What `abort` breaks is cleanup on **panic** — `TempGuard`
+  and the extraction staging `TempDir` are removed by `Drop`, which `abort`
+  skips, leaving a `DEST.xc-tmp-<pid>` or `.xc-stage-*` behind. Demonstrated
+  with a standalone binary built both ways rather than assumed. Unwinding costs
+  876 KB and keeps the promise that an interrupted operation leaves nothing
+  behind.
+- ~~A `dist` profile for tagged builds if clean-build time becomes a problem~~
+  done, and it is a problem — see the incremental column. S12 should build
+  release artifacts with `--profile dist`.
+
+**"Smaller, faster" is half right.** Interleaved restore of `corpora/split` on
+`freya`, n=5: `release` 15.25 CPU-s against `dist` 15.12 — 0.9% apart, inside
+the noise. LTO makes the binary smaller. It does not make it faster on any
+workload measured here.
 
 ### S12 — Wire up the release artifacts · P3 · M
 

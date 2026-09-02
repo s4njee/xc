@@ -166,8 +166,11 @@ fn gnu_tar_reads_xc_xattrs() {
     fs::write(&file, b"hello").unwrap();
     set_test_xattr(&file, b"from-xc");
 
+    // S23 made extended attributes opt-in for `pack`, so this has to ask for
+    // them. It went unnoticed because the test skips where GNU tar is absent,
+    // which is every macOS run.
     xc().current_dir(dir.path())
-        .args(["source", "archive.tar"])
+        .args(["--xattrs", "source", "archive.tar"])
         .assert()
         .success();
 

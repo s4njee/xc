@@ -62,6 +62,14 @@ xc: missing destination (the last argument is the archive to write)
 Both exit 1. Use the job commands, or give the classic surface an explicit mode
 and destination.
 
+**stdout/stderr contracts.** stdout carries only data a caller would pipe:
+archive bytes when writing to `-`, member listings, and JSON. Progress, the
+`--stats` summary, warnings, prompts and errors all go to stderr, so
+`xc list a.tar.zst | grep …` and `xc -c … > a.tar.zst` stay clean under any
+verbosity. Password inputs are never echoed and never appear in either stream —
+`--password-prompt` reads without echo, and the other three sources read from a
+file, an environment variable, or an inherited descriptor.
+
 **Safe defaults.** `unpack` restores beside the archive into an isolated
 directory rather than into the current one. Existing paths are kept, not
 clobbered. Extraction stages into a temporary tree and commits transactionally,
@@ -623,6 +631,28 @@ xc backup --label nightly --incremental /backups/base /data /backups/2026-08-31
 xc backup drill /backups/2026-08-31
 ```
 
+## COMPATIBILITY AND RELEASE STATUS
+
+`xc` is a new front end rather than a GNU tar drop-in, so the differences are
+written down rather than discovered. The [tar migration
+map](docs/tar-migration.md) gives the equivalent `xc` invocation for the common
+`tar` recipes and marks each intentional difference, and the things `xc` does
+not implement, as such.
+
+The surface was checked against people rather than against itself: see the
+[usability study](docs/usability-study.md) for the method and the
+first-attempt success rates it reports.
+
+**xc collects no usage data.** There is no telemetry, no phone-home, no
+crash reporting and no analytics of any kind — nothing is sent anywhere. This
+is a no-telemetry release gate, not a default: a build that collected anything
+would not ship.
+
+Version 0.1.0, and not yet published as binaries — `cargo install --path .` is
+currently the only install route. Archive formats are stable; the CLI surface
+is not yet frozen, though `--profile`'s defaults are a versioned contract
+(`xc.profile.v1`) and changing one requires a new schema version.
+
 ## FILES
 
 Generated reference output lives in `docs/generated/` and is produced by
@@ -635,7 +665,9 @@ Generated reference output lives in `docs/generated/` and is produced by
 | `docs/generated/xc.bash`, `xc.fish`, `_xc` | Shell completions |
 
 `docs/examples.md` holds copyable examples; `xc help examples` prints the short
-form. See also `BENCHMARKS.md` for the benchmark methodology.
+form. `docs/tar-migration.md` maps `tar` recipes onto `xc`, and
+`docs/usability-study.md` records how the surface was tested. See also
+`BENCHMARKS.md` for the benchmark methodology.
 
 ## SEE ALSO
 

@@ -65,20 +65,6 @@ impl SparseMap {
     }
 }
 
-/// Detect sparse extents of a regular file without reading hole bytes.
-///
-/// Returns `Ok(None)` for empty, dense, or non-regular files, and when the
-/// filesystem does not expose holes through `SEEK_HOLE`/`SEEK_DATA` (dense
-/// fallback). Real I/O errors on the path still propagate.
-pub fn detect_sparse(path: &Path) -> Result<Option<SparseMap>, Error> {
-    let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
-    let meta = file.metadata().map_err(|e| Error::io_path(path, e))?;
-    if !meta.file_type().is_file() {
-        return Ok(None);
-    }
-    detect_sparse_file(&file, &meta).map_err(|e| Error::io_path(path, e))
-}
-
 #[cfg(any(
     target_os = "linux",
     target_os = "android",

@@ -39,15 +39,6 @@ fn cpu_times() -> CpuTimes {
     CpuTimes::default()
 }
 
-#[cfg(not(unix))]
-fn child_cpu_times() -> CpuTimes {
-    CpuTimes::default()
-}
-
-#[cfg(unix)]
-fn child_cpu_times() -> CpuTimes {
-    cpu_times_for(libc::RUSAGE_CHILDREN)
-}
 
 #[cfg(unix)]
 fn timeval_to_duration(tv: libc::timeval) -> Duration {
@@ -86,35 +77,12 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
-#[cfg(unix)]
-fn child_peak_rss_bytes() -> u64 {
-    unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        // SAFETY: getrusage with RUSAGE_CHILDREN and a valid pointer.
-        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
-            return 0;
-        }
-        let value = usage.ru_maxrss.max(0) as u64;
-        #[cfg(target_os = "macos")]
-        {
-            value
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            value * 1024
-        }
-    }
-}
 
 #[cfg(not(unix))]
 fn peak_rss_bytes() -> u64 {
     0
 }
 
-#[cfg(not(unix))]
-fn child_peak_rss_bytes() -> u64 {
-    0
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
@@ -157,46 +125,6 @@ impl Snapshot {
             sys,
             efficiency,
             peak_rss,
-        }
-    }
-}
-
-/// Snapshot for external benchmark processes. CPU time comes from
-/// `RUSAGE_CHILDREN`, deliberately separate from the in-process
-/// `RUSAGE_SELF` accounting above.
-#[derive(Debug, Clone, Copy)]
-pub struct ChildSnapshot {
-    instant: Instant,
-    cpu: CpuTimes,
-}
-
-impl ChildSnapshot {
-    pub fn capture() -> Self {
-        Self {
-            instant: Instant::now(),
-            cpu: child_cpu_times(),
-        }
-    }
-
-    pub fn elapsed(&self) -> Stats {
-        let wall = self.instant.elapsed();
-        let now = child_cpu_times();
-        let user = now
-            .user
-            .checked_sub(self.cpu.user)
-            .unwrap_or(Duration::ZERO);
-        let sys = now.sys.checked_sub(self.cpu.sys).unwrap_or(Duration::ZERO);
-        let total = user + sys;
-        Stats {
-            wall,
-            user,
-            sys,
-            efficiency: if wall.is_zero() {
-                0.0
-            } else {
-                total.as_secs_f64() / wall.as_secs_f64()
-            },
-            peak_rss: child_peak_rss_bytes(),
         }
     }
 }

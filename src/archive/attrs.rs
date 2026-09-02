@@ -353,9 +353,13 @@ fn collect_unix(path: &Path, follow: bool, is_dir: Option<bool>) -> Result<Exten
     // `None` means the listing could not be taken at all (the filesystem does
     // not support extended attributes), in which case the old unconditional
     // probe is kept rather than assuming absence.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
-    let mut listed_acls: Option<(bool, bool)> = None;
-    match listed {
+    // Read only by the Linux block below, which decides whether to fetch an
+    // ACL the listing actually named. Produced as the value of the match
+    // rather than assigned inside it: the assigning form left a write that no
+    // other platform ever reads, and `allow(unused_variables)` on the binding
+    // does not cover a dead write.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let listed_acls: Option<(bool, bool)> = match listed {
         Ok(names) => {
             let mut saw_access = false;
             let mut saw_default = false;
@@ -384,11 +388,11 @@ fn collect_unix(path: &Path, follow: bool, is_dir: Option<bool>) -> Result<Exten
                     Err(err) => return Err(Error::io_path(path, err)),
                 }
             }
-            listed_acls = Some((saw_access, saw_default));
+            Some((saw_access, saw_default))
         }
-        Err(err) if unsupported_xattr(&err) => {}
+        Err(err) if unsupported_xattr(&err) => None,
         Err(err) => return Err(Error::io_path(path, err)),
-    }
+    };
 
     #[cfg(target_os = "linux")]
     {

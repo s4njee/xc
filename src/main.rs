@@ -7,7 +7,6 @@ mod codec;
 mod corpus;
 mod environment;
 mod error;
-mod external;
 mod format;
 mod links;
 mod manifest;

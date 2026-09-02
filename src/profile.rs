@@ -29,6 +29,10 @@ pub enum Profile {
 }
 
 impl Profile {
+    /// Exercised by `tests/profile.rs`, which includes this file with
+    /// `#[path]` rather than through a library target, so the binary build
+    /// cannot see the use.
+    #[allow(dead_code)]
     pub const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Small, Self::Portable];
 
     pub const fn as_str(self) -> &'static str {
@@ -158,6 +162,9 @@ impl Format {
         }
     }
 
+    /// As `from_suffix`, but names the offending value in the error. Only
+    /// `tests/profile.rs` calls it, via the `#[path]` include above.
+    #[allow(dead_code)]
     pub fn parse(value: &str) -> Result<Self, ProfileError> {
         Self::from_suffix(value).ok_or_else(|| ProfileError::UnknownFormat(value.to_owned()))
     }

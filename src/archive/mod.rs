@@ -683,7 +683,7 @@ fn create_raw_stdout(
         }
     } else {
         let input = File::open(src).map_err(|e| Error::io_path(src, e))?;
-        let mut input = io::BufReader::with_capacity(job.buf_size, input);
+        let input = io::BufReader::with_capacity(job.buf_size, input);
         let mut input = progress.reader(input);
         io::copy(&mut input, &mut encoder).map_err(|e| Error::io_path("-", e))?;
     }

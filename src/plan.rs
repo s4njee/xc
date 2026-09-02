@@ -665,12 +665,24 @@ impl Job {
         writeln!(w, "container: {}", self.container.as_str())?;
         writeln!(w, "codec:     {}", self.codec.as_str())?;
         writeln!(w, "level:     {}", self.level)?;
+        // `--threads` sizes the codec's worker pool only. Walking, reading and
+        // framing sources are single-threaded, which is the ceiling on
+        // metadata-heavy trees -- say so rather than implying the whole pack
+        // scales with the number given.
         if matches!(self.codec, Codec::Gzip | Codec::Bzip2) {
             writeln!(w, "threads:   1 ({} ignores -T)", self.codec.as_str())?;
         } else if self.threads_requested == 0 {
-            writeln!(w, "threads:   {} (requested 0, all cores)", self.threads)?;
+            writeln!(
+                w,
+                "threads:   {} codec workers (requested 0, all cores); source read is serial",
+                self.threads
+            )?;
         } else {
-            writeln!(w, "threads:   {}", self.threads)?;
+            writeln!(
+                w,
+                "threads:   {} codec workers; source read is serial",
+                self.threads
+            )?;
         }
         if let Some(n) = self.long {
             writeln!(w, "long:      {n}")?;

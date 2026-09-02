@@ -96,7 +96,8 @@ pub struct Cli {
     #[arg(long, value_name = "N")]
     pub level: Option<u32>,
 
-    /// Worker threads; 0 = one per logical core
+    /// Codec worker threads; 0 = one per logical core. Reading and framing
+    /// sources stays single-threaded (see --explain)
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub threads: u32,
 
@@ -350,7 +351,8 @@ pub struct PackCli {
     #[arg(long, value_name = "N")]
     pub level: Option<u32>,
 
-    /// Worker threads; 0 = one per logical core
+    /// Codec worker threads; 0 = one per logical core. Reading and framing
+    /// sources stays single-threaded (see --explain)
     #[arg(long, value_name = "N")]
     pub threads: Option<u32>,
 

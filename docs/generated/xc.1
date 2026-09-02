@@ -45,7 +45,7 @@ Skip staging and rollback protection when temporary space is unavailable.
 Select a compatibility format explicitly when the job requires it.
 .TP
 .B \-\-level N \-\-threads N
-Override profile compression level or workers; \-T0 means one worker per logical core.
+Override profile compression level or codec workers; \-T0 means one worker per logical core. Reading and framing sources is single\-threaded, so \-T scales the codec, not the whole pack.
 .TP
 .B \-\-dry\-run
 Validate the operation and print the resolved plan without writing.

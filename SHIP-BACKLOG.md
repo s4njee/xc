@@ -476,32 +476,85 @@ Acceptance:
 - `refresh()` does not rebuild its ratio/message strings when nothing changed
 - `-q` is measurably not slower than the default on a 100k-file tree
 
-### S7 — Decide and document the parallelism story · P2 · L
+### S7 — Decide and document the parallelism story · P2 · L · Decided (2026-09-01)
 
 **As a** user on a multi-core machine
 **I want** `xc` to use my cores for the part that is actually slow
 **so that** `--threads` means something beyond the codec's internal pool.
 
-There is no threading anywhere in the pack/unpack paths outside the codec
-libraries' internal workers (`zstd` `nbWorkers`, `liblzma` MT encoder). Walking,
-reading, tar framing, member validation, and file writing are all serial. On
-metadata-heavy trees the codec pool starves and `--threads 0` buys almost
-nothing: the 391k-file pack consumed 120.8s of CPU over 169.6s of wall time —
-**0.71 cores on a 10-core machine**, with 92% of that CPU in the kernel.
+**Decision: the producer stays serial, and `--threads` now says so.**
 
-This is the largest remaining headroom in the tool, and it only becomes worth
-attacking after S2/S3 stop the serial path from being syscall-bound. E10 takes
-this measurement to a 16c/32t host, where the serial producer is the visible
-ceiling; S16 is the story that answers it with numbers.
+S16 established that the producer is the ceiling on metadata-heavy trees, which
+looked like a case for parallelizing it. Decomposing it first says otherwise —
+the gap is a constant factor, not a parallelism deficit.
+
+`split` (391,845 files), uncompressed tar, single-threaded, CPU-seconds:
+
+| | CPU-s |
+| --- | ---:|
+| `xc` producer, total | **5.78** |
+| ├─ walk (`--dry-run`) | 2.02 (35%) |
+| ├─ extended-attribute probing | ~1.14 (20%) |
+| └─ read + framing | ~2.62 (45%) |
+| **GNU `tar` doing the same job serially** | **3.39** |
+
+A serial reference implementation does this work in 3.39 CPU-seconds where
+`xc` needs 5.78. **Parallelizing a producer that is 1.7× less efficient than a
+serial one optimizes the wrong thing**, and it is a large, risky change to the
+correctness-critical create path. The constant factor is the cheaper and safer
+lever, and it is worth ~1.6× on `split` on its own — closing it would put the
+wall floor near 3.5s against 5.48s today, with no new concurrency.
+
+Where the constant factor goes, with the biggest item already identified:
+
+**Extended-attribute probing costs 2 syscalls per file and finds nothing.**
+Every entry gets `llistxattr` plus an unconditional
+`lgetxattr(system.posix_acl_access)`. On this corpus **all 504 of 504 probes in
+a fixture run returned errors** — the files have no xattrs and no ACLs. That is
+783,690 syscalls on `split` to discover nothing, ~1.14 CPU-seconds, and GNU tar
+skips it entirely under `--no-xattrs`. Filed as S21.
+
+Progress bookkeeping was also suspected and is **not** a factor: 5.80 CPU-s
+quiet against 5.82 with the bar enabled. S6 is not worth doing for speed.
 
 Acceptance:
 
-- A decision is recorded on whether pack-side file reading and unpack-side
-  member writing are parallelized, or explicitly kept serial
-- If kept serial, `--threads` help text and `--explain` say plainly that it
-  controls codec workers only
-- If parallelized, output remains byte-identical for a given input and level
-  (the reproducibility promise in A12 is not weakened)
+- ~~A decision is recorded on whether the producer is parallelized~~ done —
+  serial, on the evidence above
+- ~~`--threads` help text and `--explain` say plainly it controls codec workers~~
+  done. `--explain` now prints `threads: N codec workers (requested 0, all
+  cores); source read is serial`, the flag help says reading and framing stay
+  single-threaded, and `docs/help-source.toml` and the generated man page and
+  completions say the same
+- Reproducibility is untouched, since nothing about output changed
+
+**Revisit if** S21 and the rest of the constant factor land and the producer is
+still the ceiling. Parallelizing it then starts from an efficient baseline, and
+the `sevenz_pool` ordered-emit pattern already in the tree is the model.
+
+### S21 — Stop probing extended attributes that cannot exist · P1 · S
+
+**As a** user packing a tree with no extended attributes
+**I want** `xc` not to ask about them once per file
+**so that** a metadata feature nobody used is not 20% of the pack cost.
+
+`attrs::collect_unix` issues `llistxattr` and then, on Linux, an unconditional
+`lgetxattr(system.posix_acl_access)` for every entry. On `corpora/split` that is
+**783,690 syscalls returning nothing**, about **1.14 CPU-seconds of 5.78** — the
+second-largest item in the producer after the walk.
+
+Acceptance:
+
+- When `llistxattr` reports no attributes, the ACL probe is skipped — **only if**
+  it can be shown that `listxattr` reports `system.posix_acl_access` when an ACL
+  is present. Verify against a file with a real ACL before relying on it;
+  POSIX ACLs live in the `system` namespace and its listing behaviour is not
+  uniform, so this must be measured, not assumed
+- If that does not hold, cache per-filesystem support instead: probe once per
+  device and skip when the filesystem reports no ACL support
+- A tree carrying real xattrs and ACLs still round-trips them; `tests/xattr.rs`
+  passes unmodified
+- Re-measure the producer against GNU tar afterwards
 
 ---
 

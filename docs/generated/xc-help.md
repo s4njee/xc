@@ -66,6 +66,6 @@ Codec switches, compression levels, thread counts, metadata policy, and compatib
 | `--overwrite` | Replace eligible extracted files and links; never removes a non-empty directory. |
 | `--in-place` | Skip staging and rollback protection when temporary space is unavailable. |
 | `--zstd --gzip --xz --bzip2 --7z --zip --tar` | Select a compatibility format explicitly when the job requires it. |
-| `--level N --threads N` | Override profile compression level or workers; -T0 means one worker per logical core. |
+| `--level N --threads N` | Override profile compression level or codec workers; -T0 means one worker per logical core. Reading and framing sources is single-threaded, so -T scales the codec, not the whole pack. |
 | `--dry-run` | Validate the operation and print the resolved plan without writing. |
 | `--quiet` | Suppress progress and warnings while retaining errors. |

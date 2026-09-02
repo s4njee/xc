@@ -533,10 +533,32 @@ fn append_entry<W: Write>(
         if let Some(sparse_map) = crate::sparse::detect_sparse(&entry.src)? {
             return append_sparse_file(builder, entry, &meta, &sparse_map, progress);
         }
-        let spool = source::spool_regular_file(&entry.src, &entry.snapshot)?;
         let mut header = ::tar::Header::new_gnu();
         header.set_metadata(&meta);
-        builder.append_data(&mut header, &entry.name, progress.reader(spool))?;
+        if job.allow_partial {
+            // The spool exists for this mode alone. `--allow-partial` keeps
+            // going after a member fails, so a member must never be *started*
+            // unless its source can be read in full -- otherwise a failure
+            // half-way through leaves member data that disagrees with the size
+            // already committed to its header, and the archive is malformed.
+            // Reading to a private copy first is what buys that guarantee.
+            let spool = source::spool_regular_file(&entry.src, &entry.snapshot)?;
+            builder.append_data(&mut header, &entry.name, progress.reader(spool))?;
+            return Ok(());
+        }
+        // Default path: stream the source straight into the container. Without
+        // `--allow-partial` any error aborts the whole archive, and the archive
+        // is a temporary file committed by rename, so a torn member can never
+        // be published -- which is the only thing the spool was protecting.
+        // Skipping it removes a full write and re-read of every packed byte.
+        //
+        // A7 still holds: the snapshot is verified before the read starts and
+        // again after it finishes, so a source that changed size or identity
+        // underneath us fails the archive closed.
+        entry.snapshot.verify(&entry.src)?;
+        let file = File::open(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+        builder.append_data(&mut header, &entry.name, progress.reader(file))?;
+        entry.snapshot.verify(&entry.src)?;
         return Ok(());
     }
 

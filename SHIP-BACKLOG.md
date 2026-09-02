@@ -258,42 +258,81 @@ Acceptance:
   `decodes_larger_than_the_old_eight_gib_ceiling`, `#[ignore]`d because it
   writes ~18 GiB; passes in 55s
 
-### S2 — Stop spooling every source file during pack · P1 · L
+### S2 — Stop spooling every source file during pack · P1 · L · Done (2026-09-01)
 
 **As a** user packing a large tree
 **I want** source bytes to reach the compressor once
 **so that** packing is not gated on writing a second copy to the temp volume.
 
-`append_entry` calls `source::spool_regular_file` (`src/source.rs:82`) for every
-regular file: the file is copied into a `tempfile`, then read back out to feed
-`builder.append_data`. Every packed byte is written and re-read through the
-filesystem in addition to being read from the source.
+`append_entry` copied every regular file into a `tempfile` and read it back to
+feed `builder.append_data`, so every packed byte was written and re-read
+through the filesystem on top of being read from the source.
 
-This is the measured 2.9× bulk gap. The 1 GiB corpus has only **four** files, so
-per-entry overhead cannot explain it; user time is identical and system time
-nearly doubles, which is exactly one extra write plus one extra read of 1 GiB.
+**The spool turned out to have a second purpose**, which is what shapes the
+fix. It is not only about A7: `--allow-partial` continues after a member fails,
+so a member must never be *started* unless its source can be read in full —
+otherwise a mid-read failure leaves member data disagreeing with the size
+already written into its header, and the archive is malformed. Reading to a
+private copy first is what buys that.
 
-The spool costs on metadata-heavy trees too, it is just masked there by xc
-already winning: the 391k-file pack spent **111.7s of system time for 9.1s of
-user time** — roughly 285 µs of kernel time per file, against a mean file size
-of 8 KB. Closing this should widen an existing 2.2× win rather than merely
-recover parity.
+Without `--allow-partial` that guarantee is free: every error aborts the whole
+archive, and the archive is a temporary file committed by rename, so a torn
+member can never be published. So the split is by mode, not by format:
 
-The spool exists for a real reason (A7: a source that changes mid-write must not
-produce a torn member, and tar commits the size in the header before the data).
-The fix is to keep the guarantee without the round trip.
+- **default** — stream the source straight into the container, verifying the
+  walk snapshot before the read and again after it
+- **`--allow-partial`** — keep the spool, because partial archives must still
+  be well-formed
+
+A7 verified by experiment rather than argument: truncating a file *during its
+own read* gives `xc: src/big.bin: source changed while it was being archived`,
+exit 3, archive discarded. (A first attempt at this test was wrong — modifying
+a file before the streaming walk reaches it is not a violation, since the
+snapshot is captured as the walk arrives.)
+
+Measured on `freya.local`, both binaries interleaved run-for-run so machine
+noise hits both arms equally. **Every archive byte-identical to before.**
+
+| corpus | config | before | after | speedup |
+| --- | --- | ---:| ---:| ---:|
+| `large1gb` | zstd-3 `-T0` | 0.63s | **0.34s** | 1.85× |
+| `large1gb` | zstd-11 `-T0` | 0.74s | **0.52s** | 1.42× |
+| `split` | zstd-3 `-T0` | 10.79s | **7.37s** | 1.46× |
+| `split` | zstd-11 `-T0` | 11.00s | **7.49s** | 1.47× |
+| `models` | zstd-3 `-T0` | 0.80s | **0.45s** | 1.78× |
+| `models` | zstd-11 `-T0` | 4.77s | 4.75s | 1.00× |
+
+`models` at level 11 is unchanged because that configuration is genuinely
+codec-bound (22.88 CPU): the spool was hidden behind compression work.
+
+Wall clock on the sub-second corpora proved unusable on that host — the same
+command measured 0.34s and 3.59s under IO pressure from other processes — so
+the durable figure is CPU-seconds, n=5 interleaved, which is what the spool
+actually wasted:
+
+| corpus | CPU-s before | CPU-s after | reduction |
+| --- | ---:| ---:| ---:|
+| `large1gb` | 0.82 | 0.58 | **−29%** |
+| `split` | 12.39 | 9.05 | **−27%** |
+| `models` | 3.82 | 3.68 | −4% |
 
 Acceptance:
 
-- Regular files stream directly from source into the container writer
-- A source that changes size or identity mid-read still fails closed: the
-  archive is written to a temp path and committed atomically (`archive/mod.rs:720`),
-  so aborting the whole archive is sufficient and no torn member can be published
-- `--level 3 --threads 0` pack of the 1 GiB corpus lands within 20% of
-  `tar | zstd -3 -T0` wall time
-- Spooling remains available where a format genuinely needs a seekable member
-  (7z/ZIP), selected per-format rather than unconditionally
-- A7's existing change-detection tests still pass unmodified
+- ~~Regular files stream directly from source into the container writer~~ done
+- ~~A source that changes mid-read still fails closed~~ done, verified by
+  experiment; the atomic temp-and-rename commit is what makes aborting sufficient
+- ~~Bulk pack within 20% of `tar | zstd -3 -T0`~~ met on the quiet host: 0.37s
+  against 0.42s, i.e. faster. Not restatable on `freya` at present, where
+  sub-second wall clock is dominated by IO contention
+- ~~Spooling kept where it is genuinely needed~~ done — selected by mode
+  (`--allow-partial`) rather than unconditionally; 7z and ZIP are untouched
+- ~~A7's change-detection tests pass unmodified~~ done, full suite green
+
+**Not closed by this:** the metadata-heavy gap. `split` still packs in 7.64s
+against GNU tar's 2.93s — 2.6× — because the remaining cost is per-entry
+syscalls, not the spool. That is S3. The sparse-file path also still spools
+(`sparse::spool_sparse_extents`); it carries its own packed-size contract and
+was left out of scope.
 
 ### S3 — One open and one stat per source entry · P1 · M
 

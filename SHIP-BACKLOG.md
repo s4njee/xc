@@ -582,61 +582,77 @@ corpus** — `large1gb` is CBZ comics that both codecs *grow*, so it cannot
 exercise a ratio gate, and `split` is the wrong shape for `jobSize`/block-size
 tuning. The governor is `powersave`, left as found and recorded.
 
-### S16 — Find out where the cores actually go · P1 · M
+### S16 — Find out where the cores actually go · P1 · M · Done (2026-09-01)
 
 **As a** maintainer
 **I want** to know which phase is serial
 **so that** effort goes to the stage that is actually the ceiling.
 
-`--threads 0` currently changes very little on metadata-heavy trees, because
-the codec's worker pool starves behind a serial producer: walking, `stat`ing,
-reading, and tar framing all happen on one thread, and S2's per-file spool adds
-a full write and re-read of every byte in front of the encoder. On 32 threads a
-serial producer is a hard ceiling no codec setting can lift.
+Done, after S2/S3 so it describes the producer as it now is. Full working in
+[BENCHMARKS-FREYA.md](BENCHMARKS-FREYA.md). No instrumentation needed: a
+`--format tar` run is the producer with the codec removed, and the delta to
+`tar.zst` is the codec.
 
-Acceptance:
+CPU-seconds, median of 3:
 
-- Per-phase timing for a pack run — walk, per-entry metadata, source read,
-  framing, codec — reported by `xc bench` or a profile run
-- The serial fraction is quantified and Amdahl's-law headroom stated: with the
-  producer serial, what is the best achievable speedup at 32 threads?
-- Establishes whether S2 (drop the per-file spool) and S3 (one open/stat per
-  entry) are prerequisites for E10 rather than independent items
-- Answers plainly whether the codec is ever the bottleneck on `freya.local`,
-  for each corpus shape
+| corpus | producer | codec L3 | codec L11 |
+| --- | ---:| ---:| ---:|
+| `split` (391,845 files) | **5.74** | 1.25 | 12.28 |
+| `models` (48 files) | 0.39 | 2.93 | 8.13 |
+| `large1gb` | 0.31 | 0.30 | 0.50 |
 
-### S17 — Saturate the cores for `tar.zst` · P1 · L
+**Amdahl headroom, `producer + codec/32` against measured `--threads 0`:**
+
+| corpus | level | floor | measured | verdict |
+| --- | ---:| ---:| ---:| --- |
+| `split` | 3 | 5.78s | 5.48s | at the floor |
+| `split` | 11 | 6.12s | 5.62s | at the floor |
+| `models` | 3 | 0.48s | 0.44s | at the floor |
+
+Measured slightly below the floor because the producer overlaps codec work
+rather than strictly preceding it.
+
+**Answers:**
+
+- **`split` is producer-bound at every level.** At L3 the codec is 18% of the
+  CPU, so the ceiling on *any* codec threading is **1.22×**, already achieved.
+- **`models` is codec-bound at L3 and already at the Amdahl floor** (7.6× over
+  `--threads 1`).
+- **`large1gb` is neither** — incompressible, I/O-bound.
+- The producer is now **5.74 CPU-seconds for 391,845 files, 14.6 µs/file**,
+  after S2/S3 removed 6 of 9 per-entry syscalls.
+
+### S17 — Choose a thread count worth paying for (`tar.zst`) · P1 · M
+
+*Rewritten 2026-09-01. This story was "saturate the cores", targeting 60% of 32
+threads. **S16 showed there is nothing left to saturate.** Every configuration
+measured is already at its Amdahl floor: `split` is producer-bound with a 1.22×
+ceiling on codec threading at level 3, and `models` at level 3 already reaches
+the floor with a 7.6× speedup. Raising utilization further is not available,
+and where it is, it is not free — see below.*
 
 **As a** user packing on a big machine
-**I want** `--threads 0` to use the machine
-**so that** large archives finish in a fraction of the time.
+**I want** `--threads 0` to be a good default rather than a maximal one
+**so that** I am not paying an order of magnitude in CPU for a small wall gain.
 
-zstd's worker pool splits the input into jobs compressed independently, so
-raising the worker count costs ratio unless job size and overlap are tuned:
-`nbWorkers`, `jobSize`, and `overlapLog` interact, and long-range matching
-(`--long`) changes the picture again on the large, self-similar corpora where
-`xc` currently wins on ordering alone.
+S16's finding: at level 11 on `models`, `--threads 0` costs **~11× the CPU for
+a 1.3× wall gain** (8.5 → 95.1 CPU-seconds, 9.15s → 6.79s). That is mostly
+zstd's behaviour rather than `xc`'s — the system pipeline shows the same shape
+— but `xc` picks the thread count, so `xc` owns the trade.
 
 Acceptance:
 
-- **Wall time, not utilization, is the target.** S15 showed why: on `models` at
-  zstd-11 `--threads 0`, `xc` already reaches 71.5% of the machine — and burns
-  **1.87× the system's CPU-seconds for byte-identical output while still losing
-  on wall clock**. A utilization goal would score that as done. Report CPU-
-  seconds alongside wall time and treat a rise in CPU-seconds at equal output
-  as a regression
-- `xc` matches or beats `tar | zstd -T0` on wall time for all three corpus
-  shapes, on the same host, like-for-like
-- The metadata-heavy shape is the binding case: it sits at **1.13 CPU** today,
-  so S2 and S3 land first — S15 established they are prerequisites, not
-  independent items
-- Wall-clock speedup reported against `--threads 1` on the same host, for all
-  three corpus shapes
-- Ratio gate held (≤1%); the chosen `jobSize`/`overlapLog` are recorded with
-  the measurement that justifies them, not left at defaults by accident
-- Beaten or matched against `tar | zstd -T0` at the same level, like-for-like
-- Where the producer is the ceiling rather than the codec, that is stated
-  rather than papered over with a higher worker count
+- The wall/CPU/ratio curve over thread counts exists for both codecs (S20), and
+  the shipped `--threads 0` default is justified against it rather than meaning
+  "all cores"
+- Where extra threads cost disproportionate CPU for little wall gain, the
+  default stops before that point, and `--threads 0` documents what it chose
+- No regression on the corpora at their Amdahl floors
+- `--explain` reports the resolved worker count and, where it differs from the
+  logical core count, why
+
+**Not in scope any more:** raising utilization for its own sake. The remaining
+lever on the metadata-heavy shape is a parallel producer, which is S7.
 
 ### S18 — Saturate the cores for `tar.xz` · P1 · L
 
@@ -870,7 +886,7 @@ standing maintenance, not a gate.
 | 3 — Restore throughput | S4, S5 | Both in the extract commit path, both pure system-time wins |
 | 4 — Finish | S8, S9, S10, S11 | Independent, parallelizable, low risk |
 | 5 — Deliver | S6, S7, S12 | S7's decision may reopen S2/S4; do it after the serial path is fast |
-| 6 — Saturate `freya.local` | S15, S16, then S17-S20 | S15 first or there is no control; S16 decides whether S2/S3 must land before any codec tuning is worth doing |
+| 6 — `freya.local` | ~~S15, S16~~ done; then S20, S19, S18, S17 | S16 showed codec tuning has no headroom left; the curve (S20) and the gate (S19) now come first, and S17 is about choosing a default rather than raising utilization |
 
 ## Cross-cutting rules
 

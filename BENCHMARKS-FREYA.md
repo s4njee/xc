@@ -205,3 +205,93 @@ on both.
   compute-bound numbers, not cold-start numbers.
 - Expensive single-threaded configurations are `n=1`. Output size does not vary
   between runs, so the ratio references above are still exact.
+
+---
+
+# S16 — where the cores actually go
+
+Measured after S2 and S3, so this describes the producer as it now is, not the
+syscall-bound one E10 was written against. No instrumentation was needed: a
+`--format tar` run is the producer with the codec removed, and the difference
+to `tar.zst` at the same thread count is the codec.
+
+All figures CPU-seconds, median of 3, `freya.local`.
+
+| corpus | producer alone | +codec L3 | codec L3 | +codec L11 | codec L11 |
+| --- | ---:| ---:| ---:| ---:| ---:|
+| `split` (391,845 files) | **5.74** | 6.99 | 1.25 | 18.02 | 12.28 |
+| `models` (48 files) | 0.39 | 3.32 | 2.93 | 8.52 | 8.13 |
+| `large1gb` (4 files) | 0.31 | 0.61 | 0.30 | 0.81 | 0.50 |
+
+*Caveat: the producer figure is an upper bound. `--format tar` writes the whole
+uncompressed stream (2.6 GB for `split`), so its CPU includes write work the
+compressed pipeline does not do. It does not change any conclusion below —
+at L3 the codec is 1.25s against a producer of at most 5.74s.*
+
+## Amdahl headroom
+
+With the producer serial and the codec parallel across 32 threads, the best
+achievable wall time is `producer + codec/32`:
+
+| corpus | level | predicted floor | measured `-T0` | verdict |
+| --- | ---:| ---:| ---:| --- |
+| `split` | 3 | 5.78s | **5.48s** | at the floor |
+| `split` | 11 | 6.12s | **5.62s** | at the floor |
+| `models` | 3 | 0.48s | **0.44s** | at the floor |
+
+Measured slightly *below* the predicted floor in each case, because the
+producer overlaps with codec work rather than running strictly before it. The
+conclusion is the same either way.
+
+**`split` is producer-bound at every level tested.** At level 3 the codec is
+18% of the CPU, so the maximum speedup available from *any* codec threading is
+**1.22×** — and it is already achieved. At level 11 the codec is 68% of the
+CPU, yet the wall floor is still the producer's 5.74s.
+
+## Is the codec ever the bottleneck?
+
+- **`split`: no, at any level.** The producer dominates the wall clock. Codec
+  tuning cannot move it.
+- **`models`: yes at level 3**, and `--threads 0` already reaches the Amdahl
+  floor (7.6× speedup over `--threads 1`). Nothing left to win.
+- **`large1gb`: no.** Incompressible and I/O-bound; producer and codec are both
+  ~0.3 CPU-seconds.
+
+## The finding that changes S17
+
+At level 11 on `models`, threading is not a cheap speedup. Interleaved, n=5:
+
+| | wall | CPU-seconds |
+| --- | ---:| ---:|
+| `--threads 1` | 9.15s | 8.5 |
+| `--threads 0` | 6.79s | **95.1** |
+
+**~11× the CPU for a 1.3× wall gain.** This is mostly zstd, not `xc`: the
+system pipeline shows the same shape at this level (S15 measured `tar | zstd
+-11 -T0` at ~58 CPU-seconds against ~9 single-threaded, 6.3× for 2×). On a
+shared machine, a laptop on battery, or anything metered, that is a bad trade
+being made silently by a default.
+
+`models` at level 11 is also the noisiest configuration measured anywhere here:
+the same binary gave 4.75s and 6.79s in different sessions, ~30% apart. Treat
+single measurements of it with suspicion.
+
+## What this means for E10
+
+S17 was written to raise CPU utilization toward 60% of the machine. That target
+is now wrong twice over:
+
+1. **On the metadata-heavy shape there is no headroom to claim.** The codec is
+   18% of the work at level 3 and the run is already at the Amdahl floor. The
+   only way to make `split` faster is to make the *producer* faster or
+   parallel — which is S7, not S17.
+2. **On the bulk shapes the floor is already reached**, and pushing further up
+   the thread count buys wall time at roughly 10× the CPU.
+
+The open question S17 should actually answer is therefore not "how do we use
+more cores" but "**what thread count is worth it**" — which is S20's curve, and
+a per-codec default chosen off it.
+
+The producer itself is now **5.74 CPU-seconds for 391,845 files — 14.6 µs per
+file**, after S2 and S3 removed 6 of 9 per-entry syscalls. Making that parallel
+is the only remaining lever on the shape that matters most.

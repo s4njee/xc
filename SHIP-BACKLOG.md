@@ -29,7 +29,7 @@ JSON/XML files, 3.1 GiB, ~8 KB average).
 | **Pack** 391,845 files, level 3, `-T0` | **152.4s** / 8.1 user / 100.0 sys, 131,952,369 B | 308.5s / 15.9 user / 244.0 sys, 131,822,980 B | **2.0× faster**, same size |
 | **Unpack** 1 GiB bulk | ~~2.25s~~ **0.98s** (S1) | 0.95s | **parity** |
 | **Unpack** 5,008 small files (synthetic) | 3.25s (3.07 sys) | 0.76s (0.67 sys) | 4.3× slower |
-| **Unpack** 391,845 files | **372.4s** / 12.3 user / 313.9 sys | 245.1s / 13.3 user / 213.2 sys | **1.5× slower** |
+| **Unpack** 391,845 files | ~~372.4s~~ **340.6s** / 11.2 user / 296.0 sys (S1) | 245.1s / 13.3 user / 213.2 sys | **1.4× slower** |
 | List/check/info/unpack a 9 GiB tree | ~~fails, exit 4~~ **works** (S1) | works | — |
 
 Read this table carefully, because it does not say "xc is slow":
@@ -234,8 +234,11 @@ byte, so bulk restore got faster as a side effect:
 | | before | after | system tools |
 | --- | --- | --- | --- |
 | Unpack 1 GiB bulk | 2.25s | **0.98s** | 0.95s |
+| Unpack 391,845 files | 372.4s | **340.6s** | 245.1s |
 
-That is parity with `zstd -dc \| tar x`, from 2.0× slower.
+Bulk restore reaches parity with `zstd -dc \| tar x`, from 2.0× slower. The
+metadata-heavy case improves only ~9%, which localizes the rest of that gap:
+it is per-member syscall work (S4), not the spool.
 
 Acceptance:
 
@@ -399,7 +402,9 @@ nothing: the 391k-file pack consumed 120.8s of CPU over 169.6s of wall time —
 **0.71 cores on a 10-core machine**, with 92% of that CPU in the kernel.
 
 This is the largest remaining headroom in the tool, and it only becomes worth
-attacking after S2/S3 stop the serial path from being syscall-bound.
+attacking after S2/S3 stop the serial path from being syscall-bound. E10 takes
+this measurement to a 16c/32t host, where the serial producer is the visible
+ceiling; S16 is the story that answers it with numbers.
 
 Acceptance:
 
@@ -409,6 +414,171 @@ Acceptance:
   controls codec workers only
 - If parallelized, output remains byte-identical for a given input and level
   (the reproducibility promise in A12 is not weakened)
+
+---
+
+## E10 — Saturate a big machine
+
+All timings in this backlog so far come from one 10-core laptop, where `xc`'s
+pack path is close to serial: the 391,845-file pack consumed 120.8s of CPU over
+169.6s of wall time — **0.71 cores of 10**, 92% of it in the kernel. That
+number is the whole reason this epic exists. A 16-core/32-thread host makes the
+gap between "cores present" and "cores used" impossible to hand-wave.
+
+**Reference host: `freya.local` — 16 cores / 32 threads.**
+
+The goal is wall-clock compression time, not throughput for its own right, and
+it is explicitly bounded: **parallelism that costs compression ratio is not a
+win.** Both codecs trade ratio for threads, by different mechanisms, so every
+story here carries a ratio gate as well as a time target.
+
+> **Ratio gate (applies to every story in E10).** A change may not grow any
+> corpus's archive by more than **1%** against the same codec and level at
+> `--threads 1`. Report the delta as a percentage, per corpus, next to the
+> speedup. A 4× speedup that costs 3% size is a trade to put to the user, not a
+> result to land silently.
+
+Comparisons are against **`tar` + `zstd`** and **`tar` + `xz`**, and must be
+like-for-like or they mean nothing — see "Comparing archive sizes against macOS
+`tar`" in the README. On any host: match the codec level, pass
+`--format=ustar --no-xattrs`, and feed `tar` a sorted `-T` file list with `-n`
+so it does not recurse. On this laptop those three corrections moved a
+"22% smaller, 2.2× faster" result to "same size, 2.0× faster".
+
+### S15 — A reproducible benchmark baseline on `freya.local` · P1 · M
+
+**As a** maintainer tuning parallelism
+**I want** one trustworthy baseline on the 16c/32t host
+**so that** later stories are measured against something, not against memory.
+
+Nothing in E10 can be judged without this, and it must be established before
+any tuning work, or the tuning has no control.
+
+Acceptance:
+
+- `xc bench` records host identity, physical and logical core counts, memory,
+  filesystem type, and whether the source is on the same device as the
+  destination — enough that a number from `freya.local` is never confused with
+  one from a laptop
+- Baseline captured for both corpora shapes at `--threads 1` and `--threads 0`:
+  bulk (few large files) and metadata-heavy (`corpora/split`, 391,845 files)
+- For every run: wall time, user time, system time, **CPU utilization as a
+  fraction of the 32 available threads**, peak RSS, and output size
+- System-tool baselines captured the same way for `tar+zstd` and `tar+xz`,
+  using the like-for-like flags above
+- At least three runs per configuration with the spread reported; a single run
+  is not a measurement
+- Results committed, so a regression is visible as a diff
+
+### S16 — Find out where the cores actually go · P1 · M
+
+**As a** maintainer
+**I want** to know which phase is serial
+**so that** effort goes to the stage that is actually the ceiling.
+
+`--threads 0` currently changes very little on metadata-heavy trees, because
+the codec's worker pool starves behind a serial producer: walking, `stat`ing,
+reading, and tar framing all happen on one thread, and S2's per-file spool adds
+a full write and re-read of every byte in front of the encoder. On 32 threads a
+serial producer is a hard ceiling no codec setting can lift.
+
+Acceptance:
+
+- Per-phase timing for a pack run — walk, per-entry metadata, source read,
+  framing, codec — reported by `xc bench` or a profile run
+- The serial fraction is quantified and Amdahl's-law headroom stated: with the
+  producer serial, what is the best achievable speedup at 32 threads?
+- Establishes whether S2 (drop the per-file spool) and S3 (one open/stat per
+  entry) are prerequisites for E10 rather than independent items
+- Answers plainly whether the codec is ever the bottleneck on `freya.local`,
+  for each corpus shape
+
+### S17 — Saturate the cores for `tar.zst` · P1 · L
+
+**As a** user packing on a big machine
+**I want** `--threads 0` to use the machine
+**so that** large archives finish in a fraction of the time.
+
+zstd's worker pool splits the input into jobs compressed independently, so
+raising the worker count costs ratio unless job size and overlap are tuned:
+`nbWorkers`, `jobSize`, and `overlapLog` interact, and long-range matching
+(`--long`) changes the picture again on the large, self-similar corpora where
+`xc` currently wins on ordering alone.
+
+Acceptance:
+
+- `--threads 0` on `freya.local` reaches **at least 60% of 32 threads** during
+  the codec-bound phase of a bulk pack, up from 0.71 cores of 10 today
+- Wall-clock speedup reported against `--threads 1` on the same host, for both
+  corpus shapes
+- Ratio gate held (≤1%); the chosen `jobSize`/`overlapLog` are recorded with
+  the measurement that justifies them, not left at defaults by accident
+- Beaten or matched against `tar | zstd -T0` at the same level, like-for-like
+- Where the producer is the ceiling rather than the codec, that is stated
+  rather than papered over with a higher worker count
+
+### S18 — Saturate the cores for `tar.xz` · P1 · L
+
+**As a** user packing with `--format tar.xz` on a big machine
+**I want** xz to use the machine too
+**so that** the `small` profile is not punishingly slow.
+
+xz is where thread count is most visibly a ratio trade: the multithreaded
+encoder splits input into independent blocks, and smaller blocks mean more
+parallelism and worse compression. `liblzma`'s `MtStreamBuilder` is already
+wired up, but block size is not tuned, and xz's memory per worker is far larger
+than zstd's — 32 threads at a high preset can want many gigabytes.
+
+Acceptance:
+
+- Block size chosen from measurement across the thread range on `freya.local`,
+  not left implicit
+- Ratio gate held (≤1%) against `--threads 1` at the same preset; if the gate
+  cannot be met at full thread count, the story records the ratio/time curve and
+  proposes a default, rather than silently picking a point on it
+- **Peak RSS reported per thread count**, with a documented worst case — this is
+  the setting most likely to exhaust memory on a smaller machine than the
+  reference host
+- Compared against `tar | xz -T0` at the same preset, like-for-like
+- The `small` profile's default thread count is revisited in light of the curve
+
+### S19 — Make the ratio gate automatic · P2 · M
+
+**As a** maintainer
+**I want** ratio regressions to fail the benchmark
+**so that** a speedup cannot quietly cost compression.
+
+Every story above depends on a gate that is currently a promise in prose. Two
+of the corrections already recorded in this backlog were size claims that did
+not survive a like-for-like check; a gate nobody runs would repeat that.
+
+Acceptance:
+
+- `xc bench` compares each configuration's output size against the
+  `--threads 1` reference for the same codec and level, and fails past the
+  threshold
+- The threshold is a flag with a documented default (1%), so the trade can be
+  taken deliberately
+- The like-for-like rules for system-tool comparison (`--format=ustar`,
+  `--no-xattrs`, sorted `-T` list with `-n`) are built into the harness rather
+  than left to whoever types the command
+- Runs in CI on a small corpus, and on `freya.local` on the full ones
+
+### S20 — Publish the thread/ratio/time curves · P2 · S
+
+**As a** user choosing `--threads`
+**I want** to see the trade
+**so that** I can pick a point for my machine rather than trusting a default.
+
+Acceptance:
+
+- BENCHMARKS.md carries, for each codec, a table over thread counts
+  (1, 2, 4, 8, 16, 32) on `freya.local`: wall time, CPU utilization, peak RSS,
+  output size, and ratio delta against `--threads 1`
+- The point of diminishing returns is called out for each codec, and the
+  defaults `xc` ships are justified against it
+- Says explicitly where memory, not CPU, becomes the limit — especially for xz
+- Notes that these are `freya.local` numbers and how they scale down
 
 ---
 
@@ -579,6 +749,7 @@ standing maintenance, not a gate.
 | 3 — Restore throughput | S4, S5 | Both in the extract commit path, both pure system-time wins |
 | 4 — Finish | S8, S9, S10, S11 | Independent, parallelizable, low risk |
 | 5 — Deliver | S6, S7, S12 | S7's decision may reopen S2/S4; do it after the serial path is fast |
+| 6 — Saturate `freya.local` | S15, S16, then S17-S20 | S15 first or there is no control; S16 decides whether S2/S3 must land before any codec tuning is worth doing |
 
 ## Cross-cutting rules
 

@@ -158,6 +158,10 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
     let mut skipped = 0u32;
     let mut directories = Vec::new();
     let mut pending_hardlinks = Vec::new();
+    // One buffer for the whole restore. Sizing it per member would allocate
+    // once per file; this is the same buffer `--buf-size` gives every other
+    // stage of the pipeline.
+    let mut copy_buf = vec![0u8; job.buf_size];
     for entry in archive
         .entries()
         .map_err(|e| Error::corrupt(e.to_string()))?
@@ -239,7 +243,8 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             });
             continue;
         }
-        let written = match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref()) {
+        let written = match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref(), &mut copy_buf)
+        {
             Ok(written) => written,
             Err(e) => {
                 if job.in_place {
@@ -639,6 +644,34 @@ fn tar_restore_metadata<R: Read>(entry: &mut ::tar::Entry<'_, R>) -> RestoreMeta
     }
 }
 
+/// Copy member data using the pipeline's configured buffer.
+///
+/// `io::copy` uses an 8 KiB stack buffer, so a 24 MB member cost roughly three
+/// thousand `write` syscalls while every other stage of the pipeline was
+/// already working in `--buf-size` units.
+///
+/// This reads straight into the caller's buffer and writes it out, which keeps
+/// a single copy of each byte. Wrapping the file in a `BufWriter` -- the
+/// obvious fix -- would have added a second: `io::copy` would still stage
+/// every chunk through its own 8 KiB buffer on the way into the writer's.
+pub(crate) fn copy_member<R: Read + ?Sized, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<u64> {
+    let mut total = 0;
+    loop {
+        let read = match reader.read(buf) {
+            Ok(0) => return Ok(total),
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..read])?;
+        total += read as u64;
+    }
+}
+
 /// Write one member and return the descriptor it was written through, so the
 /// caller can apply mode and mtime without resolving the path again. Members
 /// with no descriptor of their own -- directories and symlinks -- return
@@ -647,6 +680,7 @@ fn materialize_tar_entry<R: Read>(
     entry: &mut ::tar::Entry<'_, R>,
     out: &Path,
     pax_sparse: Option<&PaxSparseMember>,
+    buf: &mut [u8],
 ) -> Result<Option<File>, io::Error> {
     let ty = entry.header().entry_type();
     if ty.is_dir() {
@@ -684,7 +718,7 @@ fn materialize_tar_entry<R: Read>(
         crate::sparse::copy_sparse(entry, &mut file, entry.size())?;
         return Ok(Some(file));
     }
-    io::copy(entry, &mut file)?;
+    copy_member(entry, &mut file, buf)?;
     Ok(Some(file))
 }
 
@@ -2023,7 +2057,8 @@ fn extract_raw<R: Read>(
         }
     };
     let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
-    io::copy(&mut reader, &mut file)
+    let mut buf = vec![0u8; job.buf_size];
+    copy_member(&mut reader, &mut file, &mut buf)
         .map_err(|e| Error::corrupt(format!("{}: {e}", out.display())))?;
     file.sync_all().map_err(|e| Error::io_path(&out, e))?;
     drop(file);

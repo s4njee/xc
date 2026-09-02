@@ -180,6 +180,7 @@ struct ExtractOpts<'a> {
     strict_metadata: bool,
     selection: &'a Selection,
     password: Option<Password>,
+    buf_size: usize,
 }
 
 pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Error> {
@@ -199,6 +200,7 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
             strict_metadata: job.strict_metadata,
             selection: &job.selection,
             password,
+            buf_size: job.buf_size,
         },
     )
 }
@@ -246,6 +248,7 @@ pub fn test_archive(archive: &Path, job: &Job) -> Result<Outcome, Error> {
             strict_metadata: false,
             selection: &job.selection,
             password,
+            buf_size: job.buf_size,
         },
     )
 }
@@ -338,6 +341,9 @@ fn extract_into(archive: &Path, dest_dir: &Path, opts: ExtractOpts<'_>) -> Resul
     let fail = RefCell::new(None::<Error>);
     let mut skipped = RefCell::new(0u32);
     let directories = RefCell::new(Vec::new());
+    // One buffer for the whole restore; the callback is invoked per entry, so
+    // it cannot own this itself.
+    let copy_buf = RefCell::new(vec![0u8; opts.buf_size]);
     let result = reader.for_each_entries(|entry, data| {
         match handle_entry(
             entry,
@@ -346,6 +352,7 @@ fn extract_into(archive: &Path, dest_dir: &Path, opts: ExtractOpts<'_>) -> Resul
             &opts,
             &progress,
             &mut directories.borrow_mut(),
+            &mut copy_buf.borrow_mut(),
         ) {
             Ok(true) => *skipped.borrow_mut() += 1,
             Ok(false) => {}
@@ -385,6 +392,7 @@ fn handle_entry(
     opts: &ExtractOpts<'_>,
     progress: &crate::progress::Progress,
     directories: &mut Vec<DirectoryMetadata>,
+    buf: &mut [u8],
 ) -> Result<bool, Error> {
     if entry.is_anti_item {
         return Ok(false);
@@ -448,7 +456,7 @@ fn handle_entry(
         fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
     }
     let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
-    io::copy(data, &mut file).map_err(|e| Error::io_path(&out, e))?;
+    super::extract::copy_member(data, &mut file, buf).map_err(|e| Error::io_path(&out, e))?;
     drop(file);
     restore_metadata(&out, &metadata, opts.metadata, opts.strict_metadata, false)
 }
@@ -1039,6 +1047,7 @@ mod tests {
                 strict_metadata: false,
                 selection: &Selection::from_cli(&[], &[], &[], false, &[], &[]).unwrap(),
                 password: None,
+                buf_size: 1 << 20,
             },
         )
         .unwrap_err();

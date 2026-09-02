@@ -324,6 +324,9 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
     let progress = crate::progress::Progress::spinner(job);
     let mut skipped = 0;
     let mut directories = Vec::new();
+    // See `extract::copy_member`: one buffer for the whole restore, sized by
+    // `--buf-size` like every other stage.
+    let mut copy_buf = vec![0u8; job.buf_size];
 
     for index in 0..reader.len() {
         let mut entry = zip_entry(&mut reader, index, password.as_ref().map(|p| p.as_bytes()))
@@ -395,7 +398,8 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
                 fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
             }
             let mut file = File::create(&out).map_err(|e| Error::io_path(&out, e))?;
-            io::copy(&mut entry, &mut file).map_err(|e| Error::io_path(&out, e))?;
+            super::extract::copy_member(&mut entry, &mut file, &mut copy_buf)
+                .map_err(|e| Error::io_path(&out, e))?;
             if restore_metadata(&out, &metadata, job.metadata, job.strict_metadata, false)? {
                 skipped += 1;
             }

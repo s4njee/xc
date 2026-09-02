@@ -398,6 +398,56 @@ fn zip_slip_symlink_escape_fails_closed() {
     assert!(!dir.path().parent().unwrap().join("pwned").exists());
 }
 
+/// Restore now copies member data through the `--buf-size` buffer rather than
+/// `io::copy`'s fixed 8 KiB one, so the copy loop iterates a variable number
+/// of times per member. Restore a member much larger than the buffer, at the
+/// smallest buffer accepted and at one larger than the member, and require the
+/// bytes back exactly either way.
+#[test]
+fn restore_is_byte_exact_at_any_buffer_size() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    // Not a multiple of any buffer size under test, so the final short read is
+    // exercised too.
+    let payload: Vec<u8> = (0..(1 << 20) + 4097).map(|i| (i % 251) as u8).collect();
+    fs::write(folder.join("big.bin"), &payload).unwrap();
+    fs::write(folder.join("small.txt"), b"tiny\n").unwrap();
+
+    xc().current_dir(dir.path())
+        .args(["folder", "buf.tar.zst"])
+        .assert()
+        .success();
+
+    for (label, args, env) in [
+        ("4k flag", vec!["--buf-size", "4k"], None),
+        ("8M flag", vec!["--buf-size", "8M"], None),
+        ("64k env", vec![], Some("64k")),
+    ] {
+        let dest = dir.path().join(format!("out-{}", label.replace(' ', "-")));
+        let mut cmd = xc();
+        cmd.current_dir(dir.path());
+        if let Some(value) = env {
+            cmd.env("XC_BUF_SIZE", value);
+        }
+        cmd.args(["-x", "buf.tar.zst"])
+            .arg(&dest)
+            .args(&args)
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(dest.join("folder/big.bin")).unwrap(),
+            payload,
+            "{label} restored the large member intact"
+        );
+        assert_eq!(
+            fs::read(dest.join("folder/small.txt")).unwrap(),
+            b"tiny\n",
+            "{label} restored the small member intact"
+        );
+    }
+}
+
 #[test]
 fn truncated_archive_is_corrupt() {
     let dir = tempdir().unwrap();

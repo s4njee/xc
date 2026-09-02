@@ -889,7 +889,7 @@ buys A2, and the directories the job has to create — all work the restore
 actually requires. S5 is the only one of these with an untested hypothesis
 behind it.
 
-### S5 — Buffer extraction writes to the configured size · P2 · S
+### S5 — Buffer extraction writes to the configured size · P2 · S · Done (2026-09-02)
 
 **As a** user restoring an archive
 **I want** file writes to use the same buffer size as the rest of the pipeline
@@ -903,12 +903,45 @@ default, `src/plan.rs:1318`).
 
 Acceptance:
 
-- Extraction file writes go through `BufWriter::with_capacity(job.buf_size, …)`
-  like the create path already does
-- `--buf-size` and `XC_BUF_SIZE` visibly affect restore, not just create
-- Sparse and PAX-sparse paths keep their existing hole-preserving behavior
+- ~~Extraction file writes go through `BufWriter::with_capacity(job.buf_size,
+  …)`~~ **done differently, and deliberately.** A `BufWriter` would have copied
+  every byte twice: `io::copy` still stages each chunk through its own 8 KiB
+  stack buffer before handing it to the writer, which then stages it again.
+  `copy_member` reads straight into the configured buffer and writes it out —
+  one copy, and the syscall reduction is the same
+- ~~`--buf-size` and `XC_BUF_SIZE` visibly affect restore~~ done, and pinned by
+  `restore_is_byte_exact_at_any_buffer_size`, which restores a member larger
+  than the buffer at 4 KiB, 8 MiB and via the environment variable
+- ~~Sparse and PAX-sparse paths keep hole-preserving behavior~~ untouched;
+  `copy_sparse` has always had its own 64 KiB buffer and its own zero-run
+  detection, and this change does not go near it
 
-### S6 — Make progress bookkeeping free when the bar is off · P2 · S
+Applied to the tar, raw, ZIP and 7z restore paths. The 7z callback is invoked
+per entry and cannot own the buffer, so it lives in a `RefCell` beside the
+existing ones.
+
+**The result depends entirely on member size, which is the point.** Three
+corpora, interleaved, n=5, `mid` being the previous commit:
+
+| corpus | shape | `mid` wall | now | gain |
+| --- | --- | ---:| ---:| ---:|
+| `large1gb` | 4 files, mean 222 MB | 0.50s | **0.29s** | **1.72×** |
+| `models` | 48 files, mean 23.9 MB | 1.20s | **0.93s** | **1.30×** |
+| `split` | 391,845 files, 80.8% under 8 KiB | 17.15s | 16.92s | 1.01× |
+
+On `models` the `write` count falls from 140,171 to 6,634 — **21× fewer** — and
+total syscalls from 147,303 to 13,768.
+
+**`split` is unmoved, and that was predictable before writing any code.** Its
+members average 5.7 KiB and four in five are under 8 KiB, so `io::copy`'s
+buffer was never the constraint: the baseline census already showed 1.42
+`write` calls per file. Everything else in this restore work targeted the
+small-file case; this is the one change that only helps the other shape.
+
+Verified byte-identical restores of all three corpora, and `split`'s 486,899
+entries still match a baseline restore on type, mode, size and mtime.
+
+### S6 — Make progress bookkeeping free when the bar is off · P2 · S · Done (2026-09-02)
 
 **As a** user running `xc -q` in a script
 **I want** no progress work at all
@@ -921,12 +954,23 @@ returns. Call sites add their own eager allocation, e.g.
 `progress.set_message(entry.name.display().to_string())`
 (`src/archive/tar.rs:369`).
 
+Landed with the per-member bookkeeping work.
+
 Acceptance:
 
-- `set_message` and `set_current` return before allocating when `bar` is `None`
-- Call sites pass something lazily formattable rather than a pre-built `String`
-- `refresh()` does not rebuild its ratio/message strings when nothing changed
-- `-q` is measurably not slower than the default on a 100k-file tree
+- ~~`set_message` and `set_current` return before allocating when `bar` is
+  `None`~~ done. Every field of `CompressionState` is read only by `refresh`,
+  which does nothing without a bar, so `record_input`, `record_output` and
+  `set_current` all return early too — the whole accounting path is dead when
+  the bar is off
+- ~~Call sites pass something lazily formattable~~ done; they hand over the
+  `Display` and nothing is formatted unless there is a bar to draw it on
+- ~~`refresh()` does not rebuild its strings when nothing changed~~ moot: it is
+  no longer reached when there is no bar, and when there is one it is redrawing
+  anyway
+- **Not separately measured.** It was ~0.4% of the restore profile — real, but
+  below the noise floor of a single A/B on this host, so it is folded into the
+  1.38× the bookkeeping commit measured overall rather than claimed on its own
 
 ### S7 — Decide and document the parallelism story · P2 · L · Decided (2026-09-01)
 

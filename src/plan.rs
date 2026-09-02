@@ -687,6 +687,30 @@ impl Job {
                 self.threads
             )?;
         }
+        // Multithreaded xz is the one setting here that silently trades
+        // compression for speed: each block restarts the dictionary, so more
+        // threads means a larger archive. How much larger depends on the
+        // input, so the size cannot be predicted -- but the mechanism can be
+        // named, along with the memory, which at preset 9 is most of a
+        // gigabyte per worker. Say both before the machine finds out.
+        if self.codec == Codec::Xz && self.threads > 1 {
+            let block = crate::codec::xz::block_size(self.level);
+            writeln!(
+                w,
+                "xz blocks: {} each; more threads means more blocks and a larger archive",
+                crate::stats::fmt_bytes(block),
+            )?;
+            writeln!(
+                w,
+                "memory:    up to {} ({} xz workers; less when the input is under {} blocks)",
+                crate::stats::fmt_bytes(crate::codec::xz::estimated_memory(
+                    self.level,
+                    self.threads
+                )),
+                self.threads,
+                self.threads
+            )?;
+        }
         if let Some(n) = self.long {
             writeln!(w, "long:      {n}")?;
         }

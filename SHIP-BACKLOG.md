@@ -1230,30 +1230,101 @@ Acceptance:
 **Not in scope any more:** raising utilization for its own sake. The remaining
 lever on the metadata-heavy shape is a parallel producer, which is S7.
 
-### S18 — Saturate the cores for `tar.xz` · P1 · L
+### S18 — Saturate the cores for `tar.xz` · P1 · L · Done (2026-09-02)
 
 **As a** user packing with `--format tar.xz` on a big machine
 **I want** xz to use the machine too
 **so that** the `small` profile is not punishingly slow.
 
-xz is where thread count is most visibly a ratio trade: the multithreaded
-encoder splits input into independent blocks, and smaller blocks mean more
-parallelism and worse compression. `liblzma`'s `MtStreamBuilder` is already
-wired up, but block size is not tuned, and xz's memory per worker is far larger
-than zstd's — 32 threads at a high preset can want many gigabytes.
+**The premise turned out to be half wrong: xz was already using the machine,
+but almost nobody could ask it to.** `--threads N` with `--format tar.xz` was
+refused on the `pack` surface with "format 'tar.xz' supports one encoder
+thread", because the guard rejected xz alongside gzip and bzip2. `--threads 0`
+slipped past the same `> 1` test, resolved to every core, and produced a
+genuinely multithreaded archive — verified by block count, one block at `-T1`
+against five at `-T0`. The only reachable way to use the feature was the single
+value the error message implied was unavailable.
+
+That is fixed, and pinned by a test. It also exposed a wider problem: the guard
+lives in `profile::resolve`, which only `xc pack` goes through, so the classic
+surface accepts `--gzip -T4` and silently ignores it. Recorded separately as
+S25.
+
+Full curves are in BENCHMARKS-FREYA.md. The findings:
+
+**xz threading is cheap where zstd's is not.** On `models` at preset 6,
+`--threads 32` is **12.2× faster for 1.77× the CPU** at +0.004% size. S16
+measured zstd level 11 costing ~11× the CPU for a 1.3× wall gain. Nothing about
+"xz is the expensive one" survives contact with the measurement.
+
+**Parallelism is capped by block count, not thread count.** At preset 9 the
+dictionary is 64 MiB, so blocks are 192 MiB, so a 1.1 GiB input splits about
+six ways. Eight threads and sixteen threads produce the same wall time to
+within 0.02s, the same peak memory and the same bytes. `input_size /
+block_size` is the ceiling.
+
+**Block size is the entire ratio trade, and no constant is right.** Each block
+restarts the dictionary, so matches that would have crossed a boundary are paid
+for twice. On `split` — 2.1 GiB of congress-derived text that repeats itself
+across gigabytes — the default 24 MiB block costs **+3.541%**, and the penalty
+halves cleanly with every doubling: +1.810% at 48 MiB, +0.831% at 96 MiB,
++0.109% at 768 MiB. On `models`, the same defaults cost +0.004% and larger
+blocks buy *nothing* while costing 64% (96 MiB) to 190% (192 MiB) more wall
+time.
 
 Acceptance:
 
-- Block size chosen from measurement across the thread range on `freya.local`,
-  not left implicit
-- Ratio gate held (≤1%) against `--threads 1` at the same preset; if the gate
-  cannot be met at full thread count, the story records the ratio/time curve and
-  proposes a default, rather than silently picking a point on it
-- **Peak RSS reported per thread count**, with a documented worst case — this is
-  the setting most likely to exhaust memory on a smaller machine than the
-  reference host
-- Compared against `tar | xz -T0` at the same preset, like-for-like
-- The `small` profile's default thread count is revisited in light of the curve
+- ~~Block size chosen from measurement, not left implicit~~ **done, and the
+  measured answer is to keep liblzma's `3 * dict_size`** — which is also what
+  the `xz` CLI uses. 96 MiB was tried as a default and rejected: it holds the
+  gate on `split` but makes `models` 64% slower for an identical archive. The
+  quantity that decides the right value is how far apart matching bytes sit,
+  which is a property of the input. `XC_XZ_BLOCK_SIZE` exposes the knob and the
+  README carries the curve.
+
+  A third option was considered and rejected: size blocks from the input, as
+  `block_size = max(3 * dict, total_bytes / threads)`, which would give exactly
+  as many blocks as there are workers and so the largest block — best ratio —
+  that still keeps every thread busy. On `split` that lands near 80 MiB and
+  roughly +1%, against the default's +3.5%, at little cost on `models`. It is
+  a better rule on the ratio axis and it is still not worth it here: it needs
+  the total input size before the encoder exists, which means the full source
+  pre-walk that S2 and S3 went to some trouble to remove, it is unknowable for
+  stdin, and it gives up the block-for-block match with `xz` that the rest of
+  the benchmarking depends on. Worth revisiting if a pack ever walks its
+  sources up front for another reason.
+- **Ratio gate held (≤1%) against `--threads 1`: not met at the default block
+  size, and the story records the curve as it was asked to.** `split` at 32
+  threads is +3.541%. It comes under the gate at 96 MiB blocks (+0.831%), at
+  5.9× rather than 9.1×. `models` is inside the gate at every setting measured.
+  The proposal is not a different constant but a *visible* trade: `--explain`
+  now names the block size and states that more threads means a larger archive,
+  and S19's automatic gate is what should catch a regression per corpus.
+- ~~Peak RSS reported per thread count, with a documented worst case~~ done.
+  Measured at **~5.5 × block size per worker**, not liblzma's documented "about
+  3 ×" — that figure covers its own buffers, not the queues around them. The
+  model predicts 4.12 GiB against a measured 4.10 GiB at preset 6 / 32 threads.
+  **Documented worst case: preset 9 at 32 threads, about 33 GiB**, reached only
+  once the input exceeds `32 × 192 MiB ≈ 6 GiB`; below that the block cap holds
+  it far lower, which is why 1.1 GiB of `models` peaked at 4.8 GiB. `--explain`
+  reports it as an upper bound and says it drops for smaller inputs.
+- ~~Compared against `tar | xz -T0` at the same preset, like-for-like~~ done,
+  and it closed an open gap. `models` is at parity at 1, 8 and 32 threads —
+  inside 0.3% on wall and 0.4% on CPU. `split` at 32 threads is **19.08s
+  against 19.08s**, where S15 had recorded 27.35s against 21.48s, 27% slower.
+  S18 did not touch the producer; S2, S3 and S22 did, and this is where it
+  shows. At one thread `xc` is still 20% slower on the wall while using 5% more
+  CPU, which points at the serial producer stalling on I/O rather than burning
+  cycles — S7's territory.
+- ~~The `small` profile's default thread count is revisited~~ **revisited, and
+  deliberately unchanged.** `small` promises to "use less storage; may take
+  materially longer". Multithreaded xz does the exact reverse — it spends
+  storage to buy time — so defaulting it to many threads would invert the one
+  thing the profile guarantees. `+0.010%` on `models` is no defence when the
+  same mechanism costs 3.5% on `split` and the profile cannot know which input
+  it has. Users who want that trade can now ask for it by name, which they
+  could not before this story. (Profile defaults are a versioned contract,
+  `xc.profile.v1`, so changing one needs a schema bump regardless.)
 
 ### S19 — Make the ratio gate automatic · P2 · M
 
@@ -1296,6 +1367,38 @@ Acceptance:
 ---
 
 ## E9 — First-ten-minutes polish
+
+### S25 — The two CLI surfaces disagree about `--threads` · P2 · S
+
+**As a** user who learned `xc` through one surface
+**I want** the other to enforce the same rules
+**so that** a flag that is refused in one place is not silently ignored in the
+other.
+
+Found while fixing the xz thread guard in S18. The check that rejects
+`--threads > 1` for single-threaded codecs lives in `profile::resolve`, which
+only the job surface (`xc pack`) goes through. The classic surface builds its
+job in `plan::Job::from_cli` and never sees it:
+
+| | `xc pack … --threads 4` | `xc --gzip -T4 …` |
+| --- | --- | --- |
+| `tar.gz` | refused, exit 1 | **accepted, thread count ignored** |
+| `tar.bz2` | refused, exit 1 | **accepted, thread count ignored** |
+
+Neither behaviour is wrong on its own; having both is. A user who tunes
+`-T` on the classic surface gets no signal that it did nothing.
+
+This is a symptom rather than the disease: any rule added to `profile::resolve`
+applies to half the CLI. Worth checking what else lives there before deciding
+whether to move the guard or share the resolution.
+
+Acceptance:
+
+- Both surfaces resolve the same rules, by construction rather than by two
+  copies that have to be kept in step
+- A test covers each rule on both surfaces, so a future rule cannot land on one
+- Whichever behaviour is chosen for gzip/bzip2 — refuse, or accept and say the
+  count is ignored — is the same on both
 
 ### S8 — Fix `xc info` formatting · P2 · S
 
@@ -1388,6 +1491,30 @@ Acceptance:
   concurrent tests. Diagnose before trusting a green run: a suite that fails 1
   time in 50 is not green, it is untrustworthy.
 
+  *Seen again 2026-09-02, during unrelated S18 work.* It fired in a full
+  `cargo test --release --no-fail-fast` run —
+  `sparse::tests::detects_leading_middle_trailing_and_allhole_layouts`, the
+  same family as before — while nothing in the sparse path had been touched,
+  which is one more piece of evidence that it is environmental rather than a
+  regression. It fired **twice in 19 full suite runs that day — about 10%,
+  several times the rate previously estimated** — and on two *different* tests:
+  `detects_leading_middle_trailing_and_allhole_layouts` and
+  `spool_sparse_extents_skips_holes_and_verifies`. It passed three immediate
+  runs of the sparse tests alone, and passed all 6 of the runs whose full
+  output was being saved.
+
+  That last detail is the frustrating one. The assertion text is *still*
+  uncaptured, because both sightings happened during runs that were being
+  grepped for `FAILED` rather than written to disk — the same mistake twice in
+  one day, and probably the same mistake behind the earlier "35+ attempts".
+
+  **It affects two tests, not one, so the cause is in shared sparse machinery
+  or in the environment, not in one test's assertions.** The rate being nearer
+  10% than 1-3% also makes it far more catchable than the story assumed:
+  roughly one in ten full runs, so ~20 runs with complete output retained
+  should produce a captured failure. Save every run's stdout to a file and read
+  back the failing one. Do not grep live.
+
 Acceptance:
 
 - `cargo test` is green
@@ -1462,7 +1589,7 @@ standing maintenance, not a gate.
 | 3 — Restore throughput | S4, S5 | Both in the extract commit path, both pure system-time wins |
 | 4 — Finish | S8, S9, S10, S11 | Independent, parallelizable, low risk |
 | 5 — Deliver | S6, S7, S12 | S7's decision may reopen S2/S4; do it after the serial path is fast |
-| 6 — `freya.local` | ~~S15, S16~~ done; then S20, S19, S18, S17 | S16 showed codec tuning has no headroom left; the curve (S20) and the gate (S19) now come first, and S17 is about choosing a default rather than raising utilization |
+| 6 — `freya.local` | ~~S15, S16, S18~~ done; then S20, S19, S17 | S16 showed codec tuning has no headroom left; the curve (S20) and the gate (S19) now come first, and S17 is about choosing a default rather than raising utilization. S18 ran out of order because it turned out to contain a bug — multithreaded xz was unreachable by any explicit `--threads` value — and its curves are most of what S20 has to publish |
 
 ## Cross-cutting rules
 

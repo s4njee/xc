@@ -313,10 +313,20 @@ pub fn fmt_ratio(r: f64) -> String {
 }
 
 pub fn fmt_bytes(n: u64) -> String {
-    if n >= 1024 * 1024 {
-        format!("{:.2} MiB", n as f64 / (1024.0 * 1024.0))
-    } else if n >= 1024 {
-        format!("{:.1} KiB", n as f64 / 1024.0)
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+    // Without the upper tiers the numbers that most need reading stayed in
+    // MiB: an xz worker pool reported "18432.00 MiB" rather than "18.00 GiB".
+    if n >= TIB {
+        format!("{:.2} TiB", n as f64 / TIB as f64)
+    } else if n >= GIB {
+        format!("{:.2} GiB", n as f64 / GIB as f64)
+    } else if n >= MIB {
+        format!("{:.2} MiB", n as f64 / MIB as f64)
+    } else if n >= KIB {
+        format!("{:.1} KiB", n as f64 / KIB as f64)
     } else {
         format!("{n} B")
     }
@@ -691,6 +701,20 @@ mod tests {
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
         assert_eq!(parse_duration("bogus"), None);
+    }
+
+    /// The upper tiers exist because the xz worker-pool estimate reads in
+    /// gigabytes, and "18432.00 MiB" is not a number anyone can act on.
+    #[test]
+    fn fmt_bytes_scales_past_mebibytes() {
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(64 * 1024), "64.0 KiB");
+        assert_eq!(fmt_bytes(24 * 1024 * 1024), "24.00 MiB");
+        assert_eq!(fmt_bytes(1024 * 1024 * 1024), "1.00 GiB");
+        assert_eq!(fmt_bytes(18 * 1024 * 1024 * 1024), "18.00 GiB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024 * 1024 * 1024), "3.00 TiB");
+        // The boundary below each tier keeps the smaller unit.
+        assert_eq!(fmt_bytes(1024 * 1024 * 1024 - 1), "1024.00 MiB");
     }
 
     #[test]

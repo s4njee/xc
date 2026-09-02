@@ -89,6 +89,86 @@ fn infer_tar_gz_from_extension() {
     round_trip(&[], "out.tar.gz");
 }
 
+/// `--threads N` used to be refused for xz with a message claiming the format
+/// "supports one encoder thread", while `--threads 0` slipped past the `> 1`
+/// test and produced a genuinely multithreaded archive. Pin that an explicit
+/// count is accepted on both surfaces and round-trips, and that gzip and
+/// bzip2 -- which really do have one encoder thread here -- are still refused.
+///
+/// The refusal is only checked on `pack`: the classic surface never had this
+/// guard and accepts `-T4` for gzip and bzip2 silently. That divergence is
+/// recorded in SHIP-BACKLOG.md rather than changed here.
+#[test]
+fn xz_accepts_an_explicit_thread_count_but_gzip_and_bzip2_do_not() {
+    round_trip(&["--xz", "-1", "-T4"], "out.tar.xz");
+
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+    xc().current_dir(dir.path())
+        .args([
+            "pack", "folder", "packed.tar.xz", "--format", "tar.xz", "--level", "1", "--threads",
+            "4",
+        ])
+        .assert()
+        .success();
+
+    for (archive, format) in [("g.tar.gz", "tar.gz"), ("b.tar.bz2", "tar.bz2")] {
+        xc().current_dir(dir.path())
+            .args([
+                "pack", "folder", archive, "--format", format, "--level", "1", "--threads", "4",
+            ])
+            .assert()
+            .failure()
+            .stderr(contains("supports one encoder thread"));
+    }
+}
+
+/// `XC_XZ_BLOCK_SIZE` is the knob that trades compression for parallelism in
+/// multithreaded xz, so prove it reaches the encoder rather than being read
+/// and dropped. Small blocks restart the dictionary more often, which on
+/// repetitive input must produce a measurably larger archive.
+#[test]
+fn xz_block_size_env_changes_the_archive() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    // Repetitive across megabytes, so matches that cross a block boundary are
+    // exactly what gets lost.
+    let unit = b"the quick brown fox jumps over the lazy dog 0123456789
+";
+    let mut payload = Vec::with_capacity(12 << 20);
+    while payload.len() < (12 << 20) {
+        payload.extend_from_slice(unit);
+    }
+    fs::write(folder.join("repeat.txt"), &payload).unwrap();
+
+    let mut sizes = Vec::new();
+    for (block, archive) in [("1M", "small-blocks.tar.xz"), ("64M", "one-block.tar.xz")] {
+        xc().current_dir(dir.path())
+            .env("XC_XZ_BLOCK_SIZE", block)
+            .args(["--xz", "-1", "-T4", "folder", archive])
+            .assert()
+            .success();
+        sizes.push(fs::metadata(dir.path().join(archive)).unwrap().len());
+        // Whatever the block size, the archive still reads back.
+        xc().current_dir(dir.path())
+            .args(["-x", archive, &format!("out-{block}")])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(dir.path().join(format!("out-{block}/folder/repeat.txt"))).unwrap(),
+            payload,
+            "{block} blocks round-tripped"
+        );
+    }
+    assert!(
+        sizes[0] > sizes[1],
+        "1 MiB blocks ({}) should compress worse than one 64 MiB block ({})",
+        sizes[0],
+        sizes[1]
+    );
+}
+
 #[test]
 fn infer_tar_xz_from_extension() {
     round_trip(&["-1"], "out.tar.xz");

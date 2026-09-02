@@ -476,6 +476,33 @@ reports which value won and why.
 lz4 is a read-only compatibility format; asking to create one is an error that
 names the alternatives.
 
+#### Multithreaded `tar.xz` costs compression, and the block size sets the price
+
+`xz` parallelizes by cutting the stream into independent blocks. Each block
+starts with an empty dictionary, so anything that would have matched across a
+block boundary is compressed again from scratch. More blocks means more
+threads can work at once and a larger archive.
+
+How much larger depends entirely on how much long-range redundancy the input
+has. On a 1.1 GiB corpus of model weights the penalty is +0.004% — invisible.
+On 2.1 GiB of a congressional-record tree, where files repeat each other across
+gigabytes, the default block size costs **+3.5%**:
+
+| block size | archive vs single-threaded | wall (32 threads) |
+| --- | ---:| ---:|
+| 24 MiB (default at `-6`) | +3.54% | 21.3s |
+| 48 MiB | +1.81% | 26.1s |
+| 96 MiB | **+0.83%** | 32.6s |
+| single-threaded | — | 194s |
+
+`XC_XZ_BLOCK_SIZE` moves that trade. Raise it when the archive size matters
+more than the wall clock, and remember an input only splits into
+`size / block_size` blocks — beyond that, extra threads have nothing to do.
+
+Memory is the other half. Each worker holds roughly five times the block size,
+so `-9` (192 MiB blocks) wants about a gigabyte per thread; `--explain` prints
+the estimate before the run rather than leaving the machine to find out.
+
 Format is inferred from the destination suffix on create and from the suffix or
 magic bytes on read. Magic-byte sniffing recognizes zstd, gzip, xz, bzip2, lz4,
 7z, ZIP, and tar. Use `--format` when reading from stdin, where there is no
@@ -498,6 +525,7 @@ suffix to inspect.
 | Variable | Meaning |
 | --- | --- |
 | `XC_BUF_SIZE` | Default I/O buffer size. Accepts `64k`, `1M`, or a raw byte count. Minimum 4096; default 1 MiB. `--buf-size` overrides it. |
+| `XC_XZ_BLOCK_SIZE` | Uncompressed bytes per `.xz` block when `--format tar.xz` runs with more than one thread. Accepts `64k`, `192M`, or a raw byte count. Defaults to three times the preset's dictionary — 24 MiB at `-6`, 192 MiB at `-9` — which is what `xz` itself uses. Smaller blocks buy parallelism and cost compression; larger blocks do the reverse. See the note below. |
 
 ## EXAMPLES
 

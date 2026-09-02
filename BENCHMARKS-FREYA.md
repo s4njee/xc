@@ -295,3 +295,198 @@ a per-codec default chosen off it.
 The producer itself is now **5.74 CPU-seconds for 391,845 files — 14.6 µs per
 file**, after S2 and S3 removed 6 of 9 per-entry syscalls. Making that parallel
 is the only remaining lever on the shape that matters most.
+
+
+---
+
+# S18 — xz threads, block size, and memory
+
+## First: multithreaded xz was almost unreachable
+
+`--threads N` with `--format tar.xz` was refused on the `pack` surface —
+"format 'tar.xz' supports one encoder thread" — while `--threads 0` slipped
+past the same `> 1` test, resolved to every core, and produced a genuinely
+multithreaded archive. Verified by block count: `-T1` gives one block, `-T0`
+gives five on the same input. The feature worked; only the one value the error
+implied was unavailable could reach it. Every xz number in S15 above was
+therefore measuring MT xz correctly, but no user could have asked for it by
+name.
+
+## Thread curve — `models`, 1.1 GiB, few large files
+
+Preset 6 (`balanced`):
+
+| threads | wall | CPU | peak RSS | bytes | vs `-T1` |
+| ---:| ---:| ---:| ---:| ---:| ---:|
+| 1 | 230.00s | 229.07s | 99 MiB | 750,819,360 | — |
+| 2 | 117.05s | 231.64s | 316 MiB | 750,851,816 | +0.004% |
+| 4 | 64.64s | 254.07s | 625 MiB | 750,851,816 | +0.004% |
+| 8 | 36.76s | 280.17s | 1,196 MiB | 750,851,816 | +0.004% |
+| 16 | 22.85s | 328.25s | 2,258 MiB | 750,851,816 | +0.004% |
+| 32 | **18.84s** | 404.72s | 4,201 MiB | 750,851,816 | +0.004% |
+
+Every multithreaded row is byte-identical, which is the block-size point made
+below arriving early: the encoder cuts a new block every `block_size` bytes
+regardless of how many workers consume them, so the archive depends on the
+block size and not on the thread count.
+
+**12.2× wall for 1.77× CPU, at +0.004% size.** That is a far better trade than
+zstd level 11, where S16 measured ~11× the CPU for a 1.3× wall gain. On this
+shape, more xz threads are close to free.
+
+Preset 9 (`small`):
+
+| threads | wall | CPU | peak RSS | vs `-T1` |
+| ---:| ---:| ---:| ---:| ---:|
+| 1 | 363.64s | 361.17s | 679 MiB | — |
+| 2 | 181.93s | 345.61s | 2,097 MiB | +0.010% |
+| 4 | 129.37s | 383.15s | 3,706 MiB | +0.010% |
+| 8 | **76.50s** | 416.80s | 4,871 MiB | +0.010% |
+| 16 | 76.52s | 418.65s | 4,734 MiB | +0.010% |
+
+**It saturates at 8 threads and 16 changes nothing** — same wall to within
+0.02s, same memory, same bytes. Preset 9 uses a 64 MiB dictionary and therefore
+192 MiB blocks, so a 1.1 GiB input only splits about six ways. Threads past the
+block count have nothing to consume.
+
+That is the general rule, and it is the one thing to remember about xz
+threading: **parallelism is capped at `input_size / block_size`, not at the
+thread count.**
+
+## Block size is the whole trade
+
+`xz` parallelizes by cutting the stream into independent blocks. Each block
+restarts the dictionary, so any match that would have crossed a boundary is
+paid for again. More blocks, more parallelism, bigger archive.
+
+How much bigger depends entirely on how much long-range redundancy the input
+has — and the two corpora here disagree completely.
+
+`split` (2.1 GiB, congress-derived, files that repeat each other across
+gigabytes), preset 6 at 32 threads:
+
+| block size | wall | CPU | peak RSS | blocks | bytes | vs `-T1` |
+| ---:| ---:| ---:| ---:| ---:| ---:| ---:|
+| single-threaded | ~194s | — | ~100 MiB | 1 | 74,760,876 | — |
+| 24 MiB *(default)* | **21.31s** | 286.84s | 3,375 MiB | 104 | 77,408,124 | **+3.541%** |
+| 48 MiB | 26.08s | 271.08s | 2,066 MiB | 52 | 76,114,232 | +1.810% |
+| 96 MiB | 32.58s | 264.50s | 2,371 MiB | 26 | 75,381,960 | **+0.831%** |
+| 192 MiB | 40.78s | 257.45s | 2,829 MiB | 13 | 75,043,532 | +0.378% |
+| 384 MiB | 54.97s | 247.02s | 2,863 MiB | 7 | 74,910,216 | +0.200% |
+| 768 MiB | 81.90s | 228.48s | 2,677 MiB | 4 | 74,842,216 | +0.109% |
+
+The penalty halves cleanly with every doubling of block size. **The 1% ratio
+gate is crossed between 48 and 96 MiB**, at which point the speedup is 5.9×
+rather than 9.1×.
+
+`models` (1.1 GiB of model weights, almost no long-range redundancy), same
+settings:
+
+| block size | wall | CPU | peak RSS | blocks | vs `-T1` |
+| ---:| ---:| ---:| ---:| ---:| ---:|
+| 24 MiB *(default)* | **17.49s** | 388.64s | 4,450 MiB | 46 | +0.004% |
+| 96 MiB | 28.75s | 314.79s | 2,855 MiB | 12 | +0.004% |
+| 192 MiB | 50.80s | 283.38s | 2,299 MiB | 6 | +0.005% |
+
+**On this corpus bigger blocks only cost.** 96 MiB is 64% more wall time and
+192 MiB is 2.9× more, and the ratio does not improve at all — it is flat to
+three decimal places, and the 192 MiB row is fractionally *worse*. There was no
+cross-block redundancy to lose in the first place, so every byte of block size
+buys nothing and every lost block costs a worker.
+
+## Why the default block size stays at `3 * dict_size`
+
+That pair of tables is the argument. A block size large enough to hold the
+gate on `split` makes `models` 64% slower for no gain; the one that is right
+for `models` costs `split` 3.5% of its archive. No constant is correct for
+both, because the quantity that decides it — how far apart matching bytes sit —
+is a property of the input, not of the machine.
+
+So `xc` keeps liblzma's default, which is also exactly what the `xz` CLI uses,
+and spends its effort on making the trade visible instead:
+
+- `--explain` names the block size and says plainly that more threads means a
+  larger archive
+- `XC_XZ_BLOCK_SIZE` moves it, documented in the README with this curve
+- keeping the default identical to `xz` means `xc pack --format tar.xz -TN`
+  and `tar | xz -TN` stay comparable, which the rest of this document depends
+  on
+
+96 MiB was considered as a default and rejected on the `models` row.
+
+## Memory
+
+Peak RSS is roughly **5.5 × block size per worker** — measured, not the "about
+3 ×" liblzma documents, which covers its own buffers and not the queues around
+them. At preset 6 and 32 threads the model predicts 4.12 GiB against a measured
+4.10 GiB.
+
+**The documented worst case is preset 9 at 32 threads: about 33 GiB.** That is
+only reached with an input of at least `32 × 192 MiB ≈ 6 GiB`; below that the
+block cap keeps the real figure far lower, which is why 1.1 GiB of `models`
+peaked at 4.8 GiB rather than 33. `--explain` reports the bound as "up to", and
+says it drops when the input is smaller.
+
+This is the setting most likely to exhaust a smaller machine than this one:
+`freya` has 61 GiB and the worst case still fits, but a 16 GiB laptop running
+`--format tar.xz --level 9 --threads 0` on a large tree would not.
+
+## Against `tar | xz`, like-for-like
+
+System `tar` gets `--format=ustar --no-xattrs --no-recursion` and a pre-sorted
+`-T` list, so both tools store the same members in the same order with the same
+metadata. Without that the comparison measures pax headers and readdir order
+instead of the codec.
+
+`models`, preset 6:
+
+| threads | tool | wall | CPU | peak RSS | bytes |
+| ---:| --- | ---:| ---:| ---:| ---:|
+| 1 | `xc` | 219.67s | 218.89s | 99 MiB | 750,819,360 |
+| 1 | `tar \| xz` | 219.05s | 218.90s | 94 MiB | 750,894,716 |
+| 8 | `xc` | 35.98s | 273.14s | 1,199 MiB | 750,851,816 |
+| 8 | `tar \| xz` | 35.85s | 273.89s | 1,211 MiB | 750,891,780 |
+| 32 | `xc` | **17.59s** | 392.08s | 4,264 MiB | 750,851,816 |
+| 32 | `tar \| xz` | 17.64s | 393.65s | 4,241 MiB | 750,891,780 |
+
+**Parity at every thread count** — inside 0.3% on wall, 0.4% on CPU, and 0.01%
+on output, with `xc` fractionally smaller in every row. This is the check that
+matters for the block-size decision above: keeping liblzma's default is what
+makes `xc pack --format tar.xz -TN` and `tar | xz -TN` the same archive
+structure, and these rows are the evidence that they are.
+
+`split`, preset 6 — the metadata-heavy shape, where `xc`'s serial producer is
+the thing under test rather than the codec:
+
+| threads | tool | wall | CPU | peak RSS | bytes |
+| ---:| --- | ---:| ---:| ---:| ---:|
+| 1 | `xc` | 214.84s | 190.95s | 160 MiB | 74,760,876 |
+| 1 | `tar \| xz` | 179.10s | 181.73s | 94 MiB | 74,764,776 |
+| 32 | `xc` | **19.08s** | 244.72s | 3,465 MiB | 77,408,124 |
+| 32 | `tar \| xz` | **19.08s** | 239.26s | 3,079 MiB | 77,393,668 |
+
+**The xz gap this document recorded at full thread count is gone.** S15 measured
+`meta xz-6 -T0` at 27.35s for `xc` against 21.48s for the system pipeline — 27%
+slower. It is now 19.08s against 19.08s, with CPU inside 2.3%. Nothing in S18
+touched the producer; S2, S3 and S22 did, and this is where that shows up.
+
+At one thread `xc` is still 20% slower on the wall while using only 5% more
+CPU, which says the remaining difference is the serial producer stalling on I/O
+rather than burning cycles. That is S7's territory, not this story's.
+
+## The `small` profile keeps one thread
+
+Revisited against the curve, and the answer is to leave it alone — for a reason
+stronger than inertia.
+
+`small` promises to "use less storage; may take materially longer".
+Multithreaded xz does the reverse: it spends storage to buy time. Defaulting
+`small` to many threads would invert the one thing the profile guarantees, and
+`+0.010%` on `models` is no defence — `split` shows the same mechanism costing
+3.5%, and the profile cannot know which input it is being handed.
+
+Users who want `small`'s level with the machine's cores can still say
+`--threads N`; that is now possible, which it was not before this story.
+
+Profile defaults are a versioned contract (`xc.profile.v1`), so changing this
+would need a schema bump regardless.

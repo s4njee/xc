@@ -379,10 +379,17 @@ pub fn resolve(request: ResolveRequest<'_>) -> Result<ResolvedProfile, ProfileEr
         Codec::Lz4 => unreachable!(),
     };
     let threads = request.threads.unwrap_or(base_threads);
-    if matches!(format.codec(), Codec::Gzip | Codec::Xz | Codec::Bzip2) && threads > 1 {
+    // xz is multithreaded and always was: `liblzma`'s `MtStreamBuilder` is
+    // wired up in `codec::xz`. This guard used to reject it alongside gzip and
+    // bzip2, which meant `--threads 8 --format tar.xz` failed with a message
+    // saying xz "supports one encoder thread" -- while `--threads 0` sailed
+    // past the `> 1` test, resolved to every core, and produced a genuinely
+    // multithreaded archive. The only reachable way to use the feature was the
+    // one value the error implied was unavailable.
+    if matches!(format.codec(), Codec::Gzip | Codec::Bzip2) && threads > 1 {
         return Err(ProfileError::ImpossibleCombination {
             message: format!("format '{}' supports one encoder thread", format.as_str()),
-            alternative: "use --threads 1 or choose a multithreaded zstd format".into(),
+            alternative: "use --threads 1, or tar.xz / a zstd format for multiple threads".into(),
         });
     }
 

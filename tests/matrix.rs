@@ -184,6 +184,142 @@ fn xz_block_size_env_changes_the_archive() {
     );
 }
 
+/// Deterministic, genuinely compressible text: repeated vocabulary in a
+/// pseudo-random order, so there is long-range redundancy for a high level to
+/// find but not so much that every level collapses to the same size.
+fn compressible_tree(dir: &Path) {
+    const WORDS: [&str; 8] = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+    ];
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut text = String::with_capacity(560_000);
+    for line in 0..8_000 {
+        for word in 0..12 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            if word > 0 {
+                text.push(' ');
+            }
+            text.push_str(WORDS[(state >> 33) as usize % WORDS.len()]);
+        }
+        if line + 1 < 8_000 {
+            text.push('\n');
+        }
+    }
+    let folder = dir.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("text.txt"), text).unwrap();
+}
+
+fn pack_at(dir: &Path, archive: &str, args: &[&str]) -> u64 {
+    let mut full: Vec<&str> = args.to_vec();
+    full.push("folder");
+    full.push(archive);
+    xc().current_dir(dir).args(&full).assert().success();
+    fs::metadata(dir.join(archive)).unwrap().len()
+}
+
+/// zstd level 19 is a boundary worth pinning from both sides: it is the
+/// highest level that does *not* require `--ultra`, and it is what
+/// `--profile small` resolves to, so it is the level a shipped default
+/// actually encodes at.
+///
+/// Nothing previously encoded anything at 19 — the existing coverage asserts
+/// the number appears in `--explain` and `--dry-run` output, which would still
+/// pass if the level never reached the encoder.
+#[test]
+fn zstd_level_19_is_the_last_level_before_ultra_and_reaches_the_encoder() {
+    let dir = tempdir().unwrap();
+    compressible_tree(dir.path());
+
+    // 19 is accepted bare; 20 is not. Both sides of the edge.
+    let low = pack_at(dir.path(), "l3.tar.zst", &["--zstd", "--level", "3"]);
+    let high = pack_at(dir.path(), "l19.tar.zst", &["--zstd", "--level", "19"]);
+    xc().current_dir(dir.path())
+        .args(["--zstd", "--level", "20", "folder", "l20.tar.zst"])
+        .assert()
+        .failure()
+        .stderr(contains("--ultra"));
+    // …and 19 is still valid when `--ultra` raises the ceiling to 22.
+    let ultra19 = pack_at(
+        dir.path(),
+        "u19.tar.zst",
+        &["--zstd", "--ultra", "--level", "19"],
+    );
+
+    // The level reaches the encoder rather than being parsed and dropped: on
+    // this input 19 is about 40% smaller than 3.
+    assert!(
+        high < low,
+        "level 19 ({high}) should compress better than level 3 ({low})"
+    );
+    assert_eq!(
+        high, ultra19,
+        "--ultra must not change what level 19 encodes"
+    );
+
+    // And the archive it produces is a real archive.
+    xc().current_dir(dir.path())
+        .args(["-x", "l19.tar.zst", "out"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.path().join("out/folder/text.txt")).unwrap(),
+        fs::read(dir.path().join("folder/text.txt")).unwrap(),
+        "level 19 round-trips byte-exactly"
+    );
+}
+
+/// `--profile small` ships level 19, so the profile's own path has to encode
+/// and read back, not just resolve.
+#[test]
+fn small_profile_packs_and_reads_back_at_level_19() {
+    let dir = tempdir().unwrap();
+    compressible_tree(dir.path());
+
+    // The profile resolves to 19 …
+    xc().current_dir(dir.path())
+        .args([
+            "pack",
+            "folder",
+            "x.tar.zst",
+            "--profile",
+            "small",
+            "--explain",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("resolved: format tar.zst, level 19"));
+
+    // … and encodes at it. The size equality is the load-bearing assertion:
+    // the `--explain` line above would still print if the level never reached
+    // the encoder.
+    xc().current_dir(dir.path())
+        .args(["pack", "folder", "small.tar.zst", "--profile", "small"])
+        .assert()
+        .success();
+
+    let explicit = pack_at(dir.path(), "explicit.tar.zst", &["--zstd", "--level", "19"]);
+    let profile = fs::metadata(dir.path().join("small.tar.zst"))
+        .unwrap()
+        .len();
+    assert_eq!(
+        profile, explicit,
+        "--profile small should encode exactly as --level 19 does"
+    );
+
+    xc().current_dir(dir.path())
+        .args(["unpack", "small.tar.zst", "--output", "restored"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.path().join("restored/folder/text.txt")).unwrap(),
+        fs::read(dir.path().join("folder/text.txt")).unwrap()
+    );
+}
+
 #[test]
 fn infer_tar_xz_from_extension() {
     round_trip(&["-1"], "out.tar.xz");

@@ -69,4 +69,5 @@ Codec switches, compression levels, thread counts, metadata policy, and compatib
 | `--level N --threads N` | Override profile compression level or codec workers; -T0 means one worker per logical core. Reading and framing sources is single-threaded, so -T scales the codec, not the whole pack. |
 | `--dry-run` | Validate the operation and print the resolved plan without writing. |
 | `--xattrs` | Store extended attributes and ACLs from the sources. Off by default for pack, since probing costs a syscall per file and most trees carry none; xc backup always stores them so a restore is faithful. |
+| `--progress auto|bar|plain|off` | How progress is shown. auto draws a bar on a terminal and prints one line per step elsewhere; bar forces the bar; plain is the line-per-step form for CI logs and screen readers; off shows nothing. --noprogress is off by another name. |
 | `--quiet` | Suppress progress and warnings while retaining errors. |

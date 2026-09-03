@@ -53,5 +53,8 @@ Validate the operation and print the resolved plan without writing.
 .B \-\-xattrs
 Store extended attributes and ACLs from the sources. Off by default for pack, since probing costs a syscall per file and most trees carry none; xc backup always stores them so a restore is faithful.
 .TP
+.B \-\-progress auto|bar|plain|off
+How progress is shown. auto draws a bar on a terminal and prints one line per step elsewhere; bar forces the bar; plain is the line\-per\-step form for CI logs and screen readers; off shows nothing. \-\-noprogress is off by another name.
+.TP
 .B \-\-quiet
 Suppress progress and warnings while retaining errors.

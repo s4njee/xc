@@ -1,16 +1,112 @@
 //! One-line, phase-aware progress on stderr for interactive commands.
 
-use crate::error::safe_message;
+use crate::cli::ProgressMode;
+use crate::error::{Error, safe_message};
 use crate::plan::Job;
-use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
+use indicatif::{HumanBytes, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Totals discovered by a background walk, so a stream that has already started
+/// writing can still show a percentage.
+///
+/// The pack path deliberately does not walk before it writes — that is what
+/// lets the first member reach the archive immediately on a large tree. The
+/// count therefore runs alongside the job and the bar is promoted from spinner
+/// to percentage the moment it lands. A tree that never finishes counting keeps
+/// the spinner, which is honest: `xc` genuinely does not know how far along it
+/// is.
+#[derive(Default)]
+pub struct Counter {
+    bytes: AtomicU64,
+    entries: AtomicU64,
+    ready: AtomicBool,
+    /// Set when the job finishes first. The walk checks it between entries so
+    /// a cancelled count stops touching the filesystem promptly.
+    cancelled: AtomicBool,
+}
+
+impl Counter {
+    fn total(&self) -> Option<(u64, u64)> {
+        self.ready.load(Ordering::Acquire).then(|| {
+            (
+                self.bytes.load(Ordering::Relaxed),
+                self.entries.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn publish(&self, bytes: u64, entries: u64) {
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.entries.store(entries, Ordering::Relaxed);
+        // Release so a reader that sees `ready` also sees the two stores.
+        self.ready.store(true, Ordering::Release);
+    }
+}
+
+/// Walk `sources` on a background thread and publish the totals.
+///
+/// Errors are swallowed on purpose: this is a display aid, and a tree the real
+/// walk will reject should fail with *that* walk's message, not with a
+/// progress-thread diagnostic that arrives first and names the wrong thing.
+pub fn count_in_background(
+    sources: &[PathBuf],
+    dereference: bool,
+    exclude: &[String],
+    exclude_from: &[PathBuf],
+) -> Arc<Counter> {
+    let counter = Arc::new(Counter::default());
+    let handle = Arc::clone(&counter);
+    // Owned copies: the walk outlives the borrow of the job that described it.
+    let sources = sources.to_vec();
+    let exclude = exclude.to_vec();
+    let exclude_from = exclude_from.to_vec();
+    std::thread::spawn(move || {
+        let mut bytes = 0u64;
+        let mut entries = 0u64;
+        let options = crate::source::WalkOptions {
+            dereference,
+            exclude: &exclude,
+            exclude_from: &exclude_from,
+            // Counting must not abort on an unreadable path; the real walk
+            // decides what a partial tree means.
+            allow_partial: true,
+        };
+        let walked = crate::source::walk_stream(&sources, &options, |entry| {
+            if handle.is_cancelled() {
+                return Err(Error::Interrupted);
+            }
+            entries += 1;
+            if entry.snapshot.is_file() {
+                bytes += entry.snapshot.len();
+            }
+            Ok(())
+        });
+        if walked.is_ok() && !handle.is_cancelled() {
+            handle.publish(bytes, entries);
+        }
+    });
+    counter
+}
 
 pub struct Progress {
     bar: Option<ProgressBar>,
     state: Arc<Mutex<CompressionState>>,
+    /// Duplicated from the shared state so `log_entry` can branch without
+    /// taking the lock on every verbose line.
+    render: Render,
 }
 
 #[derive(Default)]
@@ -18,6 +114,27 @@ struct CompressionState {
     uncompressed: u64,
     compressed: u64,
     current: String,
+    /// Members written so far — the secondary counter. Bytes alone mislead on
+    /// a tree of many small files, entries alone mislead on a few large ones,
+    /// so the bar shows both.
+    entries: u64,
+    /// Set once the background walk lands. Lives here rather than on
+    /// `Progress` so the readers and writers, which already share this state,
+    /// can promote the bar without a wider refactor.
+    counter: Option<Arc<Counter>>,
+    /// Totals, cached the moment they are observed. Once the bar is
+    /// determinate it never goes back to a spinner: a percentage that
+    /// disappears is worse than one that never appeared.
+    total: Option<(u64, u64)>,
+    started: Option<Instant>,
+    render: Render,
+    /// When the last `plain` line was printed, and at which decile, so the
+    /// next one waits for whichever comes later.
+    last_plain: Option<(Instant, u64)>,
+    /// When the bar's message was last composed. indicatif rate-limits the
+    /// *draw*, not the work of building what it draws, and `refresh` runs on
+    /// every read chunk and every member — millions of times on a large tree.
+    last_render: Option<Instant>,
 }
 
 impl Progress {
@@ -25,8 +142,30 @@ impl Progress {
     /// need to traverse every source before writing the first archive member.
     pub fn compression(job: &Job) -> Self {
         let state = Arc::new(Mutex::new(CompressionState::default()));
-        if !enabled(job.quiet) {
-            return Self { bar: None, state };
+        let render = render_for(job.progress);
+        if render == Render::Off {
+            return Self {
+                bar: None,
+                state,
+                render: Render::Off,
+            };
+        }
+        state.lock().expect("progress state poisoned").render = render;
+        if render == Render::Plain {
+            // Hidden rather than absent: every accounting path is gated on
+            // `bar.is_some()`, so a hidden bar keeps the numbers flowing while
+            // `refresh` prints sentences instead of drawing.
+            let progress = Self {
+                bar: Some(ProgressBar::hidden()),
+                state,
+                render: Render::Plain,
+            };
+            progress
+                .state
+                .lock()
+                .expect("progress state poisoned")
+                .started = Some(Instant::now());
+            return progress;
         }
         let bar = ProgressBar::new_spinner();
         let template = if colors_enabled() {
@@ -39,17 +178,44 @@ impl Progress {
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
         );
         bar.set_prefix("Compressing");
+        // `--progress bar` means the bar, even into a pipe. indicatif's own
+        // stderr target hides itself off a terminal — correct for `auto`, and
+        // a silent no-op for someone who asked for the bar by name.
+        if !io::stderr().is_terminal() {
+            // `term_like` alone installs *no* rate limiter, unlike indicatif's
+            // own stderr target. Without the explicit hz, packing 391,845
+            // files wrote 117 MB of redraws into the pipe. 20 Hz matches what
+            // a terminal would have got.
+            bar.set_draw_target(ProgressDrawTarget::term_like_with_hz(
+                Box::new(ForcedStderr),
+                20,
+            ));
+        }
         bar.enable_steady_tick(Duration::from_millis(80));
         let progress = Self {
             bar: Some(bar),
             state,
+            render: Render::Bar,
         };
         progress.refresh();
         progress
     }
 
+    /// The restore-side spinner. U2 gives this path a real total; until then
+    /// it honours `--progress off` and otherwise behaves as before.
     pub fn spinner(job: &Job) -> Self {
+        if job.progress == ProgressMode::Off {
+            return Self::disabled();
+        }
         Self::spinner_flags(job.quiet, job.verbosity())
+    }
+
+    fn disabled() -> Self {
+        Self {
+            bar: None,
+            state: Arc::new(Mutex::new(CompressionState::default())),
+            render: Render::Off,
+        }
     }
 
     pub fn spinner_flags(quiet: bool, verbose: u8) -> Self {
@@ -57,10 +223,7 @@ impl Progress {
         // its spinner disabled in that mode; compression uses `bar.println`
         // and can safely keep the byte bar live under `--verbose`.
         if !enabled(quiet) || verbose > 0 {
-            return Self {
-                bar: None,
-                state: Arc::new(Mutex::new(CompressionState::default())),
-            };
+            return Self::disabled();
         }
         let bar = ProgressBar::new_spinner();
         let template = if colors_enabled() {
@@ -76,6 +239,7 @@ impl Progress {
         Self {
             bar: Some(bar),
             state: Arc::new(Mutex::new(CompressionState::default())),
+            render: Render::Bar,
         }
     }
 
@@ -92,6 +256,26 @@ impl Progress {
             return;
         }
         set_current(&self.bar, &self.state, safe_message(&msg.to_string()));
+    }
+
+    /// Attach a background count. The bar stays a spinner until it lands.
+    pub fn attach_counter(&self, counter: Arc<Counter>) {
+        if self.bar.is_none() {
+            // Nothing will draw it, so nothing should walk for it either.
+            counter.cancel();
+            return;
+        }
+        let mut state = self.state.lock().expect("progress state poisoned");
+        state.counter = Some(counter);
+        state.started = Some(Instant::now());
+    }
+
+    /// One archive member finished. Cheap enough to call per entry.
+    pub fn entry_done(&self) {
+        if self.bar.is_none() {
+            return;
+        }
+        self.state.lock().expect("progress state poisoned").entries += 1;
     }
 
     pub fn set_phase(&self, phase: impl Into<String>) {
@@ -114,10 +298,14 @@ impl Progress {
         } else {
             name.to_string()
         };
-        if let Some(bar) = &self.bar {
-            bar.println(safe_message(&line));
-        } else {
-            let _ = writeln!(io::stderr(), "{line}");
+        match (&self.bar, self.render) {
+            // Only a drawn bar needs `println` to redraw around the line.
+            (Some(bar), Render::Bar) => bar.println(safe_message(&line)),
+            // `ProgressBar::hidden()` swallows `println`, so plain mode writes
+            // for itself. Without this, `-v` printed nothing off a terminal.
+            _ => {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
         }
     }
 
@@ -167,8 +355,59 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
     let Some(bar) = bar else {
         return;
     };
-    let state = state.lock().expect("progress state poisoned");
+    let mut state = state.lock().expect("progress state poisoned");
+    if state.render == Render::Plain {
+        plain_tick(&mut state);
+        return;
+    }
+
+    // Promote once, the first time the background walk has an answer.
+    let promoting = state.total.is_none()
+        && state
+            .counter
+            .as_ref()
+            .and_then(|c| c.total())
+            .is_some_and(|t| t.0 > 0);
+    if promoting && let Some(total) = state.counter.as_ref().and_then(|c| c.total()) {
+        state.total = Some(total);
+        bar.set_length(total.0);
+        bar.set_style(determinate_style());
+    }
+
+    // Composing the message costs two `HumanBytes` and a `format!`. At one
+    // call per read chunk that dominated the run: forcing the bar on the
+    // 391,845-file corpus cost 27% before this throttle and 6% after, which is
+    // the background walk alone. The promotion frame is never skipped.
+    let now = Instant::now();
+    if !promoting
+        && let Some(last) = state.last_render
+        && now.duration_since(last) < RENDER_INTERVAL
+    {
+        return;
+    }
+    state.last_render = Some(now);
+
     let current = (!state.current.is_empty()).then(|| format!(" | {}", state.current));
+
+    if let Some((total_bytes, total_entries)) = state.total {
+        let done = state.uncompressed.min(total_bytes);
+        bar.set_position(done);
+        let eta = state
+            .started
+            .and_then(|started| eta(started.elapsed(), done, total_bytes))
+            .map(|text| format!("  {text}"))
+            .unwrap_or_default();
+        bar.set_message(format!(
+            "{} / {}{eta}  {} / {} files{}",
+            HumanBytes(done),
+            HumanBytes(total_bytes),
+            state.entries,
+            total_entries,
+            current.unwrap_or_default()
+        ));
+        return;
+    }
+
     let ratio = if state.uncompressed == 0 {
         "—".to_string()
     } else {
@@ -185,8 +424,135 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
     ));
 }
 
+/// One sentence per step, for CI logs and screen readers: no redraws, no
+/// control characters, and nothing at all until the job has run long enough to
+/// be worth narrating.
+fn plain_tick(state: &mut CompressionState) {
+    let Some(started) = state.started else {
+        return;
+    };
+    let elapsed = started.elapsed();
+    if elapsed < Duration::from_secs(2) {
+        return;
+    }
+    let (done, total) = match state.total {
+        Some((total, _)) => (state.uncompressed.min(total), Some(total)),
+        None => {
+            if state.total.is_none()
+                && let Some(t) = state.counter.as_ref().and_then(|c| c.total())
+                && t.0 > 0
+            {
+                state.total = Some(t);
+            }
+            match state.total {
+                Some((total, _)) => (state.uncompressed.min(total), Some(total)),
+                None => (state.uncompressed, None),
+            }
+        }
+    };
+    let decile = total.map_or(0, |t| done.saturating_mul(10) / t.max(1));
+    let now = Instant::now();
+    // A step is a new decile, or five seconds — whichever arrives later, so a
+    // fast job does not narrate every 10% in a burst.
+    let due = match state.last_plain {
+        None => true,
+        Some((last, last_decile)) => {
+            now.duration_since(last) >= Duration::from_secs(5) && decile > last_decile
+        }
+    };
+    if !due {
+        return;
+    }
+    state.last_plain = Some((now, decile));
+    match total {
+        Some(total) => {
+            let eta = eta(elapsed, done, total)
+                .map(|text| format!("  {text}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                io::stderr(),
+                "xc: {}%  {} / {}{eta}",
+                done.saturating_mul(100) / total.max(1),
+                HumanBytes(done),
+                HumanBytes(total)
+            );
+        }
+        None => {
+            let _ = writeln!(
+                io::stderr(),
+                "xc: {} read, {} written",
+                HumanBytes(state.uncompressed),
+                HumanBytes(state.compressed)
+            );
+        }
+    }
+}
+
+/// Matches the 20 Hz indicatif draws at, so composing a message it will not
+/// draw is wasted work.
+const RENDER_INTERVAL: Duration = Duration::from_millis(50);
+
+fn determinate_style() -> ProgressStyle {
+    let template = if colors_enabled() {
+        "{prefix:>12} [{bar:24.green/dim}] {percent:>3}% {wide_msg} | {elapsed_precise}"
+    } else {
+        "{prefix:>12} [{bar:24}] {percent:>3}% {wide_msg} | {elapsed_precise}"
+    };
+    ProgressStyle::with_template(template)
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("#>-")
+}
+
+/// Time remaining, or `None` while any estimate would be a guess dressed as a
+/// fact.
+///
+/// Three gates, all from U1: at least two seconds of work, at least 5% done,
+/// and a rate to divide by. "Stable" is implemented as the average rate over
+/// the whole run rather than an instantaneous one — averaging *is* the
+/// smoothing, and an instantaneous rate on a tree of small files swings wildly
+/// between a big file and a directory.
+fn eta(elapsed: Duration, done: u64, total: u64) -> Option<String> {
+    if elapsed < Duration::from_secs(2) || done == 0 || total == 0 {
+        return None;
+    }
+    if done * 20 < total {
+        return None;
+    }
+    let rate = done as f64 / elapsed.as_secs_f64();
+    if rate <= 0.0 {
+        return None;
+    }
+    let remaining = total.saturating_sub(done) as f64 / rate;
+    Some(humanize_eta(remaining))
+}
+
+/// Deliberately vague. `00:00:39` claims a precision the estimate does not
+/// have; "about 40 s left" says the same thing without the false decimals.
+fn humanize_eta(seconds: f64) -> String {
+    if seconds < 3.0 {
+        return "almost done".to_string();
+    }
+    if seconds < 90.0 {
+        // Round to 5s so the number stops flickering every redraw.
+        let rounded = ((seconds / 5.0).round() * 5.0).max(5.0) as u64;
+        return format!("about {rounded} s left");
+    }
+    let minutes = (seconds / 60.0).round() as u64;
+    if minutes < 60 {
+        format!("about {minutes} min left")
+    } else {
+        format!("about {} h {} min left", minutes / 60, minutes % 60)
+    }
+}
+
 impl Drop for Progress {
     fn drop(&mut self) {
+        // The job finished; a walk still running is pure cost from here on.
+        if let Ok(state) = self.state.lock()
+            && let Some(counter) = state.counter.as_ref()
+        {
+            counter.cancel();
+        }
         if let Some(bar) = self.bar.take() {
             // Keep the completed bar in the scrollback. In particular,
             // `finish_and_clear` also clears the lines emitted via `println`,
@@ -195,6 +561,97 @@ impl Drop for Progress {
             // Move subsequent diagnostics (such as the completion receipt)
             // below the persisted bar.
             eprintln!();
+        }
+    }
+}
+
+/// A draw target that writes to stderr whether or not stderr is a terminal.
+///
+/// Only used for an explicit `--progress bar`. The escape sequences are the
+/// point — someone who asks for the bar into a pipe is feeding something that
+/// understands them, such as `script` or a terminal multiplexer.
+#[derive(Debug)]
+struct ForcedStderr;
+
+impl indicatif::TermLike for ForcedStderr {
+    fn width(&self) -> u16 {
+        // No terminal to ask, so assume the conventional default.
+        80
+    }
+
+    fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+        if n > 0 {
+            write!(io::stderr(), "\x1b[{n}A")?;
+        }
+        Ok(())
+    }
+
+    fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+        if n > 0 {
+            write!(io::stderr(), "\x1b[{n}B")?;
+        }
+        Ok(())
+    }
+
+    fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+        if n > 0 {
+            write!(io::stderr(), "\x1b[{n}C")?;
+        }
+        Ok(())
+    }
+
+    fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+        if n > 0 {
+            write!(io::stderr(), "\x1b[{n}D")?;
+        }
+        Ok(())
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        writeln!(io::stderr(), "{s}")
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        write!(io::stderr(), "{s}")
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        write!(io::stderr(), "\r\x1b[2K")
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
+
+/// What the renderer will actually do, once the mode and the terminal are both
+/// taken into account.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Render {
+    #[default]
+    Off,
+    Bar,
+    Plain,
+}
+
+/// `auto` reads the terminal; the explicit modes do not.
+///
+/// `auto` off a terminal resolves to `plain` rather than silence — that is the
+/// case where a redraw would fill a CI log with control characters, and the
+/// case where being silent for six seconds looks like a hang. Plain withholds
+/// its first line for two seconds, so a job that finishes quickly still prints
+/// nothing at all.
+fn render_for(mode: ProgressMode) -> Render {
+    match mode {
+        ProgressMode::Off => Render::Off,
+        ProgressMode::Bar => Render::Bar,
+        ProgressMode::Plain => Render::Plain,
+        ProgressMode::Auto => {
+            if io::stderr().is_terminal() {
+                Render::Bar
+            } else {
+                Render::Plain
+            }
         }
     }
 }
@@ -261,6 +718,82 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
+    /// The ETA is deliberately withheld until it would be worth trusting.
+    /// These are U1's three gates, which exist so `xc` never prints a
+    /// confident number it has no basis for.
+    #[test]
+    fn eta_is_withheld_until_it_means_something() {
+        use std::time::Duration;
+        // Too early: under two seconds, however much has been done.
+        assert!(super::eta(Duration::from_millis(1_999), 500, 1_000).is_none());
+        // Long enough, but too little progress to extrapolate from (< 5%).
+        assert!(super::eta(Duration::from_secs(10), 4, 100).is_none());
+        // Nothing to divide by.
+        assert!(super::eta(Duration::from_secs(10), 0, 100).is_none());
+        assert!(super::eta(Duration::from_secs(10), 50, 0).is_none());
+        // Both gates cleared: half done in ten seconds is ten seconds left.
+        assert_eq!(
+            super::eta(Duration::from_secs(10), 50, 100).as_deref(),
+            Some("about 10 s left")
+        );
+    }
+
+    /// `00:00:39` claims a precision an extrapolation does not have.
+    #[test]
+    fn eta_is_phrased_vaguely_on_purpose() {
+        assert_eq!(super::humanize_eta(1.0), "almost done");
+        // Rounded to 5s so the number does not flicker on every redraw.
+        assert_eq!(super::humanize_eta(38.0), "about 40 s left");
+        assert_eq!(super::humanize_eta(41.0), "about 40 s left");
+        assert_eq!(super::humanize_eta(300.0), "about 5 min left");
+        assert_eq!(super::humanize_eta(7_200.0), "about 2 h 0 min left");
+        // Never zero: a positive remainder always reads as some time left.
+        assert_eq!(super::humanize_eta(4.0), "about 5 s left");
+    }
+
+    /// The background walk is what makes the bar determinate, so check it
+    /// actually publishes the tree it was given.
+    #[test]
+    fn background_count_publishes_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(root.join("b.bin"), vec![0u8; 2345]).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/c.bin"), vec![0u8; 55]).unwrap();
+
+        let counter = super::count_in_background(&[root], false, &[], &[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let total = loop {
+            if let Some(total) = counter.total() {
+                break total;
+            }
+            assert!(std::time::Instant::now() < deadline, "count never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // Bytes are file content only; directories contribute entries, not size.
+        assert_eq!(total.0, 1000 + 2345 + 55);
+        // tree, tree/a.bin, tree/b.bin, tree/sub, tree/sub/c.bin
+        assert_eq!(total.1, 5);
+    }
+
+    /// A cancelled count must not publish: the job has moved on, and a bar
+    /// that promotes after the work is done is worse than one that never did.
+    #[test]
+    fn a_cancelled_count_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..200 {
+            std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
+        }
+        let counter = super::count_in_background(&[root], false, &[], &[]);
+        counter.cancel();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(counter.total().is_none());
+    }
+
     #[test]
     fn progress_messages_cannot_escape_their_line() {
         assert_eq!(safe_message("good\nbad\r\t\u{1b}"), "good␊bad␍⇥�");
@@ -272,6 +805,7 @@ mod tests {
         let progress = Progress {
             bar: Some(bar.clone()),
             state: Arc::new(Mutex::new(CompressionState::default())),
+            render: super::Render::Bar,
         };
         let mut reader = progress.reader(&b"archive"[..]);
         let mut output = Vec::new();

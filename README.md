@@ -432,6 +432,8 @@ The four password sources are mutually exclusive. `--manifest-public-key` and
 | Flag | Meaning |
 | --- | --- |
 | `-v`, `--verbose` | Per-entry logging; repeat for sizes |
+| `--progress <MODE>` | `auto` (default), `bar`, `plain`, or `off` — see below |
+| `--noprogress` | Alias for `--progress off` |
 | `-q`, `--quiet` | Errors only, no progress bar |
 | `--dry-run` | Print the plan (codec, level, threads, sources), write nothing |
 | `--json` | Stable versioned JSON: a dry-run plan, or a test verification result |
@@ -447,6 +449,35 @@ the number widening past three digits if the part count needs it. The
 base archive stays in place until every part is written and synced. Existing
 numbered parts are rejected before a create begins, and missing or
 non-contiguous parts fail before any archive parser runs.
+
+### Progress
+
+Packing shows a spinner immediately and promotes it to a percentage as soon as
+it knows the total. It does not walk the tree before writing — that is what
+lets the first member reach the archive straight away on a large tree — so the
+total is counted on a background thread and the bar becomes determinate when
+that lands. A tree still being counted keeps the spinner, which is honest:
+`xc` genuinely does not know how far along it is yet.
+
+The estimate is deliberately vague. It appears only after two seconds and 5%
+of the work, and reads `about 40 s left` rather than `00:00:39`, which would
+claim a precision an extrapolation does not have.
+
+| `--progress` | Behaviour |
+| --- | --- |
+| `auto` *(default)* | A live bar on a terminal; one line per step when stderr is redirected |
+| `bar` | The live bar, even into a pipe |
+| `plain` | One line per 10% or 5 s, whichever is later — no redraws, no control characters. For CI logs and screen readers |
+| `off` | Nothing. `--noprogress` is the same thing |
+
+`plain` prints nothing at all for a job shorter than two seconds, so short
+commands stay quiet. `-q` implies `off`, and suppresses warnings too;
+`--noprogress` silences only the display.
+
+**The background count is not free on a tree of many small files.** Packing
+391,845 files costs about 5% more wall time with progress on than with
+`--noprogress`, because counting them is a second traversal. On trees of
+fewer, larger files it is unmeasurable. Use `--noprogress` where that matters.
 
 ## PROFILES
 

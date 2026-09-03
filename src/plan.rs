@@ -195,6 +195,9 @@ pub struct Job {
     pub store_xattrs: bool,
     pub verbose: u8,
     pub quiet: bool,
+    /// How progress renders. `Auto` is resolved at draw time, where the
+    /// terminal and the job's elapsed time are both known.
+    pub progress: crate::cli::ProgressMode,
     pub exclude: Vec<String>,
     pub exclude_from: Vec<PathBuf>,
     pub selection: Selection,
@@ -631,6 +634,7 @@ impl Job {
             store_xattrs: cli.xattrs,
             verbose: cli.verbose,
             quiet: cli.quiet,
+            progress: resolve_progress(cli.progress, cli.noprogress, cli.quiet)?,
             exclude: cli.exclude,
             exclude_from: cli.exclude_from,
             selection,
@@ -810,6 +814,16 @@ impl Job {
         if self.verbose > 0 {
             writeln!(w, "verbose:   {}", self.verbose)?;
         }
+        writeln!(
+            w,
+            "progress:  {}",
+            match self.progress {
+                crate::cli::ProgressMode::Auto => "auto (bar on a terminal, plain otherwise)",
+                crate::cli::ProgressMode::Bar => "bar",
+                crate::cli::ProgressMode::Plain => "plain",
+                crate::cli::ProgressMode::Off => "off",
+            }
+        )?;
         if self.quiet {
             writeln!(w, "quiet:     true")?;
         }
@@ -1057,6 +1071,9 @@ impl Job {
             store_xattrs: false,
             verbose: 0,
             quiet: true,
+            // `xc bench` measures; a redraw in the middle of a timed run is
+            // noise in the thing being measured.
+            progress: crate::cli::ProgressMode::Off,
             exclude: bench.exclude,
             exclude_from: bench.exclude_from,
             selection: Selection::from_cli(&[], &[], &[], false, &[], &[])?,
@@ -1258,6 +1275,30 @@ pub(crate) fn infer_container(
         }
         _ => Container::Tar,
     }
+}
+
+/// `--progress`, `--noprogress` and `-q` all speak to the same setting, so
+/// they are reconciled once here rather than at each draw site.
+///
+/// `-q` means "errors only", which subsumes progress; it wins silently.
+/// `--noprogress` is `--progress off` by another name, so pairing it with an
+/// explicit mode that is not `off` is a contradiction rather than a precedence
+/// question, and is refused.
+pub(crate) fn resolve_progress(
+    mode: Option<crate::cli::ProgressMode>,
+    noprogress: bool,
+    quiet: bool,
+) -> Result<crate::cli::ProgressMode, Error> {
+    use crate::cli::ProgressMode;
+    if noprogress && matches!(mode, Some(m) if m != ProgressMode::Off) {
+        return Err(Error::usage(
+            "--noprogress and --progress disagree; --noprogress is --progress off",
+        ));
+    }
+    if quiet || noprogress {
+        return Ok(ProgressMode::Off);
+    }
+    Ok(mode.unwrap_or(ProgressMode::Auto))
 }
 
 pub(crate) fn resolve_level(

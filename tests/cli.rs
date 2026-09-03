@@ -1,4 +1,6 @@
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
+use predicates::str::contains;
 use std::fs;
 use tempfile::tempdir;
 
@@ -102,6 +104,116 @@ fn strip_components_on_extract() {
     assert!(dir.path().join("restore/keep.txt").exists());
     assert!(dir.path().join("restore/sub/nested.txt").exists());
     assert!(!dir.path().join("restore/folder/keep.txt").exists());
+}
+
+/// `--noprogress` is the escape hatch: it must be accepted everywhere
+/// `--quiet` is, silence the display without silencing anything else, and
+/// resolve to the same thing as `--progress off`.
+#[test]
+fn noprogress_silences_the_display_but_not_the_output() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+
+    for args in [
+        vec!["--zstd", "--noprogress", "folder", "a.tar.zst"],
+        vec!["--zstd", "--progress", "off", "folder", "b.tar.zst"],
+    ] {
+        let stderr = xc()
+            .current_dir(dir.path())
+            .args(&args)
+            .assert()
+            .success()
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8_lossy(&stderr).to_string();
+        assert!(
+            !stderr.contains('%') && !stderr.contains('\r'),
+            "{args:?} drew progress: {stderr:?}"
+        );
+    }
+
+    // Both archives are real, and identical — the flag changes display only.
+    let a = fs::read(dir.path().join("a.tar.zst")).unwrap();
+    let b = fs::read(dir.path().join("b.tar.zst")).unwrap();
+    assert_eq!(a, b, "--noprogress and --progress off must agree");
+
+    // Unlike -q, it silences the display only. A clamped level still warns.
+    xc().current_dir(dir.path())
+        .args([
+            "--gzip",
+            "--level",
+            "15",
+            "--noprogress",
+            "folder",
+            "w.tar.gz",
+        ])
+        .assert()
+        .success()
+        .stderr(contains("clamped to 9"));
+    xc().current_dir(dir.path())
+        .args(["--gzip", "--level", "15", "--quiet", "folder", "q.tar.gz"])
+        .assert()
+        .success()
+        .stderr(contains("clamped").not());
+}
+
+/// `--noprogress` *is* `--progress off`, so pairing it with a different mode
+/// is a contradiction rather than a precedence puzzle.
+#[test]
+fn noprogress_and_an_explicit_mode_conflict() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    xc().current_dir(dir.path())
+        .args([
+            "--zstd",
+            "--noprogress",
+            "--progress",
+            "bar",
+            "f",
+            "o.tar.zst",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(contains("--noprogress and --progress disagree"));
+
+    // Agreeing is fine.
+    xc().current_dir(dir.path())
+        .args([
+            "--zstd",
+            "--noprogress",
+            "--progress",
+            "off",
+            "folder",
+            "ok.tar.zst",
+        ])
+        .assert()
+        .success();
+}
+
+/// The resolved mode is reported, so `--explain` answers "why am I seeing
+/// this" without a guess.
+#[test]
+fn explain_reports_the_resolved_progress_mode() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    for (args, expected) in [
+        (vec![], "progress:  auto"),
+        (vec!["--progress", "bar"], "progress:  bar"),
+        (vec!["--progress", "plain"], "progress:  plain"),
+        (vec!["--noprogress"], "progress:  off"),
+        // -q means errors only, which subsumes progress.
+        (vec!["--quiet"], "progress:  off"),
+    ] {
+        let mut full = vec!["pack", "folder", "out.tar.zst", "--explain", "--dry-run"];
+        full.extend(args.iter().copied());
+        xc().current_dir(dir.path())
+            .args(&full)
+            .assert()
+            .success()
+            .stderr(contains(expected));
+    }
 }
 
 #[test]

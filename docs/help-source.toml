@@ -88,5 +88,9 @@ flag = "--xattrs"
 description = "Store extended attributes and ACLs from the sources. Off by default for pack, since probing costs a syscall per file and most trees carry none; xc backup always stores them so a restore is faithful."
 
 [[option]]
+flag = "--progress auto|bar|plain|off"
+description = "How progress is shown. auto draws a bar on a terminal and prints one line per step elsewhere; bar forces the bar; plain is the line-per-step form for CI logs and screen readers; off shows nothing. --noprogress is off by another name."
+
+[[option]]
 flag = "--quiet"
 description = "Suppress progress and warnings while retaining errors."

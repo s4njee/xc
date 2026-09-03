@@ -155,6 +155,15 @@ fn create_streaming(
 ) -> Result<(Outcome, OutputSummary), Error> {
     let started = phases.is_some().then(Instant::now);
     let progress = crate::progress::Progress::compression(job);
+    // U1: this path writes the first member before the tree has been walked,
+    // so the total has to arrive from somewhere else. Count alongside, and let
+    // the bar promote itself when the answer lands.
+    progress.attach_counter(crate::progress::count_in_background(
+        sources,
+        job.dereference,
+        &job.exclude,
+        &job.exclude_from,
+    ));
     let memory_cache = job.memory_cache.as_deref();
     let (skipped, summary, output) = if job.sink == Sink::Null {
         let buf = BufWriter::with_capacity(job.buf_size, progress.writer(NullSink::default()));
@@ -459,6 +468,7 @@ fn write_tar_streaming<W: Write>(
             let size = if meta.is_file() { meta.len() } else { 0 };
             progress.log_entry(job, entry.name.display(), Some(size));
             progress.set_message(entry.name.display());
+            progress.entry_done();
             match append_entry(
                 &mut builder,
                 job,

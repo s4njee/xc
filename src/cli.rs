@@ -191,6 +191,14 @@ pub struct Cli {
     #[arg(short, long, action = ArgAction::Count)]
     pub verbose: u8,
 
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
+
     /// Errors only, no progress bar
     #[arg(short, long)]
     pub quiet: bool,
@@ -375,6 +383,14 @@ pub struct PackCli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
+
     /// Errors only, no progress bar
     #[arg(short, long)]
     pub quiet: bool,
@@ -402,6 +418,14 @@ pub struct UnpackCli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
+
     /// Errors only, no progress bar
     #[arg(short, long)]
     pub quiet: bool,
@@ -416,6 +440,14 @@ pub struct CheckCli {
     /// Emit the stable verification result as JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
 
     /// Errors only, no progress bar
     #[arg(short, long)]
@@ -714,6 +746,21 @@ pub struct RestoreCli {
     /// Emit the versioned restore result
     #[arg(long)]
     pub json: bool,
+}
+
+/// How progress is rendered. `auto` is the default and picks by context; the
+/// rest are for pinning it — CI logs, screen readers, and scripts that parse
+/// stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProgressMode {
+    /// A bar on a terminal, one line per step when stderr is redirected
+    Auto,
+    /// Always the live bar, even when stderr is not a terminal
+    Bar,
+    /// One line per step; no redraws, no control characters
+    Plain,
+    /// Nothing
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

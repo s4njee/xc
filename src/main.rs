@@ -179,6 +179,17 @@ fn run() -> Result<u8, Error> {
     map_outcome(outcome)
 }
 
+/// The job surfaces re-enter through classic argv, so a mode has to survive the
+/// round trip as text.
+fn progress_mode_name(mode: cli::ProgressMode) -> &'static str {
+    match mode {
+        cli::ProgressMode::Auto => "auto",
+        cli::ProgressMode::Bar => "bar",
+        cli::ProgressMode::Plain => "plain",
+        cli::ProgressMode::Off => "off",
+    }
+}
+
 fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
     let mut sources = pack.sources;
     // A recognized archive suffix makes the final positional path an
@@ -290,6 +301,13 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
     if pack.quiet {
         args.push(OsString::from("--quiet"));
     }
+    if let Some(mode) = pack.progress {
+        args.push(OsString::from("--progress"));
+        args.push(OsString::from(progress_mode_name(mode)));
+    }
+    if pack.noprogress {
+        args.push(OsString::from("--noprogress"));
+    }
     for _ in 0..pack.verbose {
         args.push(OsString::from("--verbose"));
     }
@@ -309,6 +327,13 @@ fn run_check(check: cli::CheckCli) -> Result<u8, Error> {
     }
     if check.quiet {
         args.push(OsString::from("--quiet"));
+    }
+    if let Some(mode) = check.progress {
+        args.push(OsString::from("--progress"));
+        args.push(OsString::from(progress_mode_name(mode)));
+    }
+    if check.noprogress {
+        args.push(OsString::from("--noprogress"));
     }
     args.push(OsString::from("--"));
     args.push(OsString::from(check.archive));
@@ -356,6 +381,13 @@ fn run_unpack(unpack: cli::UnpackCli) -> Result<u8, Error> {
     }
     if unpack.quiet {
         args.push(OsString::from("--quiet"));
+    }
+    if let Some(mode) = unpack.progress {
+        args.push(OsString::from("--progress"));
+        args.push(OsString::from(progress_mode_name(mode)));
+    }
+    if unpack.noprogress {
+        args.push(OsString::from("--noprogress"));
     }
     if raw_output && !unpack.here {
         args.push(OsString::from("--raw-output-file"));

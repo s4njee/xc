@@ -187,8 +187,13 @@ impl Format {
             "bz2" => Self::RawBzip2,
             "lz4" => Self::RawLz4,
             "raw" => Self::Raw,
-            "zip" => Self::Zip,
-            "7z" => Self::SevenZ,
+            // Comic-book archives are the same containers under another name.
+            // Note this is a *second* suffix table of three:
+            // `format::Format::from_path` and `main::profile_format_from_path`
+            // are the others, and all three must agree or the two CLI surfaces
+            // disagree about what a destination means. Recorded as S26.
+            "zip" | "cbz" => Self::Zip,
+            "7z" | "cb7" => Self::SevenZ,
             _ => return None,
         })
     }

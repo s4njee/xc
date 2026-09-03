@@ -1370,6 +1370,79 @@ Acceptance:
 
 ## E9 — First-ten-minutes polish
 
+### S26 — Three suffix tables, and they drift · P2 · S
+
+**As a** user naming a destination
+**I want** both surfaces to agree what the name means
+**so that** `--output book.cbz` writes a CBZ on either of them.
+
+Found while adding the comic-book formats. A destination suffix is mapped in
+**three** places:
+
+| where | used by |
+| --- | --- |
+| `format::Format::from_path` | the classic surface, and the magic fall-back |
+| `profile::Format::from_suffix` | profile resolution, from a suffix string |
+| `profile_format_from_path` in `main.rs` | the `pack` surface |
+
+Adding `.cbz` to the first two was not enough: `xc pack pages --output
+book.cbz` still wrote a **zstd stream into a file called `.cbz`**, because
+`pack` reads the third. The classic surface had been right all along. Every new
+suffix has to be added to all three, and nothing catches a miss — the same
+shape as S25, one layer down.
+
+Acceptance:
+
+- One table, or two derived from one; a suffix cannot be known to one surface
+  and not another
+- A test asserts both surfaces agree for every suffix the table names, so a
+  future addition cannot be half-done
+- `.cbr`'s absence from the profile tables is expressed once, on purpose
+  (`profile::Format` has no RAR variant because RAR cannot be written), rather
+  than by omission in three places
+
+### S27 — Read ISO 9660 images · P3 · L
+
+**As a** user handed a disc image
+**I want** `xc` to list and extract it
+**so that** I do not need a second tool.
+
+**Not started, and deliberately not attempted.** Surveyed 2026-09-02, when ISO
+was asked for alongside the comic-book formats. It is not the same kind of
+task: `.cbz`/`.cb7`/`.cbr` are containers `xc` already reads under other names,
+whereas ISO 9660 is a filesystem.
+
+The ecosystem cannot currently support doing it well:
+
+- `iso9660` 0.1.1 — self-described "(Incomplete)". **Fails to open** a stock
+  `hdiutil` image, with or without Joliet, erroring `Nom(MapRes)` at parse. The
+  image is sound: `7z` lists it and the `CD001` descriptor is where it belongs.
+- `iso9660_simple` 0.2.7 — `no_std`-oriented, defines its own `Read` trait, and
+  returns the root directory record as a raw `[u8; 34]` for the caller to
+  parse. A byte helper, not a filesystem.
+- The remainder are WIP, `no_std`, or forensic analyzers.
+
+Correctness needs more than parsing. Plain ISO 9660 mangles names — a file
+called `a longer name than eight dot three.txt` lists as
+`A LONGER NAME THAN EIGHT D.TXT` — so **Rock Ridge and Joliet are required**,
+not optional, before extraction is faithful. No candidate credibly implements
+both.
+
+So the story is "write an ISO 9660 + Rock Ridge + Joliet reader", which is real
+work rather than a dependency, and it should be sized as such before anyone
+starts. Until then `xc` names an ISO and points at `7z x` instead of calling it
+unrecognized.
+
+Acceptance:
+
+- ISO 9660 with Rock Ridge and Joliet, preferring whichever gives faithful
+  names; El Torito boot images and UDF hybrids identified rather than silently
+  half-read
+- Fixtures generated with `hdiutil`/`xorriso` covering plain, Joliet, Rock
+  Ridge and hybrid images, extraction compared byte-for-byte against `7z x`
+- A22's rules apply: an explicit capability row, and no delegation to an
+  ambient binary
+
 ### S25 — The two CLI surfaces disagree about `--threads` · P2 · S
 
 **As a** user who learned `xc` through one surface

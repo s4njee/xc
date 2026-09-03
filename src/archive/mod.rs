@@ -41,6 +41,21 @@ pub(crate) fn rar_unreadable(path: &std::path::Path) -> Error {
     ))
 }
 
+/// `xc` does not read optical disc images, and says which format it is rather
+/// than calling it unrecognized.
+///
+/// Detected by name, not content: an ISO 9660 volume descriptor lives at byte
+/// 32769, and the format sniffer reads 512 bytes. Making every archive open
+/// probe 32 KB to improve one error message is not a trade worth taking.
+pub(crate) fn iso_unreadable(path: &std::path::Path) -> Error {
+    let name = crate::error::safe_message(&path.display().to_string());
+    Error::Corrupt(format!(
+        "{name}: this looks like an ISO disc image, which xc cannot read\n  \
+         xc archives files; reading a filesystem image is a different job\n  \
+         try: `7z x {name}`, or mount it"
+    ))
+}
+
 /// Refusing to create a RAR is not conditional on being able to read one: the
 /// compression algorithm is proprietary and no implementation may exist, so
 /// this is the answer with or without the `rar` feature.

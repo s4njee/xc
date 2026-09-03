@@ -133,6 +133,15 @@ fn open_inner(
             #[cfg(not(feature = "rar"))]
             Magic::Rar => return Err(super::rar_unreadable(path)),
             Magic::Unknown => {
+                // The one format worth naming on the way past: an ISO's
+                // signature is 32 KB in, too far for the sniffer, so the
+                // extension is all there is to go on.
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+                {
+                    return Err(super::iso_unreadable(path));
+                }
                 reader = Box::new(prefixed);
                 break;
             }

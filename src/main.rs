@@ -498,6 +498,18 @@ fn profile_format_from_cli(format: cli::ArchiveFormat) -> profile::Format {
     }
 }
 
+/// The suffix table the `pack` surface uses.
+///
+/// This is the **third** in the codebase: `format::Format::from_path` and
+/// `profile::Format::from_suffix` are the others, and a suffix has to be added
+/// to all three or the two CLI surfaces disagree about what a destination
+/// means. `.cbz` writing a zstd stream to a file called `.cbz` was exactly that
+/// — the classic surface got it right and `pack` did not. Recorded as S26 in
+/// SHIP-BACKLOG.md, beside S25's split of the same shape.
+///
+/// `.cbr` is deliberately absent: `profile::Format` has no RAR variant because
+/// RAR cannot be written, and `plan::infer_container` refuses that destination
+/// before a profile is ever resolved.
 fn profile_format_from_path(path: &Path) -> Option<profile::Format> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     [
@@ -508,7 +520,9 @@ fn profile_format_from_path(path: &Path) -> Option<profile::Format> {
         (".tar.lz4", profile::Format::RawLz4),
         (".tar", profile::Format::Tar),
         (".7z", profile::Format::SevenZ),
+        (".cb7", profile::Format::SevenZ),
         (".zip", profile::Format::Zip),
+        (".cbz", profile::Format::Zip),
         (".zst", profile::Format::RawZstd),
         (".gz", profile::Format::RawGzip),
         (".xz", profile::Format::RawXz),

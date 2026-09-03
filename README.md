@@ -519,10 +519,25 @@ reports which value won and why.
 | `zstd`, `gzip`, `bz2`, `xz` (raw single file) | yes | yes |
 | `7z`, `zip` | yes | yes |
 | `tar.lz4`, `lz4` | **no** | yes |
-| `rar` | **no** | yes (default-on `rar` feature) |
+| `rar`, `cbr` | **no** | yes (default-on `rar` feature) |
+| `cbz`, `cb7` | yes | yes |
+| `iso` | **no** | **no** — named, not read |
 
 lz4 is a read-only compatibility format; asking to create one is an error that
 names the alternatives.
+
+**Comic-book archives are ordinary containers.** `.cbz` is ZIP, `.cb7` is 7z
+and `.cbr` is RAR, so `xc` reads all three and writes the first two. Reading
+works whatever the file is called, because the container is identified from its
+magic bytes — a `.cbz` that is really a 7z still opens.
+
+**ISO images are named but not read.** `xc` archives files; reading a
+filesystem image is a different job, and the Rust ecosystem has no reader
+mature enough to do it without mangling names. Rather than call a disc image
+"unrecognized", `xc` says what it is and suggests `7z x` or mounting it.
+Detection is by extension: an ISO's volume descriptor is 32 KB into the file,
+far past what the format sniffer reads, and making every archive open probe
+that far to improve one error message is not worth it.
 
 **RAR is read-only, and permanently so.** `xc` lists, checks, inspects and
 extracts RAR; it can never create one, because the compression algorithm is

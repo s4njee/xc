@@ -76,9 +76,26 @@ impl Format {
 
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-        if name.ends_with(".rar") {
+        // Comic-book archives are ordinary ZIP, 7z and RAR containers under a
+        // different extension. Reading them already worked, because the format
+        // is sniffed from the magic bytes; naming them here is what stops
+        // `--output book.cbz` from quietly writing a zstd stream to a file
+        // called `.cbz`.
+        if name.ends_with(".rar") || name.ends_with(".cbr") {
             return Some(Self {
                 container: Container::Rar,
+                codec: Codec::None,
+            });
+        }
+        if name.ends_with(".cbz") {
+            return Some(Self {
+                container: Container::Zip,
+                codec: Codec::None,
+            });
+        }
+        if name.ends_with(".cb7") {
+            return Some(Self {
+                container: Container::SevenZ,
                 codec: Codec::None,
             });
         }

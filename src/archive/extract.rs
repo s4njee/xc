@@ -1,6 +1,6 @@
 use super::open::{self, Opened};
 use super::sanitize;
-use super::{Outcome, TempGuard, set_transaction_committing};
+use super::{Outcome, ReadSummary, TempGuard, set_transaction_committing};
 use crate::error::Error;
 use crate::format::{Codec, Format};
 use crate::plan::{ConflictPolicy, Job, Kind, MetadataPolicy};
@@ -129,6 +129,13 @@ pub(crate) fn describe_read_failure(archive: &Path, op: ReadOp, error: Error) ->
 }
 
 pub fn extract(job: &Job) -> Result<Outcome, Error> {
+    extract_measured(job, &mut ReadSummary::default())
+}
+
+/// `extract`, but reporting what the restore pass saw so the caller can print a
+/// receipt. Only the tar path fills `summary` in; the read-only compatibility
+/// containers leave it at zero and get the terse receipt.
+pub fn extract_measured(job: &Job, summary: &mut ReadSummary) -> Result<Outcome, Error> {
     let Kind::Extract { archive, dest_dir } = &job.kind else {
         return Err(Error::usage(
             "internal error: extract called without extract job",
@@ -149,7 +156,7 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
     let (format, opened) = open::open_measured(archive, hint, &progress)
         .map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))?;
     let outcome = match opened {
-        Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job, &progress),
+        Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job, &progress, summary),
         Opened::Raw(reader, _volume) => extract_raw(reader, archive, dest_dir, format, job),
         Opened::SevenZ(spool) => {
             super::sevenzip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
@@ -198,6 +205,12 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
 }
 
 pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
+    test_archive_measured(job, &mut ReadSummary::default())
+}
+
+/// `test_archive`, but reporting what the verification pass saw. See
+/// [`extract_measured`] for which containers fill this in.
+pub fn test_archive_measured(job: &Job, summary: &mut ReadSummary) -> Result<Outcome, Error> {
     let archive = match &job.kind {
         Kind::Test { archive } | Kind::List { archive } | Kind::Extract { archive, .. } => archive,
         Kind::Create { .. } => {
@@ -213,7 +226,7 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
     let (format, opened) = open::open_measured(archive, hint, &progress)
         .map_err(|e| describe_read_failure(archive, ReadOp::Check, e))?;
     let outcome = match opened {
-        Opened::Tar(reader, _volume) => test_tar(reader, job),
+        Opened::Tar(reader, _volume) => test_tar(reader, job, summary),
         Opened::Raw(mut reader, _volume) => {
             io::copy(&mut reader, &mut io::sink())
                 .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
@@ -255,6 +268,7 @@ fn extract_tar<R: Read>(
     dest_dir: &Path,
     job: &Job,
     progress: &crate::progress::Progress,
+    summary: &mut ReadSummary,
 ) -> Result<Outcome, Error> {
     // The tar crate reads a member as three separate calls -- 512-byte header,
     // data, padding -- so an unbuffered reader turns every member into three
@@ -338,6 +352,10 @@ fn extract_tar<R: Read>(
                 PreparedMember::Write(out) => out,
                 PreparedMember::Skip { reason } => {
                     eprintln!("xc: {}: {reason}", rel.display());
+                    // Counted apart from `skipped` so the receipt can name the
+                    // policy that caused it: everything reaching here lost a
+                    // conflict to something already on disk.
+                    summary.kept += 1;
                     skipped += 1;
                     io::copy(&mut entry, &mut io::sink())
                         .map_err(|e| Error::corrupt(e.to_string()))?;
@@ -347,6 +365,8 @@ fn extract_tar<R: Read>(
         progress.log_entry(job, rel.display(), Some(display_size));
         progress.set_message(rel.display());
         progress.entry_done();
+        summary.entries += 1;
+        summary.logical_bytes += display_size;
         let ty = entry.header().entry_type();
         if ty.is_hard_link() {
             // A11: hard-link targets may appear later in the archive, so the
@@ -961,7 +981,7 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
 /// Like listing, this materializes nothing, so members are validated as they
 /// are decoded rather than from a spooled copy. Temporary-space use is O(1) in
 /// archive size.
-fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
+fn test_tar<R: Read>(reader: R, job: &Job, summary: &mut ReadSummary) -> Result<Outcome, Error> {
     let reader = io::BufReader::with_capacity(job.buf_size, reader);
     let root = std::env::current_dir().map_err(Error::Io)?;
     let mut validator = MemberValidator::new();
@@ -983,6 +1003,14 @@ fn test_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
         };
         let path = sanitize::normalize_member(&path)?;
         validator.accept(&entry, &root, &path)?;
+        // xc's own manifest and signature members are bookkeeping, not user
+        // content: the receipt counts what the caller put in.
+        if path != Path::new(crate::manifest::MEMBER_NAME)
+            && path != Path::new(crate::manifest::SIGNATURE_MEMBER_NAME)
+        {
+            summary.entries += 1;
+            summary.logical_bytes += pax_sparse.as_ref().map_or(entry.size(), |s| s.realsize);
+        }
         if path == Path::new(crate::manifest::MEMBER_NAME) {
             manifest_bytes = Some(crate::manifest::read_member(&mut entry)?);
         } else if path == Path::new(crate::manifest::SIGNATURE_MEMBER_NAME) {

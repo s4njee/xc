@@ -265,14 +265,19 @@ pub fn job_preflight(job: &crate::plan::Job) -> String {
 
     match &job.kind {
         Kind::Create { sources, dest } => format!(
-            "plan: pack {} source(s) -> {} [{}+{}; complete-or-fail]",
+            "plan: pack {} {} → {} [{}+{}; complete-or-fail]",
             sources.len(),
+            if sources.len() == 1 {
+                "source"
+            } else {
+                "sources"
+            },
             dest.display(),
             job.container.as_str(),
             job.codec.as_str(),
         ),
         Kind::Extract { archive, dest_dir } => format!(
-            "plan: unpack {} -> {} [conflicts: {}; {}]",
+            "plan: unpack {} → {} [conflicts: {}; {}]",
             archive.display(),
             dest_dir.display(),
             job.conflict_policy.as_str(),
@@ -287,52 +292,158 @@ pub fn job_preflight(job: &crate::plan::Job) -> String {
     }
 }
 
+/// Group digits so a five-figure entry count reads as one at a glance.
+pub fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Elapsed time at the precision a person can act on.
+///
+/// `fmt_duration` is the `--stats` formatter and keeps milliseconds because
+/// benchmarks need them. A receipt does not: three decimals on a five-second
+/// run claims a precision the measurement never had.
+pub fn fmt_elapsed(d: Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 1.0 {
+        // "0.00 s" reads as "nothing happened"; milliseconds read as a number.
+        format!("{:.0} ms", secs * 1000.0)
+    } else if secs < 10.0 {
+        format!("{:.1} s", secs)
+    } else if secs < 60.0 {
+        format!("{:.0} s", secs)
+    } else {
+        let total = secs.round() as u64;
+        format!("{} min {} s", total / 60, total % 60)
+    }
+}
+
+/// What the run measured, for the closing receipt. Every field is optional
+/// because the containers differ in what they can report, and a receipt that
+/// omits a number is honest where one that prints zero is not.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Receipt {
+    /// Create: logical input bytes and the entry split, from the write path.
+    pub input: Option<(u64, crate::source::EntryCounts)>,
+    /// Extract and check: what the read pass walked.
+    pub read: crate::archive::ReadSummary,
+    pub skipped: Option<u32>,
+}
+
 /// A short success receipt with the next safe command. This deliberately does
 /// not include member names, secrets, or raw user-controlled control bytes.
-pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, skipped: Option<u32>) -> String {
+pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, receipt: &Receipt) -> String {
     use crate::plan::Kind;
 
-    let suffix = skipped
-        .filter(|count| *count > 0)
-        .map(|count| format!("; {count} skipped"))
-        .unwrap_or_default();
+    let took = fmt_elapsed(elapsed);
+    // `skipped` counts every member the restore declined; the ones that lost a
+    // conflict are named separately, so subtract them out rather than reporting
+    // the same member twice under two labels.
+    let kept = receipt.read.kept;
+    let skipped = u64::from(receipt.skipped.unwrap_or(0)).saturating_sub(kept);
+    let mut tail = String::new();
+    if kept > 0 {
+        tail.push_str(&format!(
+            ", {} kept (existing; --overwrite replaces)",
+            fmt_count(kept)
+        ));
+    }
+    if skipped > 0 {
+        tail.push_str(&format!(", {} skipped", fmt_count(skipped)));
+    }
+
     match &job.kind {
         Kind::Create { dest, .. } => {
-            let size = std::fs::metadata(dest)
-                .map(|metadata| fmt_bytes(metadata.len()))
-                .unwrap_or_else(|_| "archive written".to_string());
+            let written = std::fs::metadata(dest).map(|metadata| metadata.len()).ok();
+            let body = match (receipt.input, written) {
+                // The interesting case: both ends of the pipe are known, so the
+                // receipt can answer "did this help?" without a second command.
+                (Some((logical, counts)), Some(out)) => format!(
+                    "packed {} — {} → {} ({}), {} entries, {}",
+                    dest.display(),
+                    fmt_bytes(logical),
+                    fmt_bytes(out),
+                    fmt_saving(logical, out),
+                    fmt_count(counts.total),
+                    took,
+                ),
+                (None, Some(out)) => {
+                    format!("packed {} ({}, {})", dest.display(), fmt_bytes(out), took)
+                }
+                _ => format!("packed {} ({})", dest.display(), took),
+            };
+            format!("complete: {body}{tail}\nnext: xc check {}", dest.display())
+        }
+        Kind::Extract { archive, dest_dir } => {
+            let body = if receipt.read.counted() {
+                format!(
+                    "restored {} entries ({}) to {} in {}",
+                    fmt_count(receipt.read.entries),
+                    fmt_bytes(receipt.read.logical_bytes),
+                    dest_dir.display(),
+                    took,
+                )
+            } else {
+                format!(
+                    "unpacked {} → {} ({})",
+                    archive.display(),
+                    dest_dir.display(),
+                    took
+                )
+            };
             format!(
-                "complete: packed {} ({}, {}){}\nnext: xc check {}",
-                dest.display(),
-                size,
-                fmt_duration(elapsed).trim(),
-                suffix,
-                dest.display(),
+                "complete: {body}{tail}\nnext: xc check {}",
+                archive.display()
             )
         }
-        Kind::Extract { archive, dest_dir } => format!(
-            "complete: unpacked {} -> {} ({}){}\nnext: xc check {}",
-            archive.display(),
-            dest_dir.display(),
-            fmt_duration(elapsed).trim(),
-            suffix,
-            archive.display(),
-        ),
         Kind::List { archive } => format!(
-            "complete: listed {} ({}){}\nnext: xc check {}",
+            "complete: listed {} ({}){tail}\nnext: xc check {}",
             archive.display(),
-            fmt_duration(elapsed).trim(),
-            suffix,
-            archive.display(),
-        ),
-        Kind::Test { archive } => format!(
-            "complete: checked {} ({}){}\nnext: xc unpack {}",
-            archive.display(),
-            fmt_duration(elapsed).trim(),
-            suffix,
+            took,
             archive.display(),
         ),
+        Kind::Test { archive } => {
+            let body = if receipt.read.counted() {
+                format!(
+                    "checked {} — {} entries, {}, {}, no problems",
+                    archive.display(),
+                    fmt_count(receipt.read.entries),
+                    fmt_bytes(receipt.read.logical_bytes),
+                    took,
+                )
+            } else {
+                format!("checked {} ({}), no problems", archive.display(), took)
+            };
+            format!(
+                "complete: {body}{tail}\nnext: xc unpack {}",
+                archive.display()
+            )
+        }
     }
+}
+
+/// How much smaller the archive is than what went in, said twice: the share a
+/// reader can compare against other tools, and the factor they will quote.
+///
+/// An archive larger than its input is the honest outcome for incompressible
+/// data, so this reports growth rather than clamping at parity.
+fn fmt_saving(logical: u64, written: u64) -> String {
+    if logical == 0 {
+        return "empty input".to_string();
+    }
+    let percent = (written as f64 / logical as f64) * 100.0;
+    if written == 0 {
+        return format!("{percent:.0}% of input");
+    }
+    let factor = logical as f64 / written as f64;
+    format!("{percent:.0}%, {factor:.2}×")
 }
 
 /// Second line for ` --stats ` with B2 fields. Goes to stderr, after the
@@ -642,16 +753,39 @@ mod tests {
         assert_eq!(fmt_bytes(1024 * 1024 * 1024 - 1), "1024.00 MiB");
     }
 
+    /// An entry count is read, not parsed, so the digits have to group.
     #[test]
-    fn receipt_formats_elapsed_time_without_member_names() {
-        let receipt = format!(
-            "complete: packed archive.tar.zst ({}, {})\nnext: xc check archive.tar.zst",
-            fmt_bytes(12),
-            fmt_duration(Duration::from_millis(50)).trim()
-        );
-        assert_eq!(
-            receipt,
-            "complete: packed archive.tar.zst (12 B, 50.0 ms)\nnext: xc check archive.tar.zst"
-        );
+    fn counts_group_their_digits() {
+        assert_eq!(fmt_count(0), "0");
+        assert_eq!(fmt_count(999), "999");
+        assert_eq!(fmt_count(1000), "1,000");
+        assert_eq!(fmt_count(3027), "3,027");
+        assert_eq!(fmt_count(1_234_567), "1,234,567");
+    }
+
+    /// The receipt reports time at the precision the reader can use, and never
+    /// at a precision that reads as zero.
+    #[test]
+    fn elapsed_time_never_rounds_away_to_nothing() {
+        assert_eq!(fmt_elapsed(Duration::from_micros(400)), "0 ms");
+        assert_eq!(fmt_elapsed(Duration::from_millis(4)), "4 ms");
+        assert_eq!(fmt_elapsed(Duration::from_millis(950)), "950 ms");
+        assert_eq!(fmt_elapsed(Duration::from_millis(1300)), "1.3 s");
+        assert_eq!(fmt_elapsed(Duration::from_millis(5100)), "5.1 s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(42)), "42 s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(192)), "3 min 12 s");
+    }
+
+    /// Both halves of the saving: the share to compare tools with, and the
+    /// factor people quote. Growth is reported, not hidden.
+    #[test]
+    fn saving_reports_both_forms_and_admits_growth() {
+        assert_eq!(fmt_saving(800, 600), "75%, 1.33×");
+        assert_eq!(fmt_saving(1000, 1000), "100%, 1.00×");
+        // Incompressible input really does grow; clamping this would lie.
+        assert_eq!(fmt_saving(1000, 1100), "110%, 0.91×");
+        assert_eq!(fmt_saving(0, 0), "empty input");
+        // An empty archive from real input must not divide by zero.
+        assert_eq!(fmt_saving(1000, 0), "0% of input");
     }
 }

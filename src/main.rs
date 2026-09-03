@@ -100,9 +100,12 @@ fn run() -> Result<u8, Error> {
             eprintln!("xc: warning: {w}");
         }
     }
+    // U4: the receipt is a result, not animation, so it survives a pipe; only
+    // `-q` silences it. The plan line stays interactive, because it exists to
+    // tell a waiting person what is about to happen.
     let interactive = !job.quiet && std::io::stderr().is_terminal();
-    let started = interactive.then(Instant::now);
-    if interactive && job.mode != plan::Mode::Create {
+    let started = (!job.quiet).then(Instant::now);
+    if interactive {
         eprintln!("xc: {}", stats::job_preflight(&job));
     }
     // Stats: wall (monotonic Instant) + getrusage(RUSAGE_SELF) for threads.
@@ -113,15 +116,21 @@ fn run() -> Result<u8, Error> {
     // `job.stats == Some("phases")`; overhead is Instant only and <1% on
     // many-small when flag absent.
     let snap = job.stats.is_some().then(stats::Snapshot::capture);
+    let mut read_summary = archive::ReadSummary::default();
     let (outcome, phases, io_summary, _output) = match job.mode {
         plan::Mode::Create => {
             let (o, p, io, ab) = archive::create(&job)?;
             (o, p, io, ab)
         }
-        plan::Mode::Extract => (archive::extract(&job)?, None, None, Default::default()),
+        plan::Mode::Extract => (
+            archive::extract_measured(&job, &mut read_summary)?,
+            None,
+            None,
+            Default::default(),
+        ),
         plan::Mode::List => (archive::list(&job)?, None, None, Default::default()),
         plan::Mode::Test => {
-            let result = archive::test_archive(&job);
+            let result = archive::test_archive_measured(&job, &mut read_summary);
             if job.dry_run_json {
                 match &result {
                     Ok(_) => println!(
@@ -169,13 +178,17 @@ fn run() -> Result<u8, Error> {
         }
     }
     if let Some(started) = started {
-        let skipped = match &outcome {
-            archive::Outcome::Success => None,
-            archive::Outcome::Partial { skipped } => Some(*skipped),
+        let receipt = stats::Receipt {
+            input: io_summary,
+            read: read_summary,
+            skipped: match &outcome {
+                archive::Outcome::Success => None,
+                archive::Outcome::Partial { skipped } => Some(*skipped),
+            },
         };
         eprintln!(
             "xc: {}",
-            stats::job_receipt(&job, started.elapsed(), skipped)
+            stats::job_receipt(&job, started.elapsed(), &receipt)
         );
     }
     map_outcome(outcome)
@@ -418,16 +431,25 @@ fn run_legacy(args: Vec<OsString>) -> Result<u8, Error> {
             eprintln!("xc: warning: {warning}");
         }
     }
+    // U4: the receipt is a result, not animation, so it survives a pipe; only
+    // `-q` silences it. The plan line stays interactive, because it exists to
+    // tell a waiting person what is about to happen.
     let interactive = !job.quiet && std::io::stderr().is_terminal();
-    let started = interactive.then(Instant::now);
-    if interactive && job.mode != plan::Mode::Create {
+    let started = (!job.quiet).then(Instant::now);
+    if interactive {
         eprintln!("xc: {}", stats::job_preflight(&job));
     }
+    let mut read_summary = archive::ReadSummary::default();
+    let mut io_summary = None;
     let outcome = match job.mode {
-        plan::Mode::Create => archive::create(&job)?.0,
-        plan::Mode::Extract => archive::extract(&job)?,
+        plan::Mode::Create => {
+            let (outcome, _, io, _) = archive::create(&job)?;
+            io_summary = io;
+            outcome
+        }
+        plan::Mode::Extract => archive::extract_measured(&job, &mut read_summary)?,
         plan::Mode::Test => {
-            let result = archive::test_archive(&job);
+            let result = archive::test_archive_measured(&job, &mut read_summary);
             if job.dry_run_json {
                 match &result {
                     Ok(_) => println!(
@@ -456,13 +478,17 @@ fn run_legacy(args: Vec<OsString>) -> Result<u8, Error> {
         plan::Mode::List => unreachable!("canonical helper does not list archives"),
     };
     if let Some(started) = started {
-        let skipped = match &outcome {
-            archive::Outcome::Success => None,
-            archive::Outcome::Partial { skipped } => Some(*skipped),
+        let receipt = stats::Receipt {
+            input: io_summary,
+            read: read_summary,
+            skipped: match &outcome {
+                archive::Outcome::Success => None,
+                archive::Outcome::Partial { skipped } => Some(*skipped),
+            },
         };
         eprintln!(
             "xc: {}",
-            stats::job_receipt(&job, started.elapsed(), skipped)
+            stats::job_receipt(&job, started.elapsed(), &receipt)
         );
     }
     map_outcome(outcome)

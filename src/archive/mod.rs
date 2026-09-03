@@ -66,7 +66,7 @@ pub(crate) fn rar_creation_refused() -> Error {
     )
 }
 
-pub use extract::{extract, list, test_archive};
+pub use extract::{extract, extract_measured, list, test_archive, test_archive_measured};
 pub use info::{list_format, member_names, run as info};
 
 /// Seekable discard sink used by benchmarks. `bytes` is the final logical
@@ -157,6 +157,27 @@ impl io::Seek for NullSink {
 pub enum Outcome {
     Success,
     Partial { skipped: u32 },
+}
+
+/// What a read pass saw, for the receipt at the end of the run.
+///
+/// U4 wants the closing line to name entries and logical bytes, and the only
+/// place that knows both is the pass that just walked the archive. `entries ==
+/// 0` means "nobody counted" — the compatibility formats do not fill this in,
+/// so the receipt falls back to its terse form rather than printing a zero it
+/// would have to caveat.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadSummary {
+    pub entries: u64,
+    pub logical_bytes: u64,
+    /// Members left in place because they already existed (`--keep`).
+    pub kept: u64,
+}
+
+impl ReadSummary {
+    pub fn counted(&self) -> bool {
+        self.entries > 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -260,7 +281,6 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
     }
 
     let phased = crate::stats::is_phases(job);
-    let need_io = job.stats.is_some();
     let mut phases = Phases::default();
     let mut io_summary: Option<(u64, EntryCounts)> = None;
 
@@ -271,13 +291,13 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
                 job,
                 sources,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::Raw => create_raw_stdout(
                 job,
                 sources,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::SevenZ | Container::Zip => {
                 return Err(Error::usage(
@@ -296,28 +316,28 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
                 sources,
                 dest,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::Raw => create_raw(
                 job,
                 sources,
                 dest,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::SevenZ => sevenzip::create(
                 job,
                 sources,
                 dest,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::Zip => zip::create(
                 job,
                 sources,
                 dest,
                 phased.then_some(&mut phases),
-                need_io.then_some(&mut io_summary),
+                Some(&mut io_summary),
             )?,
             Container::Rar => return Err(rar_creation_refused()),
         }
@@ -335,12 +355,7 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
     if job.remove && matches!(outcome, Outcome::Success) {
         remove_sources(sources, job)?;
     }
-    Ok((
-        outcome,
-        phased.then_some(phases),
-        need_io.then_some(io_summary).flatten(),
-        output,
-    ))
+    Ok((outcome, phased.then_some(phases), io_summary, output))
 }
 
 fn write_omission_report(dest: &Path, skipped: u32) -> Result<(), Error> {

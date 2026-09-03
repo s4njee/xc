@@ -354,7 +354,12 @@ Compressing 68.50 MiB  → 10.03 MiB (14% of input)  2 files | 00:00:44
   `878.91 KiB / 878.91 KiB` fills on its own. That is U5's "the bar shrinks
   first" arriving because U3 could not be observed without it.
 - ~~The elapsed clock stays~~ unchanged; sub-second jobs still render
-  `00:00:00` there, and the receipt carries the precise figure (`50.0 ms`).
+  `00:00:00` there, and the receipt carries the precise figure. *(U4 changed
+  that figure's spelling from `50.0 ms` to `50 ms`: the receipt now formats
+  its own elapsed time rather than borrowing `--stats`'s, because three
+  decimals on a five-second restore claim a precision the measurement never
+  had. A sub-second job reports milliseconds for the same reason `0.00 s`
+  would have been wrong — it reads as "nothing happened".)*
 - ~~The final frame stays in scrollback and matches the receipt's totals~~
   done, and this took a change of shape rather than of wording. A completed bar
   spends 24 columns saying "100%" and repeats `x / x`; the persisted frame now
@@ -371,7 +376,7 @@ which this story deliberately replaced. Rewritten to assert what it was there
 to protect: that the persisted figure is the whole archive rather than a
 throttled sample of it.
 
-### U4 — Receipts with the numbers a human wants · P1 · S
+### U4 — Receipts with the numbers a human wants · P1 · S · Done (2026-09-03)
 
 **As a** user who just packed or restored something
 **I want** the receipt to say how big, how small, how many, how long
@@ -382,20 +387,52 @@ ratio, and entry count are known at that moment and not printed.
 
 Acceptance:
 
-- Pack: `packed huge.tar.zst — 763 MiB → 572 MiB (75%, 1.33×), 3,027 entries,
-  1.3 s`; when a background count never finished, the logical size comes from
-  the write path, which always knows it
-- Unpack: `restored 3,027 entries (763 MiB) to huge-r/ in 5.1 s`, plus
-  `N kept (existing)` and `N skipped` when non-zero, each with the flag that
-  changes the policy
-- Check: `checked huge.tar.zst — 3,027 entries, 763 MiB, 5.4 s, no problems`
-- Pack prints a preflight line like the other jobs do:
-  `plan: pack 2 sources → ux.tar.zst [tar.zst, balanced]`; a derived
-  multi-source name says `(named after the current directory)`
-- `-q` suppresses the receipt; non-TTY prints it (the receipt is not
-  animation); JSON modes are unchanged
-- `--stats` output, where present, stays as it is; the receipt is the human
-  summary, not the B-series measurement line
+- ~~Pack: `packed huge.tar.zst — 763 MiB → 572 MiB (75%, 1.33×), 3,027
+  entries, 1.3 s`~~ done. The logical size does come from the write path, and
+  it never needed the background counter: every create path already computed
+  `summarize_walked` and then **threw it away unless `--stats` was passed**.
+  Making it unconditional cost nothing measurable (interleaved A/B on an
+  8,000-file corpus: pack 0.24 s both arms) because it is an in-memory fold
+  over metadata the walk already held — zero syscalls.
+- ~~Unpack: `restored 3,027 entries (763 MiB) to huge-r/ in 5.1 s`, plus
+  `N kept (existing)` and `N skipped`~~ done. Kept members are tallied
+  **separately from `skipped`** and subtracted out of it: both counters were
+  the same number, and reporting `8 kept` beside `8 skipped` would have named
+  the same eight members twice.
+- ~~Check: `checked huge.tar.zst — 3,027 entries, 763 MiB, 5.4 s, no
+  problems`~~ done. Entry counts exclude xc's own manifest and signature
+  members — they are bookkeeping, not what the caller put in.
+- Pack prints a preflight line — done: `plan: pack 1 source → three.tar.zst
+  [tar+zstd; complete-or-fail]`, with correct pluralization. **The two
+  labelling details in the example are not met and belong to U19**: the
+  profile word (`balanced`) and the derived-name clause (`named after the
+  current directory`) are both facts of the `pack` surface that do not survive
+  its re-entry into classic argv, so neither reaches the receipt layer. U19
+  already owns the derived-name rule and is next in this slice.
+- ~~`-q` suppresses the receipt; non-TTY prints it; JSON modes unchanged~~
+  done, and this is the change with the widest blast radius: receipts were
+  gated on `stderr().is_terminal()`, so a redirected run printed nothing.
+- ~~`--stats` output stays as it is~~ unchanged.
+
+**Two tests had to be retargeted, and both were asserting a proxy rather than
+the thing they protected.** `noprogress_silences_the_display_but_not_the_output`
+tested for a `%` as evidence a bar had drawn — but the receipt now reports the
+ratio as a percentage, so it tests for `\r` and `ESC` instead, and additionally
+asserts the receipt *survives*. `noprogress_leaves_read_commands_byte_silent`
+asserted stderr was empty on read commands; that was true only because the
+receipt was TTY-gated. Byte-silence is `-q`'s contract, not `--noprogress`'s,
+so it now checks both flags for what each actually promises.
+
+`xc info` and the `xc list` subcommand write their whole result to stdout and
+reach no receipt, so they carry no `-q` — the classic `-l` spelling does both.
+Worth knowing before U19 touches these surfaces; it is the same family as S25.
+
+*Deleted a test rather than updating it.* `receipt_formats_elapsed_time_without_
+member_names` built the expected string with the same calls the assertion then
+compared it against, so it could not fail. Replaced with unit tests of
+`fmt_count`, `fmt_elapsed`, and `fmt_saving` that pin real boundaries —
+including that an archive larger than its input reports growth instead of
+clamping to 100%.
 
 ### U5 — One progress renderer, four modes · P1 · M · Partly done (2026-09-02)
 
@@ -809,7 +846,13 @@ Acceptance:
 
 - `plan: pack photos/ junk/ → ux.tar.zst [tar.zst, balanced] (named after the
   current directory)` on a TTY before the bar starts; `--dry-run` prints the
-  same line plus the resolved plan as today
+  same line plus the resolved plan as today. **Half of this landed with U4**,
+  which now prints `plan: pack 2 sources → ux.tar.zst [tar+zstd;
+  complete-or-fail]` on a TTY. What is left is exactly the part this story was
+  split out for: the profile word and the derived-name clause. Both are known
+  only to the `pack` surface, which resolves them and then re-enters through
+  classic argv, so carrying them to the plan line needs a channel on `Job` —
+  the same trick `--progress` uses to survive that round trip
 - With a derived name and more than one source, the U10 prompt style is
   used on a TTY: `write ux.tar.zst? [Y/n]`; non-TTY proceeds as today
 - The line is part of the U7 snapshot set
@@ -900,7 +943,7 @@ ratio where a percentage belongs.
 
 ### Slice 2 — Progress you can read
 
-~~U5~~ *(partly)*, ~~U1~~, then U2, U4, U6, U19, then U7.
+~~U5~~ *(partly)*, ~~U1~~, ~~U2~~, ~~U4~~, then U6, U19, then U7.
 
 The renderer first (U5), because everything else draws through it. Unpack
 before pack (U2 before U1) because its total is free. Snapshot tests last in

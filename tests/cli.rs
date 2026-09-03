@@ -127,9 +127,18 @@ fn noprogress_silences_the_display_but_not_the_output() {
             .stderr
             .clone();
         let stderr = String::from_utf8_lossy(&stderr).to_string();
+        // A percent sign is no longer evidence of a bar: U4's receipt reports
+        // the compression ratio as one. What only a display emits is a redraw,
+        // so test for that instead.
         assert!(
-            !stderr.contains('%') && !stderr.contains('\r'),
+            !stderr.contains('\r') && !stderr.contains('\u{1b}'),
             "{args:?} drew progress: {stderr:?}"
+        );
+        // "silence the display without silencing anything else" — the receipt
+        // is output, not display, and must survive both spellings of the flag.
+        assert!(
+            stderr.contains("complete: packed"),
+            "{args:?} lost the receipt: {stderr:?}"
         );
     }
 

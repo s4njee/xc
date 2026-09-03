@@ -30,6 +30,20 @@ fn seed(dir: &Path) {
     fs::write(folder.join("b.txt"), &text).unwrap();
 }
 
+/// Lines the renderer did not draw. U4 puts the receipt on stderr even off a
+/// terminal, so it now shares the stream with the display; these tests are
+/// about the display, and read past it.
+fn is_receipt(line: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "xc: complete:",
+        "next: ",
+        "xc: plan:",
+        "xc: warning:",
+        "xc: completed with",
+    ];
+    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+}
+
 /// Strip the redraw machinery so the frames can be read as lines.
 fn frames(stderr: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(stderr).replace('\r', "\n");
@@ -50,7 +64,7 @@ fn frames(stderr: &[u8]) -> Vec<String> {
             continue;
         }
         if c == '\n' {
-            if !line.trim().is_empty() {
+            if !line.trim().is_empty() && !is_receipt(line.trim()) {
                 out.push(line.trim().to_string());
             }
             line.clear();
@@ -58,7 +72,7 @@ fn frames(stderr: &[u8]) -> Vec<String> {
             line.push(c);
         }
     }
-    if !line.trim().is_empty() {
+    if !line.trim().is_empty() && !is_receipt(line.trim()) {
         out.push(line.trim().to_string());
     }
     out
@@ -206,10 +220,12 @@ fn the_persisted_frame_matches_the_archive_on_disk() {
     );
 }
 
-/// `--noprogress` must leave stderr byte-silent on every read command, which
-/// is what a script capturing stderr depends on.
+/// `--noprogress` silences the display; `-q` silences the command. U4 moved
+/// the receipt off the terminal check, so a read command with `--noprogress`
+/// now writes one receipt and nothing else — no bar, no redraws, no control
+/// bytes. A script that needs stderr genuinely empty asks for `-q`.
 #[test]
-fn noprogress_leaves_read_commands_byte_silent() {
+fn noprogress_leaves_read_commands_free_of_display_output() {
     let dir = tempdir().unwrap();
     seed(dir.path());
     xc().current_dir(dir.path())
@@ -231,7 +247,43 @@ fn noprogress_leaves_read_commands_byte_silent() {
             .get_output()
             .stderr
             .clone();
-        assert!(stderr.is_empty(), "{args:?} wrote {} bytes", stderr.len());
+        let text = String::from_utf8_lossy(&stderr);
+        assert!(
+            !text.contains('\r') && !text.contains('\u{1b}'),
+            "{args:?} drew a display: {text:?}"
+        );
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            assert!(
+                is_receipt(line),
+                "{args:?} wrote a non-receipt line: {line:?}"
+            );
+        }
+
+        // `info` and the `list` subcommand write their whole result to stdout
+        // and reach no receipt, so they have nothing for `-q` to remove and do
+        // not carry the flag. The classic `-l` spelling does, and does.
+        if matches!(args[0], "info" | "list") {
+            continue;
+        }
+        // `-q` is the flag that means nothing at all. It gets a directory of
+        // its own so `-x` is not restoring over the loud run's output.
+        let quiet_dir = tempdir().unwrap();
+        fs::copy(
+            dir.path().join("a.tar.zst"),
+            quiet_dir.path().join("a.tar.zst"),
+        )
+        .unwrap();
+        let mut quiet = args.clone();
+        quiet.push("-q");
+        let stderr = xc()
+            .current_dir(quiet_dir.path())
+            .args(&quiet)
+            .assert()
+            .success()
+            .get_output()
+            .stderr
+            .clone();
+        assert!(stderr.is_empty(), "{quiet:?} wrote {} bytes", stderr.len());
     }
 }
 

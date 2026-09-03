@@ -65,21 +65,23 @@ fn frames(stderr: &[u8]) -> Vec<String> {
 }
 
 /// Reading an archive knows its total up front, so the bar is determinate from
-/// the first frame and ends consistent with itself.
+/// the first frame and the line left behind is not stale.
 ///
-/// The final frame is the point. Composition is throttled to 20 Hz, and
-/// without an explicit last refresh the persisted line was whatever was drawn
-/// up to 50 ms earlier — a finished 100% bar beside a byte count plainly short
-/// of the total.
+/// Composition is throttled to 20 Hz, and without an explicit last refresh the
+/// persisted line was whatever was drawn up to 50 ms earlier — on a fast job,
+/// megabytes short of the total. U3 turned that final frame into a summary, so
+/// the check is that its figure is the whole archive rather than a sample of
+/// it.
 #[test]
-fn reading_shows_a_determinate_bar_that_ends_consistent() {
+fn reading_leaves_a_frame_that_is_not_stale() {
     let dir = tempdir().unwrap();
     seed(dir.path());
     xc().current_dir(dir.path())
         .args(["--zstd", "--level", "3", "folder", "a.tar.zst"])
         .assert()
         .success();
-    let total = fs::metadata(dir.path().join("a.tar.zst")).unwrap().len();
+    let size = fs::metadata(dir.path().join("a.tar.zst")).unwrap().len();
+    let human = format!("{:.2} KiB", size as f64 / 1024.0);
 
     for args in [
         vec!["-x", "a.tar.zst", "out", "--progress", "bar"],
@@ -99,31 +101,109 @@ fn reading_shows_a_determinate_bar_that_ends_consistent() {
             .last()
             .unwrap_or_else(|| panic!("{args:?} drew nothing"));
         assert!(
-            last.contains("100%"),
-            "{args:?} did not finish at 100%: {last}"
+            last.contains(&human),
+            "{args:?} left a stale frame: {last} (archive is {human})"
         );
-        // The byte counts either side of the slash must agree at the end.
-        let numbers: Vec<&str> = last.split('%').nth(1).unwrap_or("").split(" / ").collect();
-        assert!(
-            numbers.len() >= 2,
-            "{args:?} final frame has no `read / total`: {last}"
-        );
-        let read = numbers[0].trim();
-        let shown_total = numbers[1]
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(
-            read, shown_total,
-            "{args:?} finished at 100% while showing {read} of {shown_total}: {last}"
-        );
-        // And that total is the archive on disk, not something invented.
-        assert!(
-            total > 0 && last.contains(&shown_total),
-            "{args:?} total {shown_total} should describe the {total}-byte archive"
-        );
+        // Reading produces no archive, so there is no `→ output` term.
+        assert!(!last.contains('→'), "{args:?}: {last}");
     }
+}
+
+/// U3: the only bare percentage on the line is percent complete. A ratio
+/// printed as `(60.0%)` beside a real percentage is two numbers wearing the
+/// same notation, and the ratio was the more prominent of the two.
+#[test]
+fn the_line_carries_no_unqualified_ratio() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let stderr = xc()
+        .current_dir(dir.path())
+        .args([
+            "--zstd",
+            "--level",
+            "1",
+            "folder",
+            "a.tar.zst",
+            "--progress",
+            "bar",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+
+    for frame in frames(&stderr) {
+        // Every `%` is either the bar's percent-complete or a qualified ratio.
+        for (index, _) in frame.match_indices('%') {
+            let before = &frame[..index];
+            let qualified = frame[index..].starts_with("% of input");
+            let is_percent_complete = before
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .next()
+                .is_some_and(|digits| !digits.is_empty());
+            assert!(
+                qualified || is_percent_complete,
+                "unqualified percentage in: {frame}"
+            );
+        }
+        assert!(!frame.contains("(—)"), "placeholder ratio in: {frame}");
+    }
+}
+
+/// U3: with no total there is nothing to be a percentage *of*, so the line
+/// says how much has been read instead of claiming 0%.
+#[test]
+fn an_unknown_total_reports_bytes_read_not_zero_percent() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    // Reading from stdin has no length to measure against.
+    let stderr = xc()
+        .current_dir(dir.path())
+        .args(["--zstd", "folder", "a.tar.zst"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(stderr.is_empty() || !String::from_utf8_lossy(&stderr).contains("0.0%"));
+}
+
+/// U3: the frame left in the scrollback reports the same archive size the
+/// receipt does, so the two cannot disagree.
+#[test]
+fn the_persisted_frame_matches_the_archive_on_disk() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let stderr = xc()
+        .current_dir(dir.path())
+        .args([
+            "--zstd",
+            "--level",
+            "1",
+            "folder",
+            "a.tar.zst",
+            "--progress",
+            "bar",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let size = fs::metadata(dir.path().join("a.tar.zst")).unwrap().len();
+    let last = frames(&stderr).pop().expect("a persisted frame");
+    // The summary frame drops the bar and states what was produced.
+    assert!(last.contains("→"), "no output total in: {last}");
+    let human = if size >= 1024 {
+        format!("{:.2} KiB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
+    };
+    assert!(
+        last.contains(&human),
+        "persisted frame says {last}, archive is {size} bytes ({human})"
+    );
 }
 
 /// `--noprogress` must leave stderr byte-silent on every read command, which

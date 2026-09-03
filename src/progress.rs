@@ -135,6 +135,11 @@ struct CompressionState {
     /// *draw*, not the work of building what it draws, and `refresh` runs on
     /// every read chunk and every member — millions of times on a large tree.
     last_render: Option<Instant>,
+    /// Set by `Drop` for the one frame that persists in the scrollback. That
+    /// line is a summary rather than a progress sample, so it drops the
+    /// redundant `x / x` and spends the width on the totals the receipt also
+    /// reports.
+    finishing: bool,
 }
 
 impl Progress {
@@ -402,7 +407,30 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
     }
     state.last_render = Some(now);
 
-    let current = (!state.current.is_empty()).then(|| format!(" | {}", state.current));
+    let current =
+        (!state.current.is_empty()).then(|| format!("  {}", tail_of(&state.current, MEMBER_WIDTH)));
+    let produced = output_summary(state.uncompressed, state.compressed);
+
+    // U3: the frame left in the scrollback should match the receipt. At 100%
+    // the `x / x` is redundant with the bar, so the width goes to the totals.
+    if state.finishing {
+        if let Some((total, _)) = state.total {
+            bar.set_position(total);
+        }
+        // A completed bar is 24 columns saying "100%", which the totals need
+        // more than the reader does. The persisted line drops it.
+        bar.set_style(summary_style());
+        let entries = if state.entries > 0 {
+            format!("  {} files", state.entries)
+        } else {
+            String::new()
+        };
+        bar.set_message(format!(
+            "{}{produced}{entries}",
+            HumanBytes(state.uncompressed)
+        ));
+        return;
+    }
 
     if let Some((total_bytes, total_entries)) = state.total {
         let done = state.uncompressed.min(total_bytes);
@@ -421,8 +449,14 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
         } else {
             String::new()
         };
+        // Order is priority order: `{wide_msg}` truncates from the right, so
+        // what matters most is written first. Percent and ETA outlive
+        // everything (U5); the member name comes next because "which file is
+        // it on" is what a stalled-looking run is asking (U3); the counters and
+        // the running total go first, and the persisted summary frame carries
+        // the totals anyway.
         bar.set_message(format!(
-            "{} / {}{eta}{entries}{}",
+            "{} / {}{eta}{}{entries}{produced}",
             HumanBytes(done),
             HumanBytes(total_bytes),
             current.unwrap_or_default()
@@ -430,20 +464,62 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
         return;
     }
 
-    let ratio = if state.uncompressed == 0 {
-        "—".to_string()
-    } else {
-        format!(
-            "{:.1}%",
-            state.compressed as f64 * 100.0 / state.uncompressed as f64
-        )
-    };
+    // No total yet, so there is no percentage to show. Saying how much has
+    // been read is honest; a bare `0.0%` next to U1's real percent-complete is
+    // two different numbers wearing the same notation.
     bar.set_message(format!(
-        "{} input → {} archive ({ratio}){}",
+        "{} read{produced}{}",
         HumanBytes(state.uncompressed),
-        HumanBytes(state.compressed),
         current.unwrap_or_default()
     ));
+}
+
+/// How much has been written, and what fraction of the input that is.
+///
+/// U3: never a bare `(nn.n%)`. A percentage on this line means percent
+/// complete and nothing else, so the ratio carries its own units — a reader
+/// who sees `75% of input` cannot mistake it for progress.
+fn output_summary(read: u64, written: u64) -> String {
+    if written == 0 {
+        return String::new();
+    }
+    if read == 0 {
+        return format!("  → {}", HumanBytes(written));
+    }
+    format!(
+        "  → {} ({}% of input)",
+        HumanBytes(written),
+        (written.saturating_mul(100) / read.max(1)).min(999)
+    )
+}
+
+/// Budget for the member name on the progress line.
+///
+/// Small on purpose. `{wide_msg}` truncates from the *right*, so a generous
+/// budget here just hands indicatif a long string to cut the tail off — which
+/// is precisely the end U3 wants kept. Sized so the name still fits after the
+/// byte counts on an 80-column terminal, where the whole message budget is
+/// about 37 characters.
+///
+/// A budget computed from the real terminal width would be better on a wide
+/// one; that needs width-aware layout, which is U5's remaining work.
+const MEMBER_WIDTH: usize = 14;
+
+/// Keep the end of a path when it will not fit.
+///
+/// Truncating from the right, which is what the terminal would do, leaves the
+/// directory prefix and drops the file name — the half that identifies which
+/// file this is. This drops the prefix instead.
+fn tail_of(name: &str, budget: usize) -> String {
+    let count = name.chars().count();
+    if count <= budget {
+        return name.to_string();
+    }
+    let tail: String = name
+        .chars()
+        .skip(count.saturating_sub(budget.saturating_sub(1)))
+        .collect();
+    format!("…{tail}")
 }
 
 /// One sentence per step, for CI logs and screen readers: no redraws, no
@@ -514,11 +590,22 @@ fn plain_tick(state: &mut CompressionState) {
 /// draw is wasted work.
 const RENDER_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The line left in the scrollback: no bar, just what was done.
+fn summary_style() -> ProgressStyle {
+    ProgressStyle::with_template("{prefix:>12} {wide_msg} | {elapsed_precise}")
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+}
+
 fn determinate_style() -> ProgressStyle {
+    // A 12-column bar rather than 24. At 80 columns the wider one left a
+    // 24-character message budget, which `878.91 KiB / 878.91 KiB` fills on its
+    // own — so the member name U3 asks for could never appear. The bar is the
+    // first thing to shrink (U5); halving it is barely visible and buys back
+    // room for the two things beside it that carry information.
     let template = if colors_enabled() {
-        "{prefix:>12} [{bar:24.green/dim}] {percent:>3}% {wide_msg} | {elapsed_precise}"
+        "{prefix:>11} [{bar:12.green/dim}] {percent:>3}% {wide_msg} | {elapsed_precise}"
     } else {
-        "{prefix:>12} [{bar:24}] {percent:>3}% {wide_msg} | {elapsed_precise}"
+        "{prefix:>11} [{bar:12}] {percent:>3}% {wide_msg} | {elapsed_precise}"
     };
     ProgressStyle::with_template(template)
         .unwrap_or_else(|_| ProgressStyle::default_bar())
@@ -576,6 +663,7 @@ impl Drop for Progress {
         if self.bar.is_some() {
             if let Ok(mut state) = self.state.lock() {
                 state.last_render = None;
+                state.finishing = true;
             }
             self.refresh();
         }
@@ -839,6 +927,41 @@ mod tests {
         counter.cancel();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(counter.total().is_none());
+    }
+
+    /// U3: a bare percentage on this line means percent complete. The ratio
+    /// has to carry its own units so the two can never be confused.
+    #[test]
+    fn the_ratio_never_renders_as_a_bare_percentage() {
+        // Nothing written yet: no ratio at all, rather than `0.0%`.
+        assert_eq!(super::output_summary(1000, 0), "");
+        // Written but nothing read (raw stdin): a size, still no percentage.
+        assert_eq!(super::output_summary(0, 512), "  → 512 B");
+        // The ratio is always qualified.
+        assert_eq!(super::output_summary(1000, 750), "  → 750 B (75% of input)");
+        // Incompressible input does not produce a nonsense figure.
+        assert!(super::output_summary(1000, 1100).contains("110% of input"));
+        // A pathological ratio is clamped rather than printed in full.
+        assert!(super::output_summary(1, 1_000_000).contains("999% of input"));
+    }
+
+    /// U3: keep the file name, not the directory prefix, when it will not fit.
+    #[test]
+    fn long_member_names_keep_their_tail() {
+        assert_eq!(super::tail_of("short.txt", 14), "short.txt");
+        // Exactly at the budget is left alone.
+        assert_eq!(super::tail_of("0123456789abcd", 14), "0123456789abcd");
+        // Over it, the *end* survives behind an ellipsis.
+        let long = "a-very-long-directory/and-another/file-number-1.bin";
+        let cut = super::tail_of(long, 14);
+        assert_eq!(cut.chars().count(), 14);
+        assert!(cut.starts_with('…'), "{cut}");
+        assert!(long.ends_with(cut.trim_start_matches('…')), "{cut}");
+        // Multi-byte names are cut on character boundaries, not bytes.
+        let unicode = "文書/とても長い名前のファイル.txt";
+        let cut = super::tail_of(unicode, 8);
+        assert_eq!(cut.chars().count(), 8);
+        assert!(unicode.ends_with(cut.trim_start_matches('…')));
     }
 
     #[test]

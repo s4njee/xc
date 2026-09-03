@@ -314,7 +314,7 @@ the mode, so `--progress` did nothing at all on the read paths until the two
 constructors were merged onto one builder. That merge is U5's "one renderer",
 arriving because U2 could not work without it.
 
-### U3 — Numbers that mean what they look like they mean · P0 · S
+### U3 — Numbers that mean what they look like they mean · P0 · S · Done (2026-09-03)
 
 **As a** user reading the progress line
 **I want** `%` to mean percent complete
@@ -334,6 +334,42 @@ Acceptance:
 - The elapsed clock stays; `00:00:00` for sub-second jobs is replaced by the
   receipt, which already has the precise figure
 - The final frame stays in scrollback and matches the receipt's totals
+
+**Done (2026-09-03).** The line now reads
+
+```
+Compressing [############]  25% 17.38 MiB / 68.50 MiB  about 35 s left  …number-1.bin
+Compressing 68.50 MiB  → 10.03 MiB (14% of input)  2 files | 00:00:44
+```
+
+- ~~The ratio is never a bare `(nn.n%)`~~ done: `→ 10.03 MiB (14% of input)`,
+  and the `(—)` placeholder is gone with it. Pinned by a test that walks every
+  frame and requires each `%` to be either the bar's percent-complete or
+  followed by `of input`.
+- ~~While the total is unknown the line shows `763 MiB read`~~ done.
+- ~~The member name is truncated from the left so the file name survives~~
+  done — `…number-1.bin`, not `a-very-long-directory/…`. **This needed the bar
+  to shrink from 24 columns to 12 to be visible at all**: at 80 columns a
+  24-wide bar leaves a 24-character message budget, which
+  `878.91 KiB / 878.91 KiB` fills on its own. That is U5's "the bar shrinks
+  first" arriving because U3 could not be observed without it.
+- ~~The elapsed clock stays~~ unchanged; sub-second jobs still render
+  `00:00:00` there, and the receipt carries the precise figure (`50.0 ms`).
+- ~~The final frame stays in scrollback and matches the receipt's totals~~
+  done, and this took a change of shape rather than of wording. A completed bar
+  spends 24 columns saying "100%" and repeats `x / x`; the persisted frame now
+  drops the bar entirely and spends the width on the totals. A test asserts the
+  figure equals the archive on disk.
+
+**The member-name budget is a fixed 14 characters**, not computed from the
+terminal. `{wide_msg}` truncates from the right, so a generous budget just
+hands indicatif a long string whose tail — the part U3 wants — gets cut. Sizing
+it from the real width is width-aware layout, which stays with U5.
+
+*Also updated U2's test.* It asserted the final frame ended `100%  x / x`,
+which this story deliberately replaced. Rewritten to assert what it was there
+to protect: that the persisted figure is the whole archive rather than a
+throttled sample of it.
 
 ### U4 — Receipts with the numbers a human wants · P1 · S
 

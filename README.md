@@ -474,10 +474,18 @@ claim a precision an extrapolation does not have.
 commands stay quiet. `-q` implies `off`, and suppresses warnings too;
 `--noprogress` silences only the display.
 
-**The background count is not free on a tree of many small files.** Packing
-391,845 files costs about 5% more wall time with progress on than with
-`--noprogress`, because counting them is a second traversal. On trees of
-fewer, larger files it is unmeasurable. Use `--noprogress` where that matters.
+Reading an archive — `unpack`, `check`, `info` — needs no such counting: the
+total is the size of the file on disk, and the position is compressed bytes
+consumed before the decoder. `list` shows no bar on a terminal, because the
+names scrolling past are the progress, and `list --format json` never shows
+one.
+
+**The pack-side count is not free on a tree of many small files.** Packing
+391,845 files costs about 5% more with progress on than with `--noprogress`,
+because counting them is a second traversal of the tree. Reading the same
+archive back costs about 1%, since nothing has to be counted. On trees of
+fewer, larger files both are unmeasurable. Use `--noprogress` where it
+matters.
 
 ## PROFILES
 

@@ -140,32 +140,67 @@ struct CompressionState {
 impl Progress {
     /// An indeterminate stream display. Unlike a percentage bar it does not
     /// need to traverse every source before writing the first archive member.
+    /// The pack-side display. Verbose output goes through `bar.println`, so a
+    /// live bar and `-v` coexist here.
     pub fn compression(job: &Job) -> Self {
+        Self::build(job.progress, "Compressing", false)
+    }
+
+    /// The read-side display: `unpack`, `check`, `info`.
+    ///
+    /// A live bar is stepped down to `plain` under `--verbose` because several
+    /// extraction paths `eprintln!` straight to stderr — skip reasons, in-place
+    /// failures — and those would tear a redrawing bar. Making them print
+    /// through the renderer instead is U5's remaining work.
+    pub fn spinner(job: &Job) -> Self {
+        Self::build(job.progress, "Restoring", job.verbosity() > 0)
+    }
+
+    /// The read-side display for commands that inspect rather than restore:
+    /// `info` and `list`. They dispatch without building a `Job`, so they pass
+    /// the mode directly.
+    pub fn inspecting(mode: ProgressMode) -> Self {
+        Self::build(mode, "Reading", false)
+    }
+
+    /// For callers that carry flags rather than a `Job` (the 7z path).
+    pub fn spinner_flags(quiet: bool, verbose: u8) -> Self {
+        let mode = if quiet {
+            ProgressMode::Off
+        } else {
+            ProgressMode::Auto
+        };
+        Self::build(mode, "Restoring", verbose > 0)
+    }
+
+    /// One construction path for every mode — U5's "one renderer".
+    fn build(mode: ProgressMode, prefix: &str, verbose_tears_the_bar: bool) -> Self {
         let state = Arc::new(Mutex::new(CompressionState::default()));
-        let render = render_for(job.progress);
+        let mut render = render_for(mode);
+        if render == Render::Bar && verbose_tears_the_bar {
+            render = Render::Plain;
+        }
         if render == Render::Off {
             return Self {
                 bar: None,
                 state,
-                render: Render::Off,
+                render,
             };
         }
-        state.lock().expect("progress state poisoned").render = render;
+        {
+            let mut locked = state.lock().expect("progress state poisoned");
+            locked.render = render;
+            locked.started = Some(Instant::now());
+        }
         if render == Render::Plain {
             // Hidden rather than absent: every accounting path is gated on
             // `bar.is_some()`, so a hidden bar keeps the numbers flowing while
             // `refresh` prints sentences instead of drawing.
-            let progress = Self {
+            return Self {
                 bar: Some(ProgressBar::hidden()),
                 state,
-                render: Render::Plain,
+                render,
             };
-            progress
-                .state
-                .lock()
-                .expect("progress state poisoned")
-                .started = Some(Instant::now());
-            return progress;
         }
         let bar = ProgressBar::new_spinner();
         let template = if colors_enabled() {
@@ -177,7 +212,7 @@ impl Progress {
             ProgressStyle::with_template(template)
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
         );
-        bar.set_prefix("Compressing");
+        bar.set_prefix(prefix.to_string());
         // `--progress bar` means the bar, even into a pipe. indicatif's own
         // stderr target hides itself off a terminal — correct for `auto`, and
         // a silent no-op for someone who asked for the bar by name.
@@ -195,52 +230,10 @@ impl Progress {
         let progress = Self {
             bar: Some(bar),
             state,
-            render: Render::Bar,
+            render,
         };
         progress.refresh();
         progress
-    }
-
-    /// The restore-side spinner. U2 gives this path a real total; until then
-    /// it honours `--progress off` and otherwise behaves as before.
-    pub fn spinner(job: &Job) -> Self {
-        if job.progress == ProgressMode::Off {
-            return Self::disabled();
-        }
-        Self::spinner_flags(job.quiet, job.verbosity())
-    }
-
-    fn disabled() -> Self {
-        Self {
-            bar: None,
-            state: Arc::new(Mutex::new(CompressionState::default())),
-            render: Render::Off,
-        }
-    }
-
-    pub fn spinner_flags(quiet: bool, verbose: u8) -> Self {
-        // Extraction's existing verbose paths write directly to stderr. Keep
-        // its spinner disabled in that mode; compression uses `bar.println`
-        // and can safely keep the byte bar live under `--verbose`.
-        if !enabled(quiet) || verbose > 0 {
-            return Self::disabled();
-        }
-        let bar = ProgressBar::new_spinner();
-        let template = if colors_enabled() {
-            "{spinner:.green} {prefix:>12} {wide_msg} | {elapsed_precise}"
-        } else {
-            "{spinner} {prefix:>12} {wide_msg} | {elapsed_precise}"
-        };
-        let style = ProgressStyle::with_template(template)
-            .unwrap_or_else(|_| ProgressStyle::default_spinner());
-        bar.set_style(style);
-        bar.set_prefix("Restoring");
-        bar.enable_steady_tick(Duration::from_millis(80));
-        Self {
-            bar: Some(bar),
-            state: Arc::new(Mutex::new(CompressionState::default())),
-            render: Render::Bar,
-        }
     }
 
     pub fn inc(&self, n: u64) {
@@ -256,6 +249,28 @@ impl Progress {
             return;
         }
         set_current(&self.bar, &self.state, safe_message(&msg.to_string()));
+    }
+
+    /// Declare a total that is already known, making the bar determinate at
+    /// once.
+    ///
+    /// The read paths need no background walk: the total is the size of the
+    /// archive on disk, and the position is compressed bytes consumed before
+    /// the decoder. An entry total is not known up front, so entries render as
+    /// a plain count rather than a fraction.
+    pub fn set_total_bytes(&self, bytes: u64) {
+        if self.bar.is_none() || bytes == 0 {
+            return;
+        }
+        let mut state = self.state.lock().expect("progress state poisoned");
+        state.total = Some((bytes, 0));
+        state.started.get_or_insert_with(Instant::now);
+        if let Some(bar) = &self.bar {
+            bar.set_length(bytes);
+            if self.render == Render::Bar {
+                bar.set_style(determinate_style());
+            }
+        }
     }
 
     /// Attach a background count. The bar stays a spinner until it lands.
@@ -397,12 +412,19 @@ fn refresh(bar: &Option<ProgressBar>, state: &Arc<Mutex<CompressionState>>) {
             .and_then(|started| eta(started.elapsed(), done, total_bytes))
             .map(|text| format!("  {text}"))
             .unwrap_or_default();
+        let entries = if total_entries > 0 {
+            format!("  {} / {} files", state.entries, total_entries)
+        } else if state.entries > 0 {
+            // Reading an archive knows the byte total but not the member count
+            // until the end, so this is a tally rather than a fraction.
+            format!("  {} files", state.entries)
+        } else {
+            String::new()
+        };
         bar.set_message(format!(
-            "{} / {}{eta}  {} / {} files{}",
+            "{} / {}{eta}{entries}{}",
             HumanBytes(done),
             HumanBytes(total_bytes),
-            state.entries,
-            total_entries,
             current.unwrap_or_default()
         ));
         return;
@@ -547,6 +569,16 @@ fn humanize_eta(seconds: f64) -> String {
 
 impl Drop for Progress {
     fn drop(&mut self) {
+        // Compose one last frame, bypassing the throttle. Without this the
+        // persisted line is whatever was last drawn up to 50 ms before the end
+        // — which on a fast job is megabytes stale, and reads as a finished
+        // 100% bar beside a byte count that is plainly short of the total.
+        if self.bar.is_some() {
+            if let Ok(mut state) = self.state.lock() {
+                state.last_render = None;
+            }
+            self.refresh();
+        }
         // The job finished; a walk still running is pure cost from here on.
         if let Ok(state) = self.state.lock()
             && let Some(counter) = state.counter.as_ref()
@@ -673,10 +705,6 @@ fn term_is_dumb() -> bool {
         None => true,
         Some(term) => term.is_empty() || term == "dumb",
     }
-}
-
-fn enabled(quiet: bool) -> bool {
-    !quiet && io::stderr().is_terminal()
 }
 
 fn colors_enabled() -> bool {

@@ -145,10 +145,11 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
         container: job.container,
         codec: job.codec,
     });
-    let (format, opened) =
-        open::open(archive, hint).map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))?;
+    let progress = crate::progress::Progress::spinner(job);
+    let (format, opened) = open::open_measured(archive, hint, &progress)
+        .map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))?;
     let outcome = match opened {
-        Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job),
+        Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job, &progress),
         Opened::Raw(reader, _volume) => extract_raw(reader, archive, dest_dir, format, job),
         Opened::SevenZ(spool) => {
             super::sevenzip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
@@ -202,8 +203,9 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
         container: job.container,
         codec: job.codec,
     });
-    let (format, opened) =
-        open::open(archive, hint).map_err(|e| describe_read_failure(archive, ReadOp::Check, e))?;
+    let progress = crate::progress::Progress::spinner(job);
+    let (format, opened) = open::open_measured(archive, hint, &progress)
+        .map_err(|e| describe_read_failure(archive, ReadOp::Check, e))?;
     let outcome = match opened {
         Opened::Tar(reader, _volume) => test_tar(reader, job),
         Opened::Raw(mut reader, _volume) => {
@@ -240,7 +242,12 @@ fn chdir(job: &Job) -> Result<(), Error> {
 /// `--here` is the exception: it writes straight into the destination, where a
 /// late rejection cannot be undone, so it validates the whole archive first.
 /// That pass re-decodes the archive instead of spooling it.
-fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome, Error> {
+fn extract_tar<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    job: &Job,
+    progress: &crate::progress::Progress,
+) -> Result<Outcome, Error> {
     // The tar crate reads a member as three separate calls -- 512-byte header,
     // data, padding -- so an unbuffered reader turns every member into three
     // tiny reads. GNU tar reads the stream in large records and slices members
@@ -266,7 +273,6 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
     // fail rather than silently clobbering a destination path.
     archive.set_overwrite(false);
 
-    let progress = crate::progress::Progress::spinner(job);
     let mut skipped = 0u32;
     let mut directories = Vec::new();
     let mut pending_hardlinks = Vec::new();
@@ -332,7 +338,7 @@ fn extract_tar<R: Read>(reader: R, dest_dir: &Path, job: &Job) -> Result<Outcome
             };
         progress.log_entry(job, rel.display(), Some(display_size));
         progress.set_message(rel.display());
-        progress.inc(1);
+        progress.entry_done();
         let ty = entry.header().entry_type();
         if ty.is_hard_link() {
             // A11: hard-link targets may appear later in the archive, so the

@@ -255,7 +255,7 @@ U5 for what of it landed.
 - ~~Multi-source packs count all sources~~ done — the counter is handed the
   same `sources` slice the pack walks.
 
-### U2 — Determinate progress for unpack, check, and info · P1 · S
+### U2 — Determinate progress for unpack, check, and info · P1 · S · Done (2026-09-02)
 
 **As a** user restoring or verifying an archive
 **I want** the same percentage and ETA
@@ -278,6 +278,41 @@ Acceptance:
 - The 7z path, which already has phases, uses the same display
 
 Depends: U5.
+
+**Done (2026-09-02).** The premise held exactly: the total is free, so this
+cost **+1.2% CPU** on a 391,845-file restore where U1's background walk cost
++5.2%. `--noprogress` is 0%. That contrast is the story of the epic — a total
+you already have is nearly free to show; one you have to go and find is not.
+
+- ~~`unpack`, `check` and `info` show a determinate bar by compressed bytes
+  read; stdin shows a spinner~~ done. `open_measured` wraps the archive handle
+  before the decoder, so the percentage is honest for every codec, and stdin
+  has no length to wrap so it stays a spinner.
+- ~~Restored entries are a secondary counter~~ done. The read paths know the
+  byte total but not the member count until the end, so entries render as a
+  tally (`1,204 files`) rather than a fraction — a denominator would have to be
+  invented.
+- ~~`info`'s full-decode pass shows the bar; the table prints after it~~ done.
+- ~~`list` to a TTY shows no bar; `list --format json` never shows one~~ done,
+  both resolved to `off` before the renderer is built. **`list --format long`
+  showing a determinate bar is not implemented** — on a terminal the two rules
+  collide, and "the names are the progress" is the better one.
+- ~~Multi-volume archives report position across the set~~ done by
+  construction: a volume set is spooled to one temporary file before `open`
+  measures it, so the size is the whole set.
+- **The 7z and ZIP paths do not use this display.** Both take a spooled *path*
+  and reopen it themselves rather than consuming the reader `open` returns, so
+  there is no handle to wrap. They keep the old spinner.
+
+One defect found and fixed here that U1 shipped with: the bar's message is
+composed at 20 Hz, so the persisted final line was whatever had been drawn up
+to 50 ms earlier — a finished 100% bar beside a byte count plainly short of the
+total. `Drop` now forces one last frame past the throttle.
+
+`Progress::spinner` had also still been gated on `is_terminal()` rather than
+the mode, so `--progress` did nothing at all on the read paths until the two
+constructors were merged onto one builder. That merge is U5's "one renderer",
+arriving because U2 could not work without it.
 
 ### U3 — Numbers that mean what they look like they mean · P0 · S
 
@@ -382,6 +417,13 @@ this story is really about.
   off a terminal once `auto` began resolving to `plain`.
 - ~~Bar redraw is rate-limited so U1's counter cannot cost more than S6
   allowed~~ done — see U1 for the 27.7% → 5.2% this was worth.
+
+*Updated during U2.* The two constructors are now one `build`, so there really
+is a single renderer: `--progress` had been ignored entirely on the read paths,
+which were still gated on `is_terminal()`. The `-v` step-down from `bar` to
+`plain` is deliberate and narrow — several extraction paths `eprintln!`
+straight to stderr, and those would tear a redrawing bar. Routing them through
+the renderer is still the open item.
 
 ### U6 — Interrupts say what happened · P1 · S
 

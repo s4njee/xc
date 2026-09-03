@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::format::Format;
 use serde::Serialize;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize)]
@@ -77,11 +77,19 @@ impl InfoReport {
     }
 }
 
-pub fn run(path: &Path, hint: Option<Format>, json: bool) -> Result<Outcome, Error> {
+pub fn run(
+    path: &Path,
+    hint: Option<Format>,
+    json: bool,
+    progress: crate::cli::ProgressMode,
+) -> Result<Outcome, Error> {
     let compressed_size = (path != Path::new("-"))
         .then(|| std::fs::metadata(path).ok().map(|meta| meta.len()))
         .flatten();
-    let (format, opened) = open::open(path, hint)?;
+    // `info` decodes the whole archive to count members, so it is the command
+    // most likely to look like a hang. The table prints after the bar.
+    let bar = crate::progress::Progress::inspecting(progress);
+    let (format, opened) = open::open_measured(path, hint, &bar)?;
     let mut report = InfoReport::new(path, format, compressed_size);
     match opened {
         Opened::Tar(reader, _volume) => inspect_tar(reader, &mut report)?,
@@ -113,8 +121,18 @@ pub fn list_format(
     path: &Path,
     hint: Option<Format>,
     output_format: ListOutputFormat,
+    progress: crate::cli::ProgressMode,
 ) -> Result<Outcome, Error> {
-    let (format, opened) = open::open(path, hint)?;
+    // On a terminal the member names scrolling past *are* the progress, and
+    // `--format json` must never have anything on stderr competing with a
+    // machine reader. Both resolve to no display at all.
+    let progress = if output_format == ListOutputFormat::Json || io::stderr().is_terminal() {
+        crate::cli::ProgressMode::Off
+    } else {
+        progress
+    };
+    let bar = crate::progress::Progress::inspecting(progress);
+    let (format, opened) = open::open_measured(path, hint, &bar)?;
     let mut members = Vec::new();
     match opened {
         Opened::Tar(reader, _volume) => collect_tar(reader, &mut members)?,

@@ -65,6 +65,7 @@ fn run() -> Result<u8, Error> {
                         format::Format { container, codec }
                     }),
                     info.json,
+                    plan::resolve_progress(info.progress, info.noprogress, false)?,
                 )
                 .map(|_| 0);
             }
@@ -76,6 +77,7 @@ fn run() -> Result<u8, Error> {
                         format::Format { container, codec }
                     }),
                     list.format,
+                    plan::resolve_progress(list.progress, list.noprogress, false)?,
                 )
                 .map(|_| 0);
             }

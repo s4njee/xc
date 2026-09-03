@@ -16,13 +16,49 @@ pub enum Opened {
 }
 
 pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error> {
+    open_inner(path, hint, None)
+}
+
+/// As `open`, but the archive handle is wrapped so the bar can show how far
+/// through the file the decoder is.
+///
+/// U2: the total is free here, unlike on the pack side — it is the size of the
+/// archive on disk. Position is compressed bytes consumed *before* the
+/// decoder, which is what a reader on this handle measures and what makes the
+/// percentage honest for any codec.
+///
+/// A multi-volume set is spooled into one temporary file before this point, so
+/// the size is the whole set rather than the part currently being read.
+pub fn open_measured(
+    path: &Path,
+    hint: Option<Format>,
+    progress: &crate::progress::Progress,
+) -> Result<(Format, Opened), Error> {
+    open_inner(path, hint, Some(progress))
+}
+
+fn open_inner(
+    path: &Path,
+    hint: Option<Format>,
+    progress: Option<&crate::progress::Progress>,
+) -> Result<(Format, Opened), Error> {
     let volume_temp = super::volume::spool(path)?;
     let input_path = volume_temp.as_deref().unwrap_or(path);
     let mut reader: Box<dyn Read + Send> = if path == Path::new("-") {
+        // Nothing to measure against: stdin has no length. The spinner is the
+        // honest display here.
         Box::new(io::stdin())
     } else {
         let file = File::open(input_path).map_err(|e| Error::io_path(path, e))?;
-        Box::new(file)
+        match progress {
+            Some(progress) => {
+                if let Ok(meta) = file.metadata() {
+                    progress.set_total_bytes(meta.len());
+                }
+                Box::new(progress.reader(file))
+            }
+            None => Box::new(file),
+        }
     };
     let mut codec = Codec::None;
     let mut layers = 0u32;

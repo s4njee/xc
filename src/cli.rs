@@ -783,6 +783,14 @@ pub struct InfoCli {
     /// Emit the versioned machine-readable schema
     #[arg(long)]
     pub json: bool,
+
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
 }
 
 #[derive(Debug, Parser, Clone)]
@@ -798,6 +806,14 @@ pub struct ListCli {
     /// Explicit archive format for stdin or extensionless input
     #[arg(long, value_enum)]
     pub archive_format: Option<ArchiveFormat>,
+
+    /// Progress display: auto, bar, plain, or off
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub progress: Option<ProgressMode>,
+
+    /// Show no progress display; alias for --progress off
+    #[arg(long)]
+    pub noprogress: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

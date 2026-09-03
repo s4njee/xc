@@ -652,12 +652,26 @@ fn render_for(mode: ProgressMode) -> Render {
         ProgressMode::Bar => Render::Bar,
         ProgressMode::Plain => Render::Plain,
         ProgressMode::Auto => {
-            if io::stderr().is_terminal() {
+            if io::stderr().is_terminal() && !term_is_dumb() {
                 Render::Bar
             } else {
                 Render::Plain
             }
         }
+    }
+}
+
+/// A terminal that cannot be drawn on.
+///
+/// This has to be checked here, not left to indicatif: its draw target quietly
+/// becomes `hidden` on a dumb terminal, so `auto` would resolve to a bar and
+/// then render nothing at all. Choosing `plain` instead keeps the promise that
+/// `xc` is never silent by accident — which is the case this whole epic
+/// started from.
+fn term_is_dumb() -> bool {
+    match std::env::var_os("TERM") {
+        None => true,
+        Some(term) => term.is_empty() || term == "dumb",
     }
 }
 

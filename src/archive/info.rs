@@ -101,6 +101,15 @@ pub fn run(
         }
         Opened::Zip(spool) => inspect_zip(spool.as_deref().unwrap_or(path), &mut report)?,
         Opened::SevenZ(spool) => inspect_sevenz(spool.as_deref().unwrap_or(path), &mut report)?,
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => {
+            let source = spool.as_deref().unwrap_or(path);
+            let (total, files, dirs, logical) = super::rar::inspect(source)?;
+            report.members = total;
+            report.regular_files = files;
+            report.directories = dirs;
+            report.logical_size = logical;
+        }
     }
     if report.compressed_size.is_none() {
         report
@@ -153,6 +162,22 @@ pub fn list_format(
         }
         Opened::Zip(spool) => collect_zip(spool.as_deref().unwrap_or(path), &mut members)?,
         Opened::SevenZ(spool) => collect_sevenz(spool.as_deref().unwrap_or(path), &mut members)?,
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => {
+            for (name, size, is_dir) in super::rar::members(spool.as_deref().unwrap_or(path))? {
+                members.push(ListMember {
+                    name: name.display().to_string(),
+                    member_type: if is_dir { "directory" } else { "file" }.to_string(),
+                    logical_size: size,
+                    compressed_size: None,
+                    mode: None,
+                    owner_uid: None,
+                    owner_gid: None,
+                    mtime: None,
+                    link_target: None,
+                });
+            }
+        }
     }
     match output_format {
         ListOutputFormat::Names => {
@@ -225,6 +250,22 @@ pub fn member_names(path: &Path) -> Result<Vec<String>, Error> {
         }
         Opened::Zip(spool) => collect_zip(spool.as_deref().unwrap_or(path), &mut members)?,
         Opened::SevenZ(spool) => collect_sevenz(spool.as_deref().unwrap_or(path), &mut members)?,
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => {
+            for (name, size, is_dir) in super::rar::members(spool.as_deref().unwrap_or(path))? {
+                members.push(ListMember {
+                    name: name.display().to_string(),
+                    member_type: if is_dir { "directory" } else { "file" }.to_string(),
+                    logical_size: size,
+                    compressed_size: None,
+                    mode: None,
+                    owner_uid: None,
+                    owner_gid: None,
+                    mtime: None,
+                    link_target: None,
+                });
+            }
+        }
     }
     Ok(members.into_iter().map(|member| member.name).collect())
 }

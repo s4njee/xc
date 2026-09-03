@@ -30,6 +30,9 @@ pub enum Container {
     Raw,
     SevenZ,
     Zip,
+    /// Read-only. RAR compression is proprietary and cannot be implemented;
+    /// creating one is refused in `plan`.
+    Rar,
 }
 
 impl Container {
@@ -39,6 +42,7 @@ impl Container {
             Container::Raw => "none",
             Container::SevenZ => "7z",
             Container::Zip => "zip",
+            Container::Rar => "rar",
         }
     }
 }
@@ -66,11 +70,18 @@ impl Format {
             (Container::Raw, Codec::None) => "raw",
             (Container::SevenZ, _) => "7z",
             (Container::Zip, _) => "zip",
+            (Container::Rar, _) => "rar",
         }
     }
 
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        if name.ends_with(".rar") {
+            return Some(Self {
+                container: Container::Rar,
+                codec: Codec::None,
+            });
+        }
         if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
             return Some(Self {
                 container: Container::Tar,

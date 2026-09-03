@@ -157,6 +157,10 @@ pub fn extract(job: &Job) -> Result<Outcome, Error> {
         Opened::Zip(spool) => {
             super::zip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
         }
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => {
+            super::rar::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+        }
     };
     outcome.map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))
 }
@@ -187,6 +191,8 @@ pub fn list(job: &Job) -> Result<Outcome, Error> {
         }
         Opened::SevenZ(spool) => super::sevenzip::list(spool.as_deref().unwrap_or(archive), job),
         Opened::Zip(spool) => super::zip::list(spool.as_deref().unwrap_or(archive), job),
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => super::rar::list(spool.as_deref().unwrap_or(archive), job),
     };
     outcome.map_err(|e| describe_read_failure(archive, ReadOp::List, e))
 }
@@ -218,6 +224,8 @@ pub fn test_archive(job: &Job) -> Result<Outcome, Error> {
             super::sevenzip::test_archive(spool.as_deref().unwrap_or(archive), job)
         }
         Opened::Zip(spool) => super::zip::test_archive(spool.as_deref().unwrap_or(archive), job),
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => super::rar::test_archive(spool.as_deref().unwrap_or(archive), job),
     };
     outcome.map_err(|e| describe_read_failure(archive, ReadOp::Check, e))
 }

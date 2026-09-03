@@ -777,6 +777,34 @@ creation rejection. The README now carries the capability matrix; RAR and
 Brotli remain explicitly unsupported rather than being delegated to ambient
 tools.
 
+**RAR added 2026-09-02**, the candidate this story named first. Read-only:
+list, check, info and extract, with creation refused because the algorithm is
+proprietary and no implementation may exist. Verified against RARLAB's own
+`unrar 7.23` — identical listings and byte-identical extracted trees.
+
+Against this story's own acceptance:
+
+- ~~An explicit capability row~~ done; the README matrix now carries `rar`.
+- ~~Legally redistributable implementation, never delegated to an ambient
+  binary~~ done. The UnRAR C sources are vendored through `unrar-ng` and
+  compiled in; nothing shells out. They are redistributable but not open
+  source, so they sit behind a **default-on `rar` feature** — a packager who
+  cannot ship non-free code builds `--no-default-features` and still gets a
+  binary that *recognizes* a RAR and says it cannot read it. The licence's
+  clause 2 requires reproducing its text; THIRD-PARTY-LICENSES.md does.
+- ~~Unsupported features identify the feature and member~~ done for creation
+  and for a feature-less build. **One gap is documented rather than closed:**
+  `check` catches damaged headers and CRC mismatches, but a RAR truncated
+  before a header boundary is reported by `RARReadHeaderEx` as a clean end of
+  archive, so it lists as empty and passes. RARLAB's `unrar` distinguishes it;
+  the library API does not expose the difference. Pinned by
+  `rar_corruption_is_caught_but_truncation_is_not` so a crate version that
+  starts exposing it fails the test and gets fixed.
+
+Member bytes are pulled out with `read()` and written through xc's own
+`sanitize`/`TreeTarget` path rather than by UnRAR, so RAR restores get the same
+staged commit and the same refusal of escaping paths as tar — tested.
+
 ### A23 — Multi-volume archives · P2 · L
 
 **As a** user moving large archives across size-limited media  

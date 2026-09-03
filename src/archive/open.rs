@@ -13,6 +13,10 @@ pub enum Opened {
     Raw(Box<dyn Read + Send>, Option<TempPath>),
     SevenZ(Option<TempPath>),
     Zip(Option<TempPath>),
+    /// Read-only. Like 7z and ZIP this is opened by path rather than consumed
+    /// as a stream, so stdin is spooled first.
+    #[cfg(feature = "rar")]
+    Rar(Option<TempPath>),
 }
 
 pub fn open(path: &Path, hint: Option<Format>) -> Result<(Format, Opened), Error> {
@@ -116,25 +120,18 @@ fn open_inner(
                     Opened::Tar(Box::new(prefixed), volume_temp),
                 ));
             }
+            #[cfg(feature = "rar")]
             Magic::Rar => {
-                // Recognized on purpose. Saying "unrecognized archive format"
-                // about a file that is plainly a RAR sends the reader looking
-                // for a corrupt download; the truth is that `xc` cannot read
-                // this format, and the message should say which one it is and
-                // what does read it.
-                // The path is the only untrusted part, so it is sanitized on
-                // its own; `Error::corrupt` would otherwise escape this
-                // message's own newlines along with it.
-                let name = crate::error::safe_message(&path.display().to_string());
-                // Exit 4, matching the "unrecognized archive format" this
-                // replaces: it is the same class of answer — xc will not read
-                // this file — and callers already branch on that code.
-                return Err(Error::Corrupt(format!(
-                    "{name}: this is a RAR archive, which xc cannot read\n  \
-                     RAR decompression is proprietary, so xc has no reader for it\n  \
-                     try: `unar {name}`, or `7z x {name}`"
-                )));
+                return Ok((
+                    Format {
+                        container: Container::Rar,
+                        codec: Codec::None,
+                    },
+                    Opened::Rar(volume_temp.or(spool_seekable(path, prefixed)?)),
+                ));
             }
+            #[cfg(not(feature = "rar"))]
+            Magic::Rar => return Err(super::rar_unreadable(path)),
             Magic::Unknown => {
                 reader = Box::new(prefixed);
                 break;

@@ -1199,6 +1199,13 @@ pub(crate) fn resolve_format(
             CodecFlag::SevenZ => inf.container != Container::SevenZ,
             CodecFlag::Tar => inf.container != Container::Tar || inf.codec != Codec::None,
         };
+        // A `.rar` destination is not a codec mismatch to warn about and
+        // carry on from — nothing can write one. Saying "using zstd" and then
+        // refusing in the next breath is two contradictory messages for one
+        // problem.
+        if inf.container == Container::Rar {
+            return Err(crate::archive::rar_creation_refused());
+        }
         if mismatch {
             let name = dest_for_infer.unwrap().display();
             warnings.push(format!(
@@ -1254,6 +1261,9 @@ pub(crate) fn infer_container(
             Container::Zip => {
                 // dest looked like zip but a stream codec flag won
             }
+            // Read-only: a `.rar` destination is refused rather than inferred
+            // into some other container, so the error names the real problem.
+            Container::Rar => return Container::Rar,
             Container::Raw => {
                 if let Kind::Create { sources, .. } = kind {
                     if sources.len() == 1 && !sources[0].is_dir() {

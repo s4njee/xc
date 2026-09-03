@@ -519,16 +519,29 @@ reports which value won and why.
 | `zstd`, `gzip`, `bz2`, `xz` (raw single file) | yes | yes |
 | `7z`, `zip` | yes | yes |
 | `tar.lz4`, `lz4` | **no** | yes |
+| `rar` | **no** | yes (default-on `rar` feature) |
 
 lz4 is a read-only compatibility format; asking to create one is an error that
 names the alternatives.
 
-**RAR is recognized but not read.** RAR decompression is proprietary: the only
-implementations are RARLAB's own, under a licence that forbids using the
-sources to re-create the algorithm, and no RAR *compressor* may be written at
-all. Rather than call a plainly-RAR file "unrecognized", `xc` names the format
-and points at `unar` or `7z x`. Detection is by content, so an extensionless
-RAR is identified too.
+**RAR is read-only, and permanently so.** `xc` lists, checks, inspects and
+extracts RAR; it can never create one, because the compression algorithm is
+proprietary and no implementation may legally exist. Asking for a `.rar`
+destination is refused with that reason rather than a generic error.
+
+Reading uses RARLAB's UnRAR, vendored through `unrar-ng`. Those C sources are
+redistributable but **not** open source, so they sit behind a default-on `rar`
+feature: `cargo install --no-default-features` builds an `xc` with none of that
+code, which still recognizes a RAR and says it cannot read it. See
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md), which reproduces the clause
+the UnRAR licence requires.
+
+Members are written through `xc`'s own path handling rather than by UnRAR, so
+a RAR gets the same staged commit and the same refusal of escaping paths as a
+tar. One limitation is worth knowing: `xc check` verifies each member's CRC and
+catches damaged headers, but a RAR **truncated** before a header boundary reads
+as a clean end of archive — the library reports it that way — so it lists as
+empty and passes. `unrar t` detects that case.
 
 #### Multithreaded `tar.xz` costs compression, and the block size sets the price
 

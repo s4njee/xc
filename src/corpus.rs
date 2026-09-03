@@ -245,9 +245,14 @@ fn available_space(path: &Path) -> Option<u64> {
     }
     // SAFETY: statvfs returned success and initialized the structure.
     let values = unsafe { values.assume_init() };
-    // `f_bavail` is 32-bit on some platforms and 64-bit on others, so the
-    // widening is required on one and redundant on the next. `u64::from` is the
-    // same expression on both.
+    // `f_bavail` is 32-bit on macOS and 64-bit on Linux, so this widening is
+    // required on one and redundant on the other. There is no spelling that is
+    // clean on both: `as u64` is an unnecessary cast on Linux, and `u64::from`
+    // is a useless conversion there. S11 replaced the former with the latter
+    // and claimed it was portable — it was only ever checked on macOS, which is
+    // the same single-platform blind spot that story was written about. The
+    // allow says which platform it is for.
+    #[allow(clippy::useless_conversion)]
     Some(u64::from(values.f_bavail).saturating_mul(values.f_frsize))
 }
 

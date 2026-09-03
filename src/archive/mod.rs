@@ -13,12 +13,43 @@ mod attrs;
 mod extract;
 mod info;
 pub(crate) mod open;
+#[cfg(feature = "rar")]
+mod rar;
 pub(crate) mod sanitize;
 mod sevenz_pool;
 mod sevenzip;
 mod tar;
 mod volume;
 mod zip;
+
+/// What `xc` says about a RAR it will not read.
+///
+/// Reached when the `rar` feature is off — a packager who cannot ship the
+/// non-free unrar sources still gets a build that *recognizes* the format and
+/// says so, rather than calling a plainly-RAR file unrecognized.
+#[cfg(not(feature = "rar"))]
+pub(crate) fn rar_unreadable(path: &std::path::Path) -> Error {
+    // Only the path is untrusted, so only the path is sanitized; `Error::corrupt`
+    // would otherwise escape this message's own newlines along with it.
+    let name = crate::error::safe_message(&path.display().to_string());
+    // Exit 4, the same code the "unrecognized archive format" message it
+    // replaces uses, because callers already branch on that.
+    Error::Corrupt(format!(
+        "{name}: this is a RAR archive, which this build cannot read\n  \
+         built without the `rar` feature, which vendors RARLAB's unrar\n  \
+         try: `unar {name}`, or `7z x {name}`"
+    ))
+}
+
+/// Refusing to create a RAR is not conditional on being able to read one: the
+/// compression algorithm is proprietary and no implementation may exist, so
+/// this is the answer with or without the `rar` feature.
+pub(crate) fn rar_creation_refused() -> Error {
+    Error::usage(
+        "RAR archives cannot be created: the compression algorithm is proprietary\n  \
+         xc reads RAR but writes tar, tar.zst, tar.gz, tar.xz, tar.bz2, zip and 7z",
+    )
+}
 
 pub use extract::{extract, list, test_archive};
 pub use info::{list_format, member_names, run as info};
@@ -238,6 +269,7 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
                     "selected container requires a seekable output file, not stdout",
                 ));
             }
+            Container::Rar => return Err(rar_creation_refused()),
         }
     } else {
         if job.volume_size.is_some() {
@@ -272,6 +304,7 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
                 phased.then_some(&mut phases),
                 need_io.then_some(&mut io_summary),
             )?,
+            Container::Rar => return Err(rar_creation_refused()),
         }
     };
     if let Some(size) = job.volume_size

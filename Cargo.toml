@@ -41,6 +41,11 @@ unicode-normalization = "0.1.25"
 walkdir = "2.5.0"
 zstd = { version = "0.13.3", features = ["zstdmt"] }
 zip = { version = "6.0.0", default-features = false, features = ["deflate-flate2", "time"] }
+# Read-only RAR. Optional and default-on: it vendors RARLAB's unrar C sources,
+# which are redistributable but not open source, so a packager who cannot ship
+# non-free code can build with `--no-default-features`. Without it a RAR is
+# still *recognized* — it just reports that xc has no reader for it.
+unrar-ng = { version = "0.7.7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 xattr = "1.6.1"
@@ -50,6 +55,10 @@ xattr = "1.6.1"
 # entry scheduler that used to live here moved into `src/archive/sevenz_pool.rs`,
 # built on upstream's public `prepare_block` API, so sevenz-rust2 is unforked.
 lzma-rust2 = { path = "vendor/lzma-rust2" }
+
+[features]
+default = ["rar"]
+rar = ["dep:unrar-ng"]
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

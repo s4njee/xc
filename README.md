@@ -523,6 +523,13 @@ reports which value won and why.
 lz4 is a read-only compatibility format; asking to create one is an error that
 names the alternatives.
 
+**RAR is recognized but not read.** RAR decompression is proprietary: the only
+implementations are RARLAB's own, under a licence that forbids using the
+sources to re-create the algorithm, and no RAR *compressor* may be written at
+all. Rather than call a plainly-RAR file "unrecognized", `xc` names the format
+and points at `unar` or `7z x`. Detection is by content, so an extensionless
+RAR is identified too.
+
 #### Multithreaded `tar.xz` costs compression, and the block size sets the price
 
 `xz` parallelizes by cutting the stream into independent blocks. Each block

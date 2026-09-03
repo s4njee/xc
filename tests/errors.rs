@@ -191,3 +191,42 @@ fn diagnostics_from_archive_bytes_are_terminal_safe() {
         );
     }
 }
+
+/// RAR is recognized on purpose and read by nobody.
+///
+/// Saying "unrecognized archive format" about a file that is plainly a RAR
+/// sends the reader looking for a corrupt download. The exit code stays 4, the
+/// same as the message it replaces, because callers already branch on that.
+#[test]
+fn rar_is_named_rather_than_called_unrecognized() {
+    let dir = tempdir().unwrap();
+    // RAR 4 and RAR 5 share this prefix; RAR 5 appends 0x01 0x00.
+    fs::write(dir.path().join("v4.rar"), b"Rar!\x1a\x07\x00padding-here").unwrap();
+    fs::write(dir.path().join("v5.rar"), b"Rar!\x1a\x07\x01\x00padding").unwrap();
+    // Detection is by content, so the extension is irrelevant.
+    fs::write(dir.path().join("nameless"), b"Rar!\x1a\x07\x01\x00padding").unwrap();
+
+    for name in ["v4.rar", "v5.rar", "nameless"] {
+        for command in ["list", "check", "info"] {
+            let output = xc()
+                .current_dir(dir.path())
+                .args([command, name])
+                .assert()
+                .code(4)
+                .get_output()
+                .stderr
+                .clone();
+            let text = String::from_utf8_lossy(&output).to_string();
+            assert!(
+                text.contains("RAR archive"),
+                "{command} {name} should name the format: {text}"
+            );
+            assert!(
+                !text.contains("unrecognized"),
+                "{command} {name} still calls a known format unrecognized: {text}"
+            );
+            // The message points somewhere that can actually read it.
+            assert!(text.contains("unar") && text.contains("7z x"), "{text}");
+        }
+    }
+}

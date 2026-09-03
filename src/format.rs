@@ -183,6 +183,9 @@ pub const MAGIC_7Z: &[u8] = &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 pub const MAGIC_ZIP_LOCAL: &[u8] = b"PK\x03\x04";
 pub const MAGIC_ZIP_EMPTY: &[u8] = b"PK\x05\x06";
 pub const MAGIC_ZIP_SPANNED: &[u8] = b"PK\x07\x08";
+/// RAR 1.5 through 4.x. RAR 5 appends a further `0x01 0x00`, and both share
+/// this prefix, so one constant recognizes the family.
+pub const MAGIC_RAR: &[u8] = b"Rar!\x1a\x07";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Magic {
@@ -194,6 +197,10 @@ pub enum Magic {
     SevenZ,
     Zip,
     Tar,
+    /// Recognized, and deliberately not readable. Carried so the error can say
+    /// which format this is rather than calling it unrecognized — see
+    /// `Format::unsupported_reason`.
+    Rar,
     Unknown,
 }
 
@@ -210,6 +217,8 @@ pub fn detect(prefix: &[u8]) -> Magic {
         Magic::Lz4
     } else if prefix.starts_with(MAGIC_7Z) {
         Magic::SevenZ
+    } else if prefix.starts_with(MAGIC_RAR) {
+        Magic::Rar
     } else if prefix.starts_with(MAGIC_ZIP_LOCAL)
         || prefix.starts_with(MAGIC_ZIP_EMPTY)
         || prefix.starts_with(MAGIC_ZIP_SPANNED)

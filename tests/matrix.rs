@@ -271,6 +271,188 @@ fn zstd_level_19_is_the_last_level_before_ultra_and_reaches_the_encoder() {
     );
 }
 
+/// The full level matrix: zstd 1/11/19/22 and xz 1/3/5/9, each xz level with
+/// and without `-e`.
+///
+/// Every combination must round-trip byte-exactly, and the level must reach the
+/// encoder rather than being parsed and dropped — checked by comparing sizes
+/// rather than by reading `--explain`.
+///
+/// `--ultra` (zstd 20–22) and `-e` (xz extreme) live only on the classic
+/// surface, so the matrix uses it throughout. See
+/// `high_effort_flags_are_classic_surface_only`.
+#[test]
+fn level_matrix_round_trips_and_the_level_reaches_the_encoder() {
+    let dir = tempdir().unwrap();
+    compressible_tree(dir.path());
+    let original = fs::read(dir.path().join("folder/text.txt")).unwrap();
+
+    let mut zstd_sizes = Vec::new();
+    for level in ["1", "11", "19", "22"] {
+        let archive = format!("z{level}.tar.zst");
+        let mut args = vec!["--zstd", "--level", level];
+        if level == "22" {
+            args.push("--ultra");
+        }
+        zstd_sizes.push((level, pack_at(dir.path(), &archive, &args)));
+        xc().current_dir(dir.path())
+            .args(["-x", &archive, &format!("out-z{level}")])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(dir.path().join(format!("out-z{level}/folder/text.txt"))).unwrap(),
+            original,
+            "zstd -{level} round-trips"
+        );
+    }
+
+    let mut xz_sizes = Vec::new();
+    for level in ["1", "3", "5", "9"] {
+        for extreme in [false, true] {
+            let tag = if extreme {
+                format!("{level}e")
+            } else {
+                level.to_string()
+            };
+            let archive = format!("x{tag}.tar.xz");
+            let mut args = vec!["--xz", "--level", level];
+            if extreme {
+                args.push("-e");
+            }
+            xz_sizes.push((tag.clone(), pack_at(dir.path(), &archive, &args)));
+            xc().current_dir(dir.path())
+                .args(["-x", &archive, &format!("out-x{tag}")])
+                .assert()
+                .success();
+            assert_eq!(
+                fs::read(dir.path().join(format!("out-x{tag}/folder/text.txt"))).unwrap(),
+                original,
+                "xz -{tag} round-trips"
+            );
+        }
+    }
+
+    // Within a codec, a higher level produces a smaller archive -- but only
+    // where the levels are actually distinguishable on an input this size.
+    //
+    // zstd 19 and 22 are not. They land within a byte or two of each other on
+    // 550 KB, and which way round they fall moves with the fixture's mtimes,
+    // which differ on every run. Asserting an ordering there was reading noise:
+    // it passed about half the time. Level 22 does earn its keep on real input
+    // -- 825,108,916 -> 815,891,268 bytes, 1.1%, on the 1.1 GB `models` corpus
+    // in BENCHMARKSv2.md -- but proving that here would mean a fixture large
+    // enough to take minutes to compress.
+    for pair in zstd_sizes[..3].windows(2) {
+        let ((lo, lo_size), (hi, hi_size)) = (&pair[0], &pair[1]);
+        assert!(
+            hi_size < lo_size,
+            "zstd -{hi} ({hi_size}) should be smaller than -{lo} ({lo_size})"
+        );
+    }
+    let (nineteen, twentytwo) = (zstd_sizes[2].1, zstd_sizes[3].1);
+    let spread = nineteen.abs_diff(twentytwo);
+    assert!(
+        spread * 100 < nineteen,
+        "zstd -19 ({nineteen}) and -22 ({twentytwo}) should be within 1% at this \
+         input size; a real difference here means the fixture changed and the \
+         comparison above is worth revisiting"
+    );
+    let plain: Vec<_> = xz_sizes.iter().filter(|(t, _)| !t.ends_with('e')).collect();
+    for pair in plain.windows(2) {
+        let ((lo, lo_size), (hi, hi_size)) = (pair[0], pair[1]);
+        assert!(
+            hi_size <= lo_size,
+            "xz -{hi} ({hi_size}) should not be larger than -{lo} ({lo_size})"
+        );
+    }
+
+    // The top level is meaningfully better than the bottom, so the assertions
+    // above are not comparing a column of identical numbers.
+    assert!(
+        zstd_sizes[3].1 * 10 < zstd_sizes[0].1 * 7,
+        "zstd -22 should be well under -1: {zstd_sizes:?}"
+    );
+    assert!(
+        plain[3].1 * 10 < plain[0].1 * 7,
+        "xz -9 should be well under -1: {plain:?}"
+    );
+
+    // `-e` reaches the encoder: it changes the output at every level.
+    for level in ["1", "3", "5", "9"] {
+        let plain = xz_sizes.iter().find(|(t, _)| t == level).unwrap().1;
+        let extreme = xz_sizes
+            .iter()
+            .find(|(t, _)| t == &format!("{level}e"))
+            .unwrap()
+            .1;
+        assert_ne!(plain, extreme, "xz -{level}e should differ from -{level}");
+    }
+}
+
+/// `-e` is *not* uniformly smaller, and that is xz's behaviour rather than a
+/// bug in `xc` — the system `xz` binary reproduces it byte for byte on the same
+/// input. At preset 9 on data smaller than the dictionary, extreme mode is
+/// **larger** than plain: on this fixture 9e loses to 9, while 1e and 3e win
+/// enormously.
+///
+/// Pinned so nobody "fixes" it into a monotonicity assertion that is false.
+#[test]
+fn xz_extreme_is_not_uniformly_smaller() {
+    let dir = tempdir().unwrap();
+    compressible_tree(dir.path());
+
+    let nine = pack_at(dir.path(), "n9.tar.xz", &["--xz", "--level", "9"]);
+    let nine_e = pack_at(dir.path(), "n9e.tar.xz", &["--xz", "--level", "9", "-e"]);
+    let one = pack_at(dir.path(), "n1.tar.xz", &["--xz", "--level", "1"]);
+    let one_e = pack_at(dir.path(), "n1e.tar.xz", &["--xz", "--level", "1", "-e"]);
+
+    assert!(
+        one_e < one,
+        "at preset 1, extreme helps a great deal: {one_e} vs {one}"
+    );
+    assert!(
+        nine_e > nine,
+        "at preset 9 on an input this size, extreme costs bytes: {nine_e} vs {nine}. \
+         `xz -9e` does the same. If this ever fails, check the system tool before \
+         changing the assertion."
+    );
+}
+
+/// `--ultra` and `-e` exist only on the classic surface, so `xc pack` cannot
+/// reach zstd 20–22 or xz extreme at all.
+///
+/// Recorded rather than fixed: it is the same split S25 describes for
+/// `--threads`, and closing it is that story's job.
+#[test]
+fn high_effort_flags_are_classic_surface_only() {
+    let dir = tempdir().unwrap();
+    seed_folder(dir.path());
+
+    for flag in ["--ultra", "-e"] {
+        xc().current_dir(dir.path())
+            .args(["pack", "folder", "o.tar.zst", flag])
+            .assert()
+            .failure()
+            .stderr(contains("unexpected argument"));
+    }
+
+    // So the highest level `pack` can reach for zstd is 19: 22 needs a flag it
+    // does not have.
+    xc().current_dir(dir.path())
+        .args([
+            "pack",
+            "folder",
+            "o.tar.zst",
+            "--format",
+            "tar.zst",
+            "--level",
+            "22",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("--ultra"));
+}
+
 /// `--profile small` ships level 19, so the profile's own path has to encode
 /// and read back, not just resolve.
 #[test]

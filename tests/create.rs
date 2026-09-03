@@ -132,6 +132,61 @@ fn dest_directory_refused() {
         .stderr(contains("is a directory"));
 }
 
+/// A12 says archives are reproducible. `byte_identical_when_run_twice` below
+/// checks that at `-T1`, which is not the configuration anyone gets: `--threads`
+/// defaults to 0, and multithreaded zstd partitions the input into jobs, so it
+/// is the case where reproducibility could plausibly fail.
+///
+/// The input is many times zstd's job size so more than one worker takes part.
+/// The second assertion is what keeps this test honest — if the fixture ever
+/// shrinks below a job, the `-T0` and `-T1` archives become identical and this
+/// silently stops testing multithreading at all.
+#[test]
+fn byte_identical_at_the_default_thread_count() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+
+    // ~24 MB of compressible text, generated rather than stored.
+    const WORDS: [&str; 8] = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut text = String::with_capacity(24 << 20);
+    while text.len() < (24 << 20) {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        text.push_str(WORDS[(state >> 33) as usize % WORDS.len()]);
+        text.push(if state & 0x40 == 0 { ' ' } else { '\n' });
+    }
+    fs::write(folder.join("text.txt"), text).unwrap();
+
+    for archive in ["a.tar.zst", "b.tar.zst"] {
+        xc().current_dir(dir.path())
+            .args(["--zstd", "--level", "1", "folder", archive])
+            .assert()
+            .success();
+    }
+    let a = fs::read(dir.path().join("a.tar.zst")).unwrap();
+    let b = fs::read(dir.path().join("b.tar.zst")).unwrap();
+    assert_eq!(
+        a, b,
+        "two default-threaded packs of the same tree must agree"
+    );
+
+    xc().current_dir(dir.path())
+        .args(["--zstd", "--level", "1", "-T1", "folder", "single.tar.zst"])
+        .assert()
+        .success();
+    let single = fs::read(dir.path().join("single.tar.zst")).unwrap();
+    assert_ne!(
+        a, single,
+        "the -T0 and -T1 archives are identical, so this fixture no longer \
+         engages multithreading and the assertion above proves nothing"
+    );
+}
+
 #[test]
 fn byte_identical_when_run_twice() {
     let dir = tempdir().unwrap();

@@ -129,13 +129,46 @@ pub fn run(
 pub fn list_format(
     path: &Path,
     hint: Option<Format>,
-    output_format: ListOutputFormat,
+    format: Option<ListOutputFormat>,
+    long: bool,
+    tree: bool,
+    depth: Option<usize>,
     progress: crate::cli::ProgressMode,
 ) -> Result<Outcome, Error> {
+    // U13: display selectors. `--long`/`--tree` choose the human renderers;
+    // `--format` keeps the machine ones. Mixing a human renderer with an
+    // explicit `--format` is a usage error rather than a precedence rule.
+    if long && tree {
+        return Err(Error::usage(
+            "--long and --tree both select the display; pass one",
+        ));
+    }
+    if (long || tree) && format.is_some() {
+        return Err(Error::usage(
+            "--long and --tree select the display format; drop --format",
+        ));
+    }
+    // `--format long` is the old TSV under its old name: warn once, then
+    // behave byte-identically until the alias is removed.
+    if format == Some(ListOutputFormat::Long) {
+        eprintln!(
+            "xc: warning: --format long is deprecated and means tab-separated values; use --format tsv"
+        );
+    }
+    let output_format = match (long, tree, format) {
+        (true, false, _) => Display::Human,
+        (false, true, _) => Display::Tree,
+        (false, false, None) | (false, false, Some(ListOutputFormat::Names)) => Display::Names,
+        (false, false, Some(ListOutputFormat::Tsv))
+        | (false, false, Some(ListOutputFormat::Long)) => Display::Tsv,
+        (false, false, Some(ListOutputFormat::Json)) => Display::Json,
+        // Unreachable: long && tree and format-with-renderer error above.
+        _ => Display::Names,
+    };
     // On a terminal the member names scrolling past *are* the progress, and
     // `--format json` must never have anything on stderr competing with a
     // machine reader. Both resolve to no display at all.
-    let progress = if output_format == ListOutputFormat::Json || io::stderr().is_terminal() {
+    let progress = if output_format == Display::Json || io::stderr().is_terminal() {
         crate::cli::ProgressMode::Off
     } else {
         progress
@@ -179,14 +212,46 @@ pub fn list_format(
             }
         }
     }
+    // U13: on a terminal the listing ends with what it walked — counts and
+    // both sizes. Computed here because the JSON arm below moves `members`;
+    // printed after the listing, never on a pipe, so `xc list | wc -l` is
+    // unchanged.
+    let summary = if io::stderr().is_terminal() {
+        let logical: u64 = members.iter().map(|m| m.logical_size).sum();
+        let mut summary = format!(
+            "{} members, {} logical",
+            crate::stats::fmt_count(members.len() as u64),
+            crate::stats::fmt_bytes(logical),
+        );
+        if path != Path::new("-") {
+            if let Ok(meta) = std::fs::metadata(path) {
+                summary.push_str(&format!(
+                    ", {} in the archive",
+                    crate::stats::fmt_bytes(meta.len())
+                ));
+            }
+        }
+        Some(summary)
+    } else {
+        None
+    };
     match output_format {
-        ListOutputFormat::Names => {
+        Display::Names => {
             for member in &members {
                 writeln!(io::stdout(), "{}", member.name)?;
             }
         }
-        ListOutputFormat::Long => {
+        Display::Tsv => {
             for member in &members {
+                // U12: junk members are marked with a trailing `(junk)` on
+                // the name itself, so the column count the TSV readers
+                // (and U13's future `--format tsv`) rely on is unchanged.
+                let name = Path::new(&member.name);
+                let name = if crate::junk::is_junk(name) {
+                    format!("{} (junk)", member.name)
+                } else {
+                    member.name.clone()
+                };
                 writeln!(
                     io::stdout(),
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -208,11 +273,13 @@ pub fn list_format(
                         .mtime
                         .map_or_else(|| "-".to_string(), |n| n.to_string()),
                     member.link_target.as_deref().unwrap_or("-"),
-                    member.name
+                    name
                 )?;
             }
         }
-        ListOutputFormat::Json => {
+        Display::Human => write_human_list(&members)?,
+        Display::Tree => write_tree(&members, depth)?,
+        Display::Json => {
             let document = ListDocument {
                 schema_version: "xc.list.v1",
                 members,
@@ -223,7 +290,562 @@ pub fn list_format(
         }
     }
     let _ = format;
+    if let Some(summary) = summary {
+        eprintln!("{summary}");
+    }
     Ok(Outcome::Success)
+}
+
+/// What `list_format` actually draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Display {
+    Names,
+    Tsv,
+    Human,
+    Tree,
+    Json,
+}
+
+/// A listing a person can read (U13): modes, right-aligned sizes in the S8
+/// style, local time, and symlink targets. Control bytes in names are
+/// escaped — unlike the TSV form, which stays byte-identical.
+fn write_human_list(members: &[ListMember]) -> Result<(), Error> {
+    let width = members
+        .iter()
+        .map(|m| crate::stats::fmt_bytes(m.logical_size).len())
+        .max()
+        .unwrap_or(0);
+    let mut out = io::stdout().lock();
+    for m in members {
+        let mut name = crate::error::safe_message(&m.name);
+        if crate::junk::is_junk(Path::new(&m.name)) {
+            name.push_str(" (junk)");
+        }
+        if let Some(target) = &m.link_target {
+            name.push_str(" → ");
+            name.push_str(&crate::error::safe_message(target));
+        }
+        writeln!(
+            out,
+            "{}  {:>width$}  {}  {}",
+            human_mode(&m.member_type, m.mode),
+            crate::stats::fmt_bytes(m.logical_size),
+            m.mtime
+                .map_or_else(|| "????-??-?? ??:??".to_string(), local_time),
+            name,
+            width = width,
+        )?;
+    }
+    Ok(())
+}
+
+/// `-rw-r--r--`: the type letter plus the nine permission bits, with
+/// setuid/setgid/sticky honored. An unknown mode reads as no permissions
+/// rather than inventing any.
+fn human_mode(member_type: &str, mode: Option<u32>) -> String {
+    let ty = match member_type {
+        "directory" => 'd',
+        "symlink" => 'l',
+        _ => '-',
+    };
+    let bits = mode.unwrap_or(0);
+    let mut out = String::with_capacity(10);
+    out.push(ty);
+    out.push_str(&rwx(bits, 0o400, 0o200, 0o100, bits & 0o4000 != 0, 's'));
+    out.push_str(&rwx(bits, 0o040, 0o020, 0o010, bits & 0o2000 != 0, 's'));
+    out.push_str(&rwx(bits, 0o004, 0o002, 0o001, bits & 0o1000 != 0, 't'));
+    out
+}
+
+fn rwx(bits: u32, r: u32, w: u32, x: u32, special: bool, special_char: char) -> String {
+    let mut s = String::with_capacity(3);
+    s.push(if bits & r != 0 { 'r' } else { '-' });
+    s.push(if bits & w != 0 { 'w' } else { '-' });
+    match (bits & x != 0, special) {
+        (true, true) => s.push(special_char),
+        (true, false) => s.push('x'),
+        (false, true) => s.push(special_char.to_ascii_uppercase()),
+        (false, false) => s.push('-'),
+    }
+    s
+}
+
+/// Local time as `2026-09-02 19:22`. Falls back to UTC when the zone cannot
+/// be read rather than failing the listing.
+fn local_time(epoch: i64) -> String {
+    use time::{OffsetDateTime, UtcOffset};
+    let utc = match OffsetDateTime::from_unix_timestamp(epoch) {
+        Ok(utc) => utc,
+        Err(_) => return "????-??-?? ??:??".to_string(),
+    };
+    let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+    let local = utc.to_offset(offset);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+    )
+}
+
+/// One node of the `--tree` view. Intermediate directories are synthesized:
+/// archives often omit them, but the tree cannot show `a/b.txt` without `a/`.
+struct TreeNode {
+    name: String,
+    children: Vec<TreeNode>,
+    is_dir: bool,
+    /// Own logical size (files; zero for directories).
+    size: u64,
+    link_target: Option<String>,
+    junk: bool,
+}
+
+impl TreeNode {
+    fn new(name: String, full_path: &Path) -> Self {
+        Self {
+            name,
+            children: Vec::new(),
+            is_dir: false,
+            size: 0,
+            link_target: None,
+            junk: crate::junk::is_junk(full_path),
+        }
+    }
+
+    /// Recursive non-directory member count and their summed logical size:
+    /// the per-directory totals.
+    fn totals(&self) -> (u64, u64) {
+        let mut entries = 0u64;
+        let mut bytes = 0u64;
+        for child in &self.children {
+            if child.is_dir {
+                let (n, b) = child.totals();
+                entries += n;
+                bytes += b;
+            } else {
+                entries += 1;
+                bytes += child.size;
+            }
+        }
+        (entries, bytes)
+    }
+}
+
+fn write_tree(members: &[ListMember], depth: Option<usize>) -> Result<(), Error> {
+    let mut roots: Vec<TreeNode> = Vec::new();
+    for m in members {
+        let mut path = PathBuf::new();
+        let mut level = &mut roots;
+        // Walk (or grow) one node per component; the leaf carries the
+        // member itself.
+        let components: Vec<&str> = m.name.split('/').collect();
+        for (index, component) in components.iter().enumerate() {
+            path.push(component);
+            let last = index + 1 == components.len();
+            let node = tree_child(level, component, &path);
+            if last {
+                node.is_dir = m.member_type == "directory";
+                node.size = m.logical_size;
+                node.link_target.clone_from(&m.link_target);
+                node.junk = crate::junk::is_junk(Path::new(&m.name));
+            } else {
+                node.is_dir = true;
+            }
+            level = &mut node.children;
+        }
+    }
+    let mut out = io::stdout().lock();
+    render_tree_level(&roots, 1, depth.unwrap_or(usize::MAX), &mut out)?;
+    Ok(())
+}
+
+/// Find-or-grow one tree level's child. Split out so the immutable scan
+/// and the push do not overlap in one borrow.
+fn tree_child<'a>(level: &'a mut Vec<TreeNode>, name: &str, full_path: &Path) -> &'a mut TreeNode {
+    let position = level.iter().position(|n| n.name == name);
+    let index = match position {
+        Some(i) => i,
+        None => {
+            level.push(TreeNode::new(name.to_string(), full_path));
+            level.len() - 1
+        }
+    };
+    &mut level[index]
+}
+
+fn render_tree_level(
+    nodes: &[TreeNode],
+    level: usize,
+    max: usize,
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    for node in nodes {
+        let mut label = crate::error::safe_message(&node.name);
+        if let Some(target) = &node.link_target {
+            label.push_str(" → ");
+            label.push_str(&crate::error::safe_message(target));
+        }
+        if node.junk {
+            label.push_str(" (junk)");
+        }
+        if node.is_dir {
+            let (entries, bytes) = node.totals();
+            writeln!(
+                out,
+                "{}{}/ ({} {}, {})",
+                "  ".repeat(level - 1),
+                label,
+                crate::stats::fmt_count(entries),
+                if entries == 1 { "entry" } else { "entries" },
+                crate::stats::fmt_bytes(bytes),
+            )?;
+            if level < max {
+                render_tree_level(&node.children, level + 1, max, &mut *out)?;
+            }
+        } else {
+            writeln!(
+                out,
+                "{}{} ({})",
+                "  ".repeat(level - 1),
+                label,
+                crate::stats::fmt_bytes(node.size),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// One top-level entry: U13's `--depth 1` shape as data, shared by the
+/// dry-run block, the unpack preflight, and the JSON plan.
+#[derive(Debug, Clone)]
+pub struct TopEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub entries: u64,
+    pub bytes: u64,
+    pub junk: bool,
+}
+
+/// What `xc unpack --dry-run` (and the TTY preflight) reports before
+/// anything lands: inventory, junk, and conflicts under the current
+/// policy. Everything is selection-aware — the preview shows what this
+/// run would do, not the whole archive.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractPreview {
+    pub tops: Vec<TopEntry>,
+    pub junk_members: u64,
+    pub junk_kinds: u8,
+    pub conflicts: Vec<String>,
+    pub conflicts_hidden: usize,
+}
+
+impl ExtractPreview {
+    /// The real-run preflight shows the block only for multi-top archives
+    /// or when something conflicts; a clean single top needs no preview.
+    pub fn show_in_preflight(&self) -> bool {
+        self.tops.len() > 1 || !self.conflicts.is_empty() || self.conflicts_hidden > 0
+    }
+}
+
+/// One member as the preview sees it: the validated raw and normalized
+/// names (stripping reads the raw one, exactly like extraction), plus
+/// what conflicts and totals need.
+struct PreviewMember {
+    raw: PathBuf,
+    name: PathBuf,
+    size: u64,
+    dir: bool,
+    link: bool,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> {
+    let (_, opened) = open::open(archive, None)?;
+    let mut members = Vec::new();
+    match opened {
+        Opened::Tar(reader, _volume) => {
+            let reader = std::io::BufReader::with_capacity(1 << 20, reader);
+            let mut archive_reader = ::tar::Archive::new(reader);
+            for entry in archive_reader
+                .entries()
+                .map_err(|e| Error::corrupt(e.to_string()))?
+            {
+                let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+                let raw = path_from_bytes(&entry.path_bytes());
+                if sanitize::is_archive_root_name(&raw) {
+                    if !entry.header().entry_type().is_dir() {
+                        return Err(Error::unsafe_path(&raw, "empty path"));
+                    }
+                    continue;
+                }
+                // A10: resolve sparse wrappers to the logical member, as
+                // extraction does.
+                let (member_rel, display_size): (PathBuf, u64) =
+                    match super::extract::pax_sparse_member(&mut entry)? {
+                        Some(sparse) => (sparse.name.clone(), sparse.realsize),
+                        None => {
+                            let size = entry.size();
+                            (raw, size)
+                        }
+                    };
+                let name = sanitize::normalize_member(&member_rel)?;
+                let ty = entry.header().entry_type();
+                members.push(PreviewMember {
+                    raw: member_rel,
+                    name,
+                    size: display_size,
+                    dir: ty.is_dir(),
+                    link: ty.is_symlink() || ty.is_hard_link(),
+                    mtime: super::extract::tar_mtime(&entry),
+                });
+            }
+        }
+        Opened::Raw(..) => {}
+        Opened::Zip(spool) => {
+            let path = spool.as_deref().unwrap_or(archive);
+            let input = File::open(path).map_err(|e| Error::io_path(path, e))?;
+            let mut reader = ::zip::ZipArchive::new(input)
+                .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
+            for index in 0..reader.len() {
+                let entry = reader
+                    .by_index(index)
+                    .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
+                let stored = PathBuf::from(entry.name().replace('\\', "/"));
+                if sanitize::is_archive_root_name(&stored) {
+                    if !entry.is_dir() {
+                        return Err(Error::unsafe_path(&stored, "empty path"));
+                    }
+                    continue;
+                }
+                let name = sanitize::normalize_member(&stored)?;
+                members.push(PreviewMember {
+                    raw: stored,
+                    name,
+                    size: entry.size(),
+                    dir: entry.is_dir(),
+                    link: entry.is_symlink(),
+                    mtime: entry
+                        .last_modified()
+                        .and_then(|t| time::OffsetDateTime::try_from(t).ok())
+                        .map(std::time::SystemTime::from),
+                });
+            }
+        }
+        Opened::SevenZ(spool) => {
+            let path = spool.as_deref().unwrap_or(archive);
+            let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+                .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
+            for entry in &reader.archive().files {
+                if entry.is_anti_item {
+                    continue;
+                }
+                let stored = PathBuf::from(entry.name.replace('\\', "/"));
+                if sanitize::is_archive_root_name(&stored) {
+                    if !entry.is_directory {
+                        return Err(Error::unsafe_path(&stored, "empty path"));
+                    }
+                    continue;
+                }
+                let name = sanitize::normalize_member(&stored)?;
+                members.push(PreviewMember {
+                    raw: stored,
+                    name,
+                    size: entry.size,
+                    dir: entry.is_directory,
+                    link: false,
+                    mtime: entry
+                        .has_last_modified_date
+                        .then(|| std::time::SystemTime::from(entry.last_modified_date)),
+                });
+            }
+        }
+        #[cfg(feature = "rar")]
+        Opened::Rar(spool) => {
+            for (name, size, is_dir) in super::rar::members(spool.as_deref().unwrap_or(archive))? {
+                members.push(PreviewMember {
+                    raw: name.clone(),
+                    name,
+                    size,
+                    dir: is_dir,
+                    link: false,
+                    mtime: None,
+                });
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// What this unpack would do, computed without writing anything (U14).
+/// Names are validated like the read paths validate them, so an unsafe
+/// archive fails here exactly as it would fail there.
+pub(crate) fn preview_extract(job: &crate::plan::Job) -> Result<ExtractPreview, Error> {
+    use crate::plan::Kind;
+    let (archive, dest_dir) = match &job.kind {
+        Kind::Extract { archive, dest_dir } => (archive.clone(), dest_dir.clone()),
+        _ => {
+            return Err(Error::usage(
+                "internal error: preview called without extract job",
+            ));
+        }
+    };
+    if let Some(dir) = &job.directory {
+        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
+    }
+    let members = collect_preview_members(&archive)?;
+    let mut tops: std::collections::HashMap<String, TopEntry> = Default::default();
+    let mut order: Vec<String> = Vec::new();
+    let mut preview = ExtractPreview::default();
+    for m in &members {
+        if is_bookkeeping(&m.name) {
+            continue;
+        }
+        // Selection first: the preview shows what this run would do.
+        if job.selection.decision(&m.name) != crate::selection::Decision::Include {
+            continue;
+        }
+        // Junk fold (U12): what would ride along, and in what kinds.
+        let mask = crate::junk::kinds(&m.name);
+        if mask != 0 {
+            preview.junk_members += 1;
+            preview.junk_kinds |= mask;
+        }
+        // Tops fold: first-component groups with recursive file totals.
+        let top = m
+            .name
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        if let Some(top) = top {
+            let entry = tops.entry(top.clone()).or_insert_with(|| {
+                order.push(top.clone());
+                TopEntry {
+                    name: top.clone(),
+                    is_dir: false,
+                    entries: 0,
+                    bytes: 0,
+                    junk: crate::junk::is_junk(Path::new(&top)),
+                }
+            });
+            if m.name == Path::new(&top) {
+                entry.is_dir = m.dir;
+            } else {
+                entry.is_dir = true;
+            }
+            if !m.dir {
+                entry.entries += 1;
+                entry.bytes = entry.bytes.saturating_add(m.size);
+            }
+        }
+        // Conflict fold: the final path under the current policy, with
+        // the strip applied exactly as extraction applies it.
+        let rel = match super::smart::apply_strip(&m.raw, &m.name, job.strip_components) {
+            Ok(rel) => rel,
+            Err(e) => return Err(e),
+        };
+        let Some(rel) = rel else { continue };
+        let incoming = if m.dir {
+            super::extract::IncomingKind::Directory
+        } else if m.link {
+            super::extract::IncomingKind::Link
+        } else {
+            super::extract::IncomingKind::File
+        };
+        let final_path = dest_dir.join(&rel);
+        match super::extract::decide_conflict_policy(
+            &final_path,
+            incoming,
+            m.mtime,
+            job.conflict_policy,
+        ) {
+            Ok(super::extract::ConflictAction::Write) => {}
+            Ok(super::extract::ConflictAction::Skip { reason }) => {
+                push_conflict(&mut preview, format!("{}: {reason}", rel.display()));
+            }
+            Ok(super::extract::ConflictAction::Replace) => {
+                push_conflict(
+                    &mut preview,
+                    format!("{}: would replace (--keep-existing keeps)", rel.display()),
+                );
+            }
+            Err(e) => push_conflict(&mut preview, e.to_string()),
+        }
+    }
+    preview.tops = order
+        .into_iter()
+        .filter_map(|name| tops.remove(&name))
+        .collect();
+    Ok(preview)
+}
+
+/// At most ten conflict lines; the rest is a count, not a flood.
+fn push_conflict(preview: &mut ExtractPreview, line: String) {
+    if preview.conflicts.len() < 10 {
+        preview.conflicts.push(line);
+    } else {
+        preview.conflicts_hidden += 1;
+    }
+}
+
+fn is_bookkeeping(name: &Path) -> bool {
+    name == Path::new(crate::manifest::MEMBER_NAME)
+        || name == Path::new(crate::manifest::SIGNATURE_MEMBER_NAME)
+}
+
+/// Render the TTY block: tops in U13's `--depth 1` shape, the junk
+/// summary, and the conflicts under the current policy.
+pub(crate) fn render_preview_block(preview: &ExtractPreview, job: &crate::plan::Job) -> String {
+    let mut out = String::from("xc: top-level entries:\n");
+    for top in &preview.tops {
+        let mut label = crate::error::safe_message(&top.name);
+        if top.junk {
+            label.push_str(" (junk)");
+        }
+        if top.is_dir {
+            out.push_str(&format!(
+                "{}/ ({} {}, {})\n",
+                label,
+                crate::stats::fmt_count(top.entries),
+                if top.entries == 1 { "entry" } else { "entries" },
+                crate::stats::fmt_bytes(top.bytes),
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} ({})\n",
+                label,
+                crate::stats::fmt_bytes(top.bytes),
+            ));
+        }
+    }
+    if preview.junk_members > 0 {
+        out.push_str(&format!(
+            "xc: junk: {} OS-junk {} ({}) — --no-junk drops them\n",
+            crate::stats::fmt_count(preview.junk_members),
+            if preview.junk_members == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            crate::junk::JunkKind::labels(preview.junk_kinds).join(", "),
+        ));
+    } else {
+        out.push_str("xc: junk: no OS-junk members\n");
+    }
+    if !preview.conflicts.is_empty() || preview.conflicts_hidden > 0 {
+        out.push_str(&format!(
+            "xc: conflicts ({}):\n",
+            job.conflict_policy.as_str()
+        ));
+        for line in &preview.conflicts {
+            out.push_str(&format!("  {line}\n"));
+        }
+        if preview.conflicts_hidden > 0 {
+            out.push_str(&format!("  … and {} more\n", preview.conflicts_hidden));
+        }
+    }
+    out
 }
 
 /// Collect archive member names for higher-level catalog operations without
@@ -366,7 +988,9 @@ fn inspect_tar<R: Read>(reader: R, report: &mut InfoReport) -> Result<(), Error>
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let entry = item.map_err(|e| Error::corrupt(e.to_string()))?;
-        let name = normalize_tar_name(&entry)?;
+        let Some(name) = normalize_tar_name(&entry)? else {
+            continue;
+        };
         validator.accept(&entry, &root, Path::new(&name))?;
         report.members += 1;
         let ty = entry.header().entry_type();
@@ -412,7 +1036,11 @@ fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), 
         } else {
             ("special", None)
         };
-        let name = normalize_tar_name(&entry)?;
+        let name = match normalize_tar_name(&entry)? {
+            Some(name) => name,
+            // U8: the archive's own root is not a line in the listing.
+            None => continue,
+        };
         validator.accept(&entry, &root, Path::new(&name))?;
         members.push(ListMember {
             name,
@@ -442,6 +1070,12 @@ fn inspect_zip(path: &Path, report: &mut InfoReport) -> Result<(), Error> {
         let entry = reader
             .by_index(index)
             .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+        // U8: the archive's own root is bookkeeping, not a member.
+        // `validate_archive` above already refused a non-directory by
+        // this name, so anything root-like here is the root directory.
+        if sanitize::is_archive_root_name(Path::new(&entry.name().replace('\\', "/"))) {
+            continue;
+        }
         report.members += 1;
         report.encrypted |= entry.encrypted();
         if entry.is_dir() {
@@ -478,6 +1112,11 @@ fn collect_zip(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Error> 
         let mut entry = reader
             .by_index(index)
             .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+        // U8: the archive's own root is not a line in the listing (see
+        // `inspect_zip` for why root-like here means the root directory).
+        if sanitize::is_archive_root_name(Path::new(&entry.name().replace('\\', "/"))) {
+            continue;
+        }
         let path = sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/")))?;
         let is_dir = entry.is_dir();
         let is_link = entry.is_symlink();
@@ -527,6 +1166,12 @@ fn inspect_sevenz(path: &Path, report: &mut InfoReport) -> Result<(), Error> {
                 .push("7z anti-item omitted from totals".to_string());
             continue;
         }
+        // U8: the archive's own root is bookkeeping, not a member.
+        // `validate_archive` above already refused a non-directory by
+        // this name, so anything root-like here is the root directory.
+        if sanitize::is_archive_root_name(Path::new(&entry.name.replace('\\', "/"))) {
+            continue;
+        }
         report.members += 1;
         if entry.is_directory {
             report.directories += 1;
@@ -554,6 +1199,11 @@ fn collect_sevenz(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Erro
     super::sevenzip::validate_archive(&reader)?;
     for entry in &reader.archive().files {
         if entry.is_anti_item {
+            continue;
+        }
+        // U8: the archive's own root is not a line in the listing (see
+        // `inspect_sevenz` for why root-like here means the root directory).
+        if sanitize::is_archive_root_name(Path::new(&entry.name.replace('\\', "/"))) {
             continue;
         }
         members.push(ListMember {
@@ -584,9 +1234,14 @@ fn collect_sevenz(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Erro
     Ok(())
 }
 
-fn normalize_tar_name<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<String, Error> {
+fn normalize_tar_name<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<Option<String>, Error> {
     let raw = path_from_bytes(&entry.path_bytes());
-    Ok(sanitize::normalize_member(&raw)?.display().to_string())
+    // U8: the archive's own root is bookkeeping, not a member to report.
+    match sanitize::normalize_member_or_root(&raw)? {
+        sanitize::RootOrMember::Root if entry.header().entry_type().is_dir() => Ok(None),
+        sanitize::RootOrMember::Root => Err(Error::unsafe_path(&raw, "empty path")),
+        sanitize::RootOrMember::Member(rel) => Ok(Some(rel.display().to_string())),
+    }
 }
 
 fn entry_link_target<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<String, Error> {

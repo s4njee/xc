@@ -103,6 +103,7 @@ pub(crate) fn describe_read_failure(archive: &Path, op: ReadOp, error: Error) ->
     if detail.chars().count() > MAX_DETAIL {
         detail = detail.chars().take(MAX_DETAIL).collect::<String>() + "…";
     }
+    let quoted = crate::shell::quote(archive);
     let archive = archive.display();
     let cause = if truncated {
         "archive ends early"
@@ -115,14 +116,14 @@ pub(crate) fn describe_read_failure(archive: &Path, op: ReadOp, error: Error) ->
                 .to_string()
         }
         (true, _) => format!(
-            "  the archive is incomplete; if it is still being written, wait for that to finish\n  next: `xc check {archive}` reports how much of it reads back"
+            "  the archive is incomplete; if it is still being written, wait for that to finish\n  next: `xc check {quoted}` reports how much of it reads back"
         ),
         (false, ReadOp::Check) => {
             "  the bytes are wrong, not missing; this copy cannot be repaired -- fetch it again"
                 .to_string()
         }
         (false, _) => format!(
-            "  next: `xc check {archive}` reports how much of it reads back before the damage"
+            "  next: `xc check {quoted}` reports how much of it reads back before the damage"
         ),
     };
     rewrap(format!("{archive}: {cause} — {detail}\n{advice}"))
@@ -159,14 +160,14 @@ pub fn extract_measured(job: &Job, summary: &mut ReadSummary) -> Result<Outcome,
         Opened::Tar(reader, _volume) => extract_tar(reader, dest_dir, job, &progress, summary),
         Opened::Raw(reader, _volume) => extract_raw(reader, archive, dest_dir, format, job),
         Opened::SevenZ(spool) => {
-            super::sevenzip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+            super::sevenzip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir, summary)
         }
         Opened::Zip(spool) => {
-            super::zip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+            super::zip::extract(job, spool.as_deref().unwrap_or(archive), dest_dir, summary)
         }
         #[cfg(feature = "rar")]
         Opened::Rar(spool) => {
-            super::rar::extract(job, spool.as_deref().unwrap_or(archive), dest_dir)
+            super::rar::extract(job, spool.as_deref().unwrap_or(archive), dest_dir, summary)
         }
     };
     outcome.map_err(|e| describe_read_failure(archive, ReadOp::Unpack, e))
@@ -279,7 +280,9 @@ fn extract_tar<R: Read>(
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
 
     if job.in_place {
-        prevalidate_before_in_place(job, target.final_root())?;
+        if let Some(total) = prevalidate_before_in_place(job, target.final_root())? {
+            crate::interrupt::set_total(total as u64);
+        }
     }
 
     let mut validator = MemberValidator::new();
@@ -313,29 +316,51 @@ fn extract_tar<R: Read>(
             Some(sparse) => sparse.name.clone(),
             None => raw_path,
         };
-        let normalized = sanitize::normalize_member(&member_rel)?;
+        // U8: `tar -cf x.tar .` stores the sourced directory itself as a
+        // `./` member. A directory there is the destination root — its
+        // metadata may land on the destination directory under the existing
+        // policy, and nothing else happens. A file or link named `.` is
+        // still refused, exactly as before.
+        let entry_is_dir = entry.header().entry_type().is_dir();
+        let normalized = match sanitize::normalize_member_or_root(&member_rel)? {
+            sanitize::RootOrMember::Root if entry_is_dir => {
+                if job.strip_components == 0 {
+                    directories.push(DirectoryMetadata {
+                        path: target.final_root().to_path_buf(),
+                        metadata: tar_restore_metadata(&mut entry),
+                    });
+                }
+                continue;
+            }
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&member_rel, "empty path"));
+            }
+            sanitize::RootOrMember::Member(rel) => rel,
+        };
         validator.accept(&entry, target.final_root(), &normalized)?;
+        // U12: --no-junk pretends junk members are not in the archive. This
+        // runs after validation (so exact requests still resolve and count
+        // as skipped) but before selection.
+        if job.no_junk && crate::junk::is_junk(&normalized) {
+            skipped += 1;
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+            continue;
+        }
+        // The pre-strip name carries the ancestry (`__MACOSX/real.txt`),
+        // which the stripped one may not.
+        let junk_mask = crate::junk::kinds(&normalized);
         if job.selection.decision(&normalized) != Decision::Include {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
         }
         // A10: resolve sparse wrappers to the logical member name. Selection
-        // was evaluated against the normalized pre-strip name.
-        //
-        // With nothing stripped the name is already this function's own
-        // output, so re-normalizing only re-walks and re-allocates the same
-        // path. Stripping produces a genuinely different name and must be
-        // rechecked: dropping a leading component can expose a Windows drive
-        // prefix that was inert in the middle of a path.
-        let rel = if job.strip_components == 0 {
-            normalized
-        } else {
-            let Some(stripped) = sanitize::strip_components(&normalized, job.strip_components)
-            else {
-                io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
-                continue;
-            };
-            sanitize::normalize_member(&stripped)?
+        // was evaluated against the normalized pre-strip name. Stripping
+        // shares one helper with the preview so the plan can never promise
+        // what extraction will not do.
+        let Some(rel) = super::smart::apply_strip(&member_rel, &normalized, job.strip_components)?
+        else {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+            continue;
         };
         check_link_target(&entry, target.final_root(), &rel)?;
         let incoming = incoming_kind(entry.header().entry_type());
@@ -351,7 +376,11 @@ fn extract_tar<R: Read>(
             match target.prepare_member(&rel, incoming, tar_mtime(&entry), job.conflict_policy)? {
                 PreparedMember::Write(out) => out,
                 PreparedMember::Skip { reason } => {
-                    eprintln!("xc: {}: {reason}", rel.display());
+                    // U6: `-q` prints only the interrupt line. A skip that races
+                    // the signal must not add a second one.
+                    if !super::was_interrupted() {
+                        eprintln!("xc: {}: {reason}", rel.display());
+                    }
                     // Counted apart from `skipped` so the receipt can name the
                     // policy that caused it: everything reaching here lost a
                     // conflict to something already on disk.
@@ -367,6 +396,15 @@ fn extract_tar<R: Read>(
         progress.entry_done();
         summary.entries += 1;
         summary.logical_bytes += display_size;
+        // U12: the default restore keeps junk and says what it kept.
+        if junk_mask != 0 {
+            summary.junk_restored += 1;
+            summary.junk_kinds |= junk_mask;
+        }
+        // U6: a separate counter from the progress one, which stops being
+        // maintained when the display is off. An interrupt has to be
+        // answerable at any verbosity.
+        crate::interrupt::note_entry();
         let ty = entry.header().entry_type();
         if ty.is_hard_link() {
             // A11: hard-link targets may appear later in the archive, so the
@@ -393,6 +431,9 @@ fn extract_tar<R: Read>(
             match materialize_tar_entry(&mut entry, &out, pax_sparse.as_ref(), &mut copy_buf) {
                 Ok(written) => written,
                 Err(e) => {
+                    if super::was_interrupted() {
+                        return Err(Error::Interrupted);
+                    }
                     if job.in_place {
                         eprintln!("xc: {}: {e}", rel.display());
                         skipped += 1;
@@ -442,8 +483,10 @@ fn extract_tar<R: Read>(
     }
     // The member set is only complete now, so exact `--member` requests are
     // confirmed here — still before commit, so a missing member discards the
-    // staged tree rather than leaving a partial restore.
+    // staged tree rather than leaving a partial restore. The validated count
+    // is also the receipt's denominator for a selective restore (U11).
     job.selection.validate_exact_requests(validator.members())?;
+    summary.total = validator.members().len() as u64;
     if !job.in_place {
         target.commit()?;
     }
@@ -666,11 +709,11 @@ pub(crate) fn apply_directory_metadata(
 /// an in-band decimal map followed by the packed data. GNU tar's
 /// `--sparse-version 1.0` uses the same wrapper but puts the map in a
 /// `GNU.sparse.map` PAX record instead of inline.
-struct PaxSparseMember {
+pub(crate) struct PaxSparseMember {
     /// Real member path from `GNU.sparse.name` (or the stripped wrapper name).
-    name: PathBuf,
+    pub(crate) name: PathBuf,
     /// Logical (restored) file size.
-    realsize: u64,
+    pub(crate) realsize: u64,
     /// `Some` when the map comes from a `GNU.sparse.map` PAX record; `None`
     /// when the map is inline at the start of the member data.
     map_record: Option<String>,
@@ -681,7 +724,7 @@ struct PaxSparseMember {
 /// Returns an error for a member that looks like a sparse wrapper (wrapper
 /// name or any `GNU.sparse.*` record) but cannot be decoded, so an unsupported
 /// or corrupt sparse archive fails instead of restoring junk.
-fn pax_sparse_member<R: Read>(
+pub(crate) fn pax_sparse_member<R: Read>(
     entry: &mut ::tar::Entry<'_, R>,
 ) -> Result<Option<PaxSparseMember>, Error> {
     let raw_name = path_from_bytes(&entry.path_bytes());
@@ -924,9 +967,9 @@ impl MemberValidator {
 /// Reading from stdin is the one case that cannot be re-decoded. Rather than
 /// silently reintroducing a bounded spool, that combination is refused with a
 /// pointer at the staged restore, which has no such limit.
-fn prevalidate_before_in_place(job: &Job, root: &Path) -> Result<(), Error> {
+fn prevalidate_before_in_place(job: &Job, root: &Path) -> Result<Option<usize>, Error> {
     let Kind::Extract { archive, .. } = &job.kind else {
-        return Ok(());
+        return Ok(None);
     };
     if archive == Path::new("-") {
         return Err(Error::usage(
@@ -943,10 +986,10 @@ fn prevalidate_before_in_place(job: &Job, root: &Path) -> Result<(), Error> {
         Opened::Tar(reader, _volume) => {
             let members = validate_tar(reader, root)?;
             job.selection.validate_exact_requests(&members)?;
-            Ok(())
+            Ok(Some(members.len()))
         }
         // Non-tar containers do not reach `extract_tar`.
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -970,7 +1013,14 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
             Some(sparse) => sparse.name,
             None => raw_path,
         };
-        let rel = sanitize::normalize_member(&member_rel)?;
+        let rel = match sanitize::normalize_member_or_root(&member_rel)? {
+            // U8: the `./` root carries no member to validate.
+            sanitize::RootOrMember::Root if entry.header().entry_type().is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&member_rel, "empty path"));
+            }
+            sanitize::RootOrMember::Member(rel) => rel,
+        };
         validator.accept(&entry, root, &rel)?;
     }
     Ok(validator.into_members())
@@ -1001,7 +1051,14 @@ fn test_tar<R: Read>(reader: R, job: &Job, summary: &mut ReadSummary) -> Result<
             Some(sparse) => sparse.name.clone(),
             None => raw_path,
         };
-        let path = sanitize::normalize_member(&path)?;
+        let path = match sanitize::normalize_member_or_root(&path)? {
+            // U8: the archive's own root is not a line in the listing.
+            sanitize::RootOrMember::Root if entry.header().entry_type().is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&path, "empty path"));
+            }
+            sanitize::RootOrMember::Member(path) => path,
+        };
         validator.accept(&entry, &root, &path)?;
         // xc's own manifest and signature members are bookkeeping, not user
         // content: the receipt counts what the caller put in.
@@ -1391,14 +1448,20 @@ impl TreeTransaction {
         let mut journal = CommitJournal::default();
         set_transaction_committing(true);
         let result = self.commit_inner(&mut journal);
-        set_transaction_committing(false);
         if result.is_err() || super::was_interrupted() {
+            // The rollback stays inside the protected window. It is as much a
+            // transaction as the commit was: a Ctrl-C that tore it in half
+            // would leave exactly the half-restored tree both exist to
+            // prevent, and would leave it while the handler reported a clean
+            // one.
             self.rollback(&mut journal);
+            set_transaction_committing(false);
             if super::was_interrupted() {
                 return Err(Error::Interrupted);
             }
             return result;
         }
+        set_transaction_committing(false);
         self._guard.commit();
         Ok(())
     }
@@ -1989,7 +2052,7 @@ fn incoming_kind(entry_type: ::tar::EntryType) -> IncomingKind {
     }
 }
 
-fn tar_mtime<R: Read>(entry: &::tar::Entry<'_, R>) -> Option<SystemTime> {
+pub(crate) fn tar_mtime<R: Read>(entry: &::tar::Entry<'_, R>) -> Option<SystemTime> {
     entry.header().mtime().ok().and_then(|seconds| {
         SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
     })
@@ -2128,7 +2191,14 @@ fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
             Some(sparse) => sparse.name.clone(),
             None => raw_path,
         };
-        let path = sanitize::normalize_member(&path)?;
+        let path = match sanitize::normalize_member_or_root(&path)? {
+            // U8: the archive's own root is not a line in the listing.
+            sanitize::RootOrMember::Root if entry.header().entry_type().is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&path, "empty path"));
+            }
+            sanitize::RootOrMember::Member(path) => path,
+        };
         validator.accept(&entry, &root, &path)?;
         if job.selection.decision(&path) != Decision::Include {
             io::copy(&mut entry, &mut io::sink())

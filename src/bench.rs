@@ -128,6 +128,7 @@ fn prepare_source(job: &Job) -> Result<(), Error> {
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
     let mut buf = vec![0u8; job.buf_size];
@@ -1022,6 +1023,7 @@ fn hash_paths(
             exclude,
             exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
     let mut hasher = Sha256::new();
@@ -1480,9 +1482,11 @@ pub fn run(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error> 
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
-    let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
+    let summary = crate::source::summarize_walked(&walked);
+    let (input_bytes, entry_counts) = (summary.logical_bytes, summary.counts);
     let workload_shape = crate::corpus::analyze_shape(&walked)?;
     let mut corpus_metadata = generated_corpus.unwrap_or_else(|| {
         crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)
@@ -2862,9 +2866,11 @@ fn run_sweep(mut bench: BenchCli, normalized: Vec<OsString>) -> Result<u8, Error
             exclude: &bench.exclude,
             exclude_from: &bench.exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
-    let (input_bytes, entry_counts) = crate::source::summarize_walked(&walked);
+    let summary = crate::source::summarize_walked(&walked);
+    let (input_bytes, entry_counts) = (summary.logical_bytes, summary.counts);
     let workload_shape = crate::corpus::analyze_shape(&walked)?;
     let mut corpus_metadata = generated_corpus.unwrap_or_else(|| {
         crate::corpus::CorpusMetadata::external(&sources_for_size, input_bytes, entry_counts.files)

@@ -19,7 +19,7 @@ printf 'port=8080\n' >"$root/project/config.yml"
   "$XC_BIN" check project.tar.zst --json >/dev/null
   rm -rf project
   "$XC_BIN" unpack project.tar.zst
-  test -f project/project/README.txt
+  test -f project/README.txt
   "$XC_BIN" -x --member project/config.yml project.tar.zst selected
   test -f selected/project/config.yml
 )

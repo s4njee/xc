@@ -40,7 +40,16 @@ pub(crate) fn members(archive: &Path) -> Result<Vec<(PathBuf, u64, bool)>, Error
     for entry in opened {
         let entry = entry.map_err(|e| rar_error(archive, e))?;
         let stored = PathBuf::from(entry.filename.to_string_lossy().replace('\\', "/"));
-        let name = sanitize::normalize_member(&stored)?;
+        // U8: a `./` directory is the archive's own root — no member to
+        // record. Anything else by that name is still refused.
+        let is_dir = entry.is_directory();
+        let name = match sanitize::normalize_member_or_root(&stored)? {
+            sanitize::RootOrMember::Root if is_dir => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&stored, "empty path"));
+            }
+            sanitize::RootOrMember::Member(name) => name,
+        };
         out.push((name, entry.unpacked_size, entry.is_directory()));
     }
     Ok(out)
@@ -111,7 +120,12 @@ pub fn inspect(archive: &Path) -> Result<(u64, u64, u64, u64), Error> {
     Ok((total, files, dirs, logical))
 }
 
-pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Error> {
+pub fn extract(
+    job: &Job,
+    archive: &Path,
+    dest_dir: &Path,
+    summary: &mut super::ReadSummary,
+) -> Result<Outcome, Error> {
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
     // A3: the whole member list is checked before the first byte is written,
     // so a hostile name late in the archive cannot leave a half-restored tree.
@@ -128,18 +142,30 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
     while let Some(header) = opened.read_header().map_err(|e| rar_error(archive, e))? {
         let entry = header.entry();
         let stored = PathBuf::from(entry.filename.to_string_lossy().replace('\\', "/"));
-        let normalized = sanitize::normalize_member(&stored)?;
         let is_dir = entry.is_directory();
+        // U8: the archive's own root is nothing to restore (RAR carries no
+        // portable directory metadata worth applying to the destination).
+        let normalized = match sanitize::normalize_member_or_root(&stored)? {
+            sanitize::RootOrMember::Root if is_dir => {
+                opened = header.skip().map_err(|e| rar_error(archive, e))?;
+                continue;
+            }
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&stored, "empty path"));
+            }
+            sanitize::RootOrMember::Member(normalized) => normalized,
+        };
         let size = entry.unpacked_size;
 
+        // U12: --no-junk pretends junk members are not in the archive (see
+        // the tar path for the ordering rationale).
+        if job.no_junk && crate::junk::is_junk(&normalized) {
+            skipped += 1;
+            opened = header.skip().map_err(|e| rar_error(archive, e))?;
+            continue;
+        }
         let selected = job.selection.decision(&normalized) == Decision::Include;
-        let rel = if job.strip_components == 0 {
-            Some(normalized.clone())
-        } else {
-            sanitize::strip_components(&normalized, job.strip_components)
-                .map(|stripped| sanitize::normalize_member(&stripped))
-                .transpose()?
-        };
+        let rel = super::smart::apply_strip(&stored, &normalized, job.strip_components)?;
         let Some(rel) = rel.filter(|_| selected) else {
             opened = header.skip().map_err(|e| rar_error(archive, e))?;
             continue;
@@ -159,6 +185,12 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
                 continue;
             }
         };
+        // U12: the default restore keeps junk and says what it kept.
+        let junk_mask = crate::junk::kinds(&normalized);
+        if junk_mask != 0 {
+            summary.junk_restored += 1;
+            summary.junk_kinds |= junk_mask;
+        }
 
         progress.log_entry(job, rel.display(), Some(size));
         progress.set_message(rel.display());

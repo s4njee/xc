@@ -31,7 +31,7 @@ pub fn create(
     sources: &[PathBuf],
     dest: &Path,
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     let phased = phases.is_some();
     let walk_start = phased.then(Instant::now);
@@ -44,11 +44,11 @@ pub fn create(
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: job.allow_partial,
+            junk: !job.include_junk,
         },
     )?;
     if let Some(slot) = io_summary {
-        let (logical, counts) = source::summarize_walked(&walked);
-        *slot = Some((logical, counts));
+        *slot = Some(source::summarize_walked(&walked));
     }
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
     progress.set_phase("Compressing");
@@ -181,9 +181,15 @@ struct ExtractOpts<'a> {
     selection: &'a Selection,
     password: Option<Password>,
     buf_size: usize,
+    no_junk: bool,
 }
 
-pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Error> {
+pub fn extract(
+    job: &Job,
+    archive: &Path,
+    dest_dir: &Path,
+    summary: &mut super::ReadSummary,
+) -> Result<Outcome, Error> {
     let password = job.password()?.map(|secret| Password::new(secret.as_str()));
     extract_into(
         archive,
@@ -201,7 +207,9 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
             selection: &job.selection,
             password,
             buf_size: job.buf_size,
+            no_junk: job.no_junk,
         },
+        summary,
     )
 }
 
@@ -217,7 +225,16 @@ pub fn list(archive: &Path, job: &Job) -> Result<Outcome, Error> {
         if entry.is_anti_item {
             continue;
         }
-        let path = sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/")))?;
+        let path = match sanitize::normalize_member_or_root(Path::new(
+            &entry.name().replace('\\', "/"),
+        ))? {
+            // U8: the archive's own root is not a line in the listing.
+            sanitize::RootOrMember::Root if entry.is_directory() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(entry.name(), "empty path"));
+            }
+            sanitize::RootOrMember::Member(path) => path,
+        };
         if job.selection.decision(&path) != Decision::Include {
             continue;
         }
@@ -249,7 +266,10 @@ pub fn test_archive(archive: &Path, job: &Job) -> Result<Outcome, Error> {
             selection: &job.selection,
             password,
             buf_size: job.buf_size,
+            // Verification reads everything; junk is only dropped on write.
+            no_junk: false,
         },
+        &mut super::ReadSummary::default(),
     )
 }
 
@@ -265,15 +285,27 @@ fn verify_manifest(archive: &Path, password: Option<Password>, job: &Job) -> Res
         if entry.is_anti_item {
             return Ok(true);
         }
-        let path = match sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/"))) {
-            Ok(path) => path,
-            Err(error) => {
-                *failure.borrow_mut() = Some(error);
-                return Err(sevenz_rust2::Error::Other(
-                    "manifest path validation failed".into(),
-                ));
-            }
-        };
+        let path =
+            match sanitize::normalize_member_or_root(Path::new(&entry.name().replace('\\', "/"))) {
+                // U8: the archive's own root is bookkeeping, not content.
+                Ok(sanitize::RootOrMember::Root) if entry.is_directory() => {
+                    let _ = io::copy(data, &mut io::sink());
+                    return Ok(true);
+                }
+                Ok(sanitize::RootOrMember::Root) => {
+                    *failure.borrow_mut() = Some(Error::unsafe_path(entry.name(), "empty path"));
+                    return Err(sevenz_rust2::Error::Other(
+                        "manifest path validation failed".into(),
+                    ));
+                }
+                Ok(sanitize::RootOrMember::Member(path)) => path,
+                Err(error) => {
+                    *failure.borrow_mut() = Some(error);
+                    return Err(sevenz_rust2::Error::Other(
+                        "manifest path validation failed".into(),
+                    ));
+                }
+            };
         let result = if path == Path::new(crate::manifest::MEMBER_NAME) {
             crate::manifest::read_member(data).map(|bytes| {
                 *manifest_bytes.borrow_mut() = Some(bytes);
@@ -325,7 +357,12 @@ fn verify_manifest(archive: &Path, password: Option<Password>, job: &Job) -> Res
     Ok(())
 }
 
-fn extract_into(archive: &Path, dest_dir: &Path, opts: ExtractOpts<'_>) -> Result<Outcome, Error> {
+fn extract_into(
+    archive: &Path,
+    dest_dir: &Path,
+    opts: ExtractOpts<'_>,
+    summary: &mut super::ReadSummary,
+) -> Result<Outcome, Error> {
     let mut target = opts
         .write
         .then(|| TreeTarget::new(dest_dir, opts.in_place))
@@ -353,6 +390,7 @@ fn extract_into(archive: &Path, dest_dir: &Path, opts: ExtractOpts<'_>) -> Resul
             &progress,
             &mut directories.borrow_mut(),
             &mut copy_buf.borrow_mut(),
+            &mut *summary,
         ) {
             Ok(true) => *skipped.borrow_mut() += 1,
             Ok(false) => {}
@@ -393,21 +431,54 @@ fn handle_entry(
     progress: &crate::progress::Progress,
     directories: &mut Vec<DirectoryMetadata>,
     buf: &mut [u8],
+    summary: &mut super::ReadSummary,
 ) -> Result<bool, Error> {
     if entry.is_anti_item {
         return Ok(false);
     }
     let stored = PathBuf::from(entry.name().replace('\\', "/"));
-    let normalized = sanitize::normalize_member(&stored)?;
+    // U8: the archive's own root restores destination metadata when
+    // writing, and is nothing to decode when verifying.
+    let normalized = match sanitize::normalize_member_or_root(&stored)? {
+        sanitize::RootOrMember::Root if entry.is_directory() => {
+            if opts.write {
+                directories.push(DirectoryMetadata {
+                    path: target
+                        .as_ref()
+                        .expect("target when writing")
+                        .final_root()
+                        .to_path_buf(),
+                    metadata: RestoreMetadata {
+                        mode: None,
+                        modified: entry
+                            .has_last_modified_date
+                            .then(|| SystemTime::from(entry.last_modified_date())),
+                        ..RestoreMetadata::default()
+                    },
+                });
+            }
+            io::copy(data, &mut io::sink())?;
+            return Ok(false);
+        }
+        sanitize::RootOrMember::Root => {
+            return Err(Error::unsafe_path(&stored, "empty path"));
+        }
+        sanitize::RootOrMember::Member(normalized) => normalized,
+    };
+    // U12: --no-junk pretends junk members are not in the archive (see
+    // the tar path for the ordering rationale).
+    if opts.no_junk && crate::junk::is_junk(&normalized) {
+        io::copy(data, &mut io::sink())?;
+        return Ok(true);
+    }
     if opts.selection.decision(&normalized) != Decision::Include {
         io::copy(data, &mut io::sink())?;
         return Ok(false);
     }
-    let Some(stripped) = sanitize::strip_components(&normalized, opts.strip_components) else {
+    let Some(rel) = super::smart::apply_strip(&stored, &normalized, opts.strip_components)? else {
         io::copy(data, &mut io::sink())?;
         return Ok(false);
     };
-    let rel = sanitize::normalize_member(&stripped)?;
     if !opts.quiet && opts.verbose > 0 {
         if opts.verbose >= 2 {
             eprintln!("{}\t{}", entry.size, rel.display());
@@ -444,6 +515,13 @@ fn handle_entry(
             return Ok(true);
         }
     };
+    // U12: the default restore keeps junk and says what it kept. The
+    // pre-strip name carries the ancestry.
+    let junk_mask = crate::junk::kinds(&normalized);
+    if junk_mask != 0 {
+        summary.junk_restored += 1;
+        summary.junk_kinds |= junk_mask;
+    }
     if entry.is_directory() {
         fs::create_dir_all(&out).map_err(|e| Error::io_path(&out, e))?;
         directories.push(DirectoryMetadata {
@@ -473,7 +551,15 @@ pub(crate) fn validate_archive<R: Read + Seek>(
             continue;
         }
         let stored = PathBuf::from(entry.name().replace('\\', "/"));
-        let normalized = sanitize::normalize_member(&stored)?;
+        // U8: a `./` directory is the archive's own root — no member to
+        // validate. Anything else by that name is still refused.
+        let normalized = match sanitize::normalize_member_or_root(&stored)? {
+            sanitize::RootOrMember::Root if entry.is_directory() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&stored, "empty path"));
+            }
+            sanitize::RootOrMember::Member(normalized) => normalized,
+        };
         plan.add(&normalized)?;
         members.insert(normalized);
     }
@@ -1048,7 +1134,9 @@ mod tests {
                 selection: &Selection::from_cli(&[], &[], &[], false, &[], &[]).unwrap(),
                 password: None,
                 buf_size: 1 << 20,
+                no_junk: false,
             },
+            &mut crate::archive::ReadSummary::default(),
         )
         .unwrap_err();
         match err {

@@ -26,7 +26,7 @@ pub fn create(
     sources: &[PathBuf],
     dest: &Path,
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     let phased = phases.is_some();
     let walk_start = phased.then(Instant::now);
@@ -39,6 +39,7 @@ pub fn create(
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: job.allow_partial,
+            junk: !job.include_junk,
         },
     )?;
     if let Some(slot) = io_summary {
@@ -315,7 +316,12 @@ fn outcome_for(skipped: u32) -> Outcome {
     }
 }
 
-pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Error> {
+pub fn extract(
+    job: &Job,
+    archive: &Path,
+    dest_dir: &Path,
+    summary: &mut super::ReadSummary,
+) -> Result<Outcome, Error> {
     let password = job.password()?;
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
     let members = validate_archive(
@@ -337,16 +343,39 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
         let mut entry = zip_entry(&mut reader, index, password.as_ref().map(|p| p.as_bytes()))
             .map_err(|e| zip_error(archive, e))?;
         let stored = PathBuf::from(entry.name().replace('\\', "/"));
-        let normalized = sanitize::normalize_member(&stored)?;
+        // U8: the archive's own root restores destination metadata, not a
+        // member. See the tar path for the file-named-`.` refusal.
+        let is_dir = entry.is_dir();
+        let normalized = match sanitize::normalize_member_or_root(&stored)? {
+            sanitize::RootOrMember::Root if is_dir => {
+                directories.push(DirectoryMetadata {
+                    path: target.final_root().to_path_buf(),
+                    metadata: zip_restore_metadata(entry.unix_mode(), entry.last_modified()),
+                });
+                io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
+                continue;
+            }
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&stored, "empty path"));
+            }
+            sanitize::RootOrMember::Member(normalized) => normalized,
+        };
+        // U12: --no-junk pretends junk members are not in the archive (see
+        // the tar path for the ordering rationale).
+        if job.no_junk && crate::junk::is_junk(&normalized) {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
+            skipped += 1;
+            continue;
+        }
         if job.selection.decision(&normalized) != Decision::Include {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
             continue;
         }
-        let Some(stripped) = sanitize::strip_components(&normalized, job.strip_components) else {
+        let Some(rel) = super::smart::apply_strip(&stored, &normalized, job.strip_components)?
+        else {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
             continue;
         };
-        let rel = sanitize::normalize_member(&stripped)?;
         if job.verbosity() > 0 {
             if job.verbosity() >= 2 {
                 eprintln!("{}\t{}", entry.size(), rel.display());
@@ -390,6 +419,13 @@ pub fn extract(job: &Job, archive: &Path, dest_dir: &Path) -> Result<Outcome, Er
                     continue;
                 }
             };
+        // U12: the default restore keeps junk and says what it kept. The
+        // pre-strip name carries the ancestry.
+        let junk_mask = crate::junk::kinds(&normalized);
+        if junk_mask != 0 {
+            summary.junk_restored += 1;
+            summary.junk_kinds |= junk_mask;
+        }
         if entry.is_dir() {
             fs::create_dir_all(&out).map_err(|e| Error::io_path(&out, e))?;
             directories.push(DirectoryMetadata {
@@ -467,7 +503,16 @@ pub fn list(archive: &Path, job: &Job) -> Result<Outcome, Error> {
     for index in 0..reader.len() {
         let entry = zip_entry(&mut reader, index, password.as_ref().map(|p| p.as_bytes()))
             .map_err(|e| zip_error(archive, e))?;
-        let path = sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/")))?;
+        let path = match sanitize::normalize_member_or_root(Path::new(
+            &entry.name().replace('\\', "/"),
+        ))? {
+            // U8: the archive's own root is not a line in the listing.
+            sanitize::RootOrMember::Root if entry.is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(Path::new(entry.name()), "empty path"));
+            }
+            sanitize::RootOrMember::Member(path) => path,
+        };
         if job.selection.decision(&path) != Decision::Include {
             continue;
         }
@@ -496,7 +541,16 @@ pub fn test_archive(archive: &Path, job: &Job) -> Result<Outcome, Error> {
     for index in 0..reader.len() {
         let mut entry = zip_entry(&mut reader, index, password.as_ref().map(|p| p.as_bytes()))
             .map_err(|e| zip_error(archive, e))?;
-        let path = sanitize::normalize_member(Path::new(&entry.name().replace('\\', "/")))?;
+        let path = match sanitize::normalize_member_or_root(Path::new(
+            &entry.name().replace('\\', "/"),
+        ))? {
+            // U8: the archive's own root is bookkeeping, not content.
+            sanitize::RootOrMember::Root if entry.is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(Path::new(entry.name()), "empty path"));
+            }
+            sanitize::RootOrMember::Member(path) => path,
+        };
         if path == Path::new(crate::manifest::MEMBER_NAME) {
             manifest_bytes = Some(crate::manifest::read_member(&mut entry)?);
         } else if path == Path::new(crate::manifest::SIGNATURE_MEMBER_NAME) {
@@ -546,7 +600,15 @@ pub(crate) fn validate_archive(
         let mut entry =
             zip_entry(&mut reader, index, password).map_err(|e| zip_error(archive, e))?;
         let stored = PathBuf::from(entry.name().replace('\\', "/"));
-        let rel = sanitize::normalize_member(&stored)?;
+        // U8: a `./` directory is the archive's own root — no member to
+        // validate. Anything else by that name is still refused.
+        let rel = match sanitize::normalize_member_or_root(&stored)? {
+            sanitize::RootOrMember::Root if entry.is_dir() => continue,
+            sanitize::RootOrMember::Root => {
+                return Err(Error::unsafe_path(&stored, "empty path"));
+            }
+            sanitize::RootOrMember::Member(rel) => rel,
+        };
         plan.add(&rel)?;
         members.insert(rel.clone());
         if entry.is_symlink() {

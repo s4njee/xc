@@ -7,7 +7,7 @@
 [meta]
 title = "xc — safe archive jobs"
 summary = "Pack, inspect, check, and safely unpack archives without choosing a codec first."
-safe_defaults = "unpack restores beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk."
+safe_defaults = "unpack restores a lone top-level folder as itself, else beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk."
 advanced = "Codec switches, compression levels, thread counts, metadata policy, and compatibility formats remain available when a job has a specific interoperability requirement."
 ssh = "xc --format tar.zst project - | ssh host 'xc -x --format tar.zst - /restore'"
 
@@ -39,7 +39,7 @@ completion_word = "check"
 name = "unpack"
 label = "Restore safely"
 command = "xc unpack project.tar.zst"
-description = "Restore into an isolated sibling directory with staging and keep-existing conflicts."
+description = "Restore the single top-level folder as itself, else into an isolated sibling directory, with staging and keep-existing conflicts. Add --only PATH to restore selected members."
 completion = "Restore safely"
 completion_word = "unpack"
 
@@ -47,9 +47,17 @@ completion_word = "unpack"
 name = "member"
 label = "Restore one file"
 command = "xc -x --member project/config.yml project.tar.zst ./restore"
-description = "Restore one exact member after the complete archive has been validated."
+description = "Restore one exact member after the complete archive has been validated. The job-surface spelling is xc unpack project.tar.zst --only project/config.yml."
 completion = "Restore one selected member"
 completion_word = "-x"
+
+[[job]]
+name = "cat"
+label = "Read one file"
+command = "xc cat project.tar.zst project/config.yml"
+description = "Print one file member to stdout; diagnostics stay on stderr."
+completion = "Read one file member"
+completion_word = "cat"
 
 [[option]]
 flag = "--profile fast|balanced|small|portable"
@@ -64,8 +72,48 @@ flag = "--here"
 description = "Opt into restoring into the current directory instead of an isolated sibling."
 
 [[option]]
-flag = "--overwrite"
-description = "Replace eligible extracted files and links; never removes a non-empty directory."
+flag = "--overwrite --overwrite-if-newer --fail-on-conflict --keep-existing"
+description = "Choose the extraction conflict policy on xc unpack; keep-existing is the default and never removes a non-empty directory."
+
+[[option]]
+flag = "--strip-components N"
+description = "Strip N leading path components when restoring with xc unpack; refused alongside the smart single-top-folder destination."
+
+[[option]]
+flag = "--preserve GROUP --no-preserve GROUP --strict-metadata"
+description = "Restore (or skip) metadata groups on xc unpack: mode, times, ownership, xattrs, acls, security, or all; --strict-metadata fails when a group cannot be restored."
+
+[[option]]
+flag = "--only PATH"
+description = "Restore only the named members on xc unpack: exact names, or include globs when the value contains *?[{."
+
+[[option]]
+flag = "-C DIR"
+description = "Chdir before resolving pack sources on xc pack; a relative destination resolves inside DIR, as on the classic surface."
+
+[[option]]
+flag = "--exclude-from FILE"
+description = "Read pack exclude globs from a file, one per line."
+
+[[option]]
+flag = "--files-from FILE --null --verbatim-files-from"
+description = "Read pack sources from a file (repeatable, - for stdin); --null reads NUL-delimited records, --verbatim-files-from keeps leading dashes literal."
+
+[[option]]
+flag = "--remove"
+description = "Delete pack sources after a successful create; requires --force off a TTY, and never removes . or ..."
+
+[[option]]
+flag = "--stats"
+description = "Show wall, user, and sys CPU time on stderr after a pack."
+
+[[option]]
+flag = "--include-junk"
+description = "Keep OS junk (.DS_Store, ._* sidecars, __MACOSX/, Thumbs.db, desktop.ini, .Spotlight-V100, .Trashes) when packing; excluded by default, never filtered by backup."
+
+[[option]]
+flag = "--no-junk"
+description = "Drop OS junk members when restoring instead of keeping them; the count is reported as skipped."
 
 [[option]]
 flag = "--in-place"

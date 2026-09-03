@@ -16,7 +16,7 @@ fn seed(root: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
-fn pack_infers_single_source_and_unpack_isolates_beside_archive() {
+fn pack_infers_single_source_and_unpack_restores_it_as_itself() {
     let dir = tempdir().unwrap();
     seed(dir.path(), "photos");
 
@@ -31,10 +31,13 @@ fn pack_infers_single_source_and_unpack_isolates_beside_archive() {
         .args(["unpack", "photos.tar.zst"])
         .assert()
         .success();
+    // U9: the archive's one top-level folder comes back as itself, not
+    // nested under an isolated directory of the same name.
     assert_eq!(
-        fs::read(dir.path().join("photos/photos/hello.txt")).unwrap(),
+        fs::read(dir.path().join("photos/hello.txt")).unwrap(),
         b"hello\n"
     );
+    assert!(!dir.path().join("photos/photos").exists());
 }
 
 #[test]
@@ -258,7 +261,7 @@ fn common_pack_mistakes_explain_the_safe_next_command() {
         .args(["pack", "missing", "--output", "missing.tar.zst"])
         .assert()
         .failure()
-        .stderr(contains("source path 'missing' not found"))
-        .stderr(contains("xc pack SOURCE --output missing.tar.zst"));
+        .stderr(contains("source path missing not found"))
+        .stderr(contains("xc pack missing --output missing.tar.zst"));
     assert!(!dir.path().join("missing.tar.zst").exists());
 }

@@ -19,7 +19,8 @@ help, or regression-test change.
 1. Pack `photos/` without choosing an archive name.
 2. See the members of the generated archive.
 3. Check the archive without writing files.
-4. Restore it without reusing the existing `photos/` directory.
+4. Move `photos/` aside, then restore the archive; the result must be
+   `photos/` again, not `photos/photos/`.
 5. Restore only `photos/config.yml` to a stated directory.
 
 The intended commands are `xc pack photos/`, `xc list photos.tar.zst`,

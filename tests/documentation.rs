@@ -18,9 +18,11 @@ fn documented_smoke_examples_run_against_current_binary() {
 
 #[test]
 fn docs_name_only_commands_that_exist_today() {
+    // U17: the top-level page is the five-job page; the full flag page lives
+    // at `help --all`.
     let help = Command::cargo_bin("xc")
         .unwrap()
-        .arg("--help")
+        .args(["help", "--all"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&help.stdout);

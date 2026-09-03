@@ -66,6 +66,7 @@ pub fn count_in_background(
     dereference: bool,
     exclude: &[String],
     exclude_from: &[PathBuf],
+    junk: bool,
 ) -> Arc<Counter> {
     let counter = Arc::new(Counter::default());
     let handle = Arc::clone(&counter);
@@ -83,6 +84,9 @@ pub fn count_in_background(
             // Counting must not abort on an unreadable path; the real walk
             // decides what a partial tree means.
             allow_partial: true,
+            // Same options as the real walk, junk filter included, so the
+            // promoted total agrees with what gets written (U1/U12).
+            junk,
         };
         let walked = crate::source::walk_stream(&sources, &options, |entry| {
             if handle.is_cancelled() {
@@ -232,6 +236,10 @@ impl Progress {
             ));
         }
         bar.enable_steady_tick(Duration::from_millis(80));
+        // U6: an interrupt message has to land under the last frame rather
+        // than through the middle of one, which needs the bar itself. Only the
+        // drawn bar is handed over — a hidden one swallows what it is given.
+        crate::interrupt::attach_bar(&bar, true);
         let progress = Self {
             bar: Some(bar),
             state,
@@ -686,6 +694,9 @@ impl Drop for Progress {
             if self.render == Render::Bar {
                 eprintln!();
             }
+            // The bar is finished; an interrupt from here on has nothing to
+            // draw under and must not resurrect it.
+            crate::interrupt::detach_bar();
         }
     }
 }
@@ -898,7 +909,7 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/c.bin"), vec![0u8; 55]).unwrap();
 
-        let counter = super::count_in_background(&[root], false, &[], &[]);
+        let counter = super::count_in_background(&[root], false, &[], &[], false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let total = loop {
             if let Some(total) = counter.total() {
@@ -923,7 +934,7 @@ mod tests {
         for i in 0..200 {
             std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
         }
-        let counter = super::count_in_background(&[root], false, &[], &[]);
+        let counter = super::count_in_background(&[root], false, &[], &[], false);
         counter.cancel();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(counter.total().is_none());

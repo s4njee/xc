@@ -2931,6 +2931,7 @@ fn inventory(sources: &[PathBuf], cli: &BackupCli) -> Result<Vec<FileRecord>, Er
             exclude: &cli.exclude,
             exclude_from: &cli.exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
     let mut records = Vec::with_capacity(walked.entries.len());
@@ -3069,6 +3070,7 @@ fn create_incremental(
             exclude: &cli.exclude,
             exclude_from: &cli.exclude_from,
             allow_partial: false,
+            junk: false,
         },
     )?;
     for entry in walked.entries {
@@ -3300,6 +3302,9 @@ fn make_create_job(sources: &[PathBuf], archive: &Path, cli: &BackupCli) -> Resu
     for path in &cli.exclude_from {
         args.extend(["--exclude-from".to_string(), path.display().to_string()]);
     }
+    // S23/U12: backups are faithful captures; the OS-junk filter never
+    // applies, so opt out explicitly rather than relying on a default.
+    args.push("--include-junk".to_string());
     if cli.dry_run {
         args.push("--dry-run".to_string());
     }

@@ -38,14 +38,17 @@ pub struct Artifact {
 
 pub fn render(source: &str) -> Result<Vec<Artifact>, String> {
     let parsed = parse(source)?;
-    if parsed.jobs.len() != 5 {
+    // The first five jobs are the core pedagogy (U17) and stay fixed and
+    // ordered. Further entries are extra commands (U11's `cat`): taught
+    // separately, but just as typable in completions.
+    let expected = ["pack", "list", "check", "unpack", "member"];
+    if parsed.jobs.len() < 5 {
         return Err(format!(
-            "help source must define exactly five core jobs, found {}",
+            "help source must define the five core jobs, found {}",
             parsed.jobs.len()
         ));
     }
-    let expected = ["pack", "list", "check", "unpack", "member"];
-    for (job, expected_name) in parsed.jobs.iter().zip(expected) {
+    for (job, expected_name) in parsed.jobs.iter().take(5).zip(expected) {
         if job.name != expected_name {
             return Err(format!(
                 "core jobs must be ordered as pack, list, check, unpack, member; found '{}' where '{expected_name}' was expected",
@@ -263,11 +266,24 @@ fn parse_string(value: &str) -> Result<String, String> {
 
 fn render_text(source: &HelpSource) -> String {
     let mut out = format!("{}\n\n{}\n\nCore jobs:\n", source.title, source.summary);
-    for job in &source.jobs {
+    for job in source.jobs.iter().take(5) {
         writeln!(out, "  {:<42} {}", job.command, job.label).unwrap();
+    }
+    if source.jobs.len() > 5 {
+        out.push_str("\nMore commands:\n");
+        for job in source.jobs.iter().skip(5) {
+            writeln!(out, "  {:<42} {}", job.command, job.label).unwrap();
+        }
     }
     writeln!(out, "\nSafe defaults: {}", source.safe_defaults).unwrap();
     writeln!(out, "\nExamples and profiles: `xc help examples`.").unwrap();
+    // U17: the job page is also the first-run page, so it points at the two
+    // deeper help levels. One line, so the page stays within 24 lines.
+    writeln!(
+        out,
+        "\nMore help: `xc help --all` for every flag, `xc help <job>` for one command."
+    )
+    .unwrap();
     writeln!(out, "\nSend over SSH:\n  {}", source.ssh).unwrap();
     writeln!(out, "\nAdvanced: {}", source.advanced).unwrap();
     out
@@ -278,7 +294,7 @@ fn render_markdown(source: &HelpSource) -> String {
         "# {}\n\n{}\n\n## Five core jobs\n\n",
         source.title, source.summary
     );
-    for (index, job) in source.jobs.iter().enumerate() {
+    for (index, job) in source.jobs.iter().take(5).enumerate() {
         writeln!(
             out,
             "### {}. {}\n\n```bash\n{}\n```\n\n{}\n",
@@ -288,6 +304,17 @@ fn render_markdown(source: &HelpSource) -> String {
             job.description
         )
         .unwrap();
+    }
+    if source.jobs.len() > 5 {
+        writeln!(out, "## More commands\n").unwrap();
+        for job in source.jobs.iter().skip(5) {
+            writeln!(
+                out,
+                "### {}\n\n```bash\n{}\n```\n\n{}\n",
+                job.label, job.command, job.description
+            )
+            .unwrap();
+        }
     }
     writeln!(out, "## Safe defaults\n\n{}\n", source.safe_defaults).unwrap();
     writeln!(out, "## Send over SSH\n\n```bash\n{}\n```\n", source.ssh).unwrap();
@@ -304,7 +331,7 @@ fn render_man(source: &HelpSource) -> String {
     writeln!(out, ".SH NAME\nxc \\- safe archive jobs").unwrap();
     writeln!(out, ".SH DESCRIPTION\n{}", roff(&source.summary)).unwrap();
     out.push_str(".SH CORE JOBS\n");
-    for job in &source.jobs {
+    for job in source.jobs.iter().take(5) {
         writeln!(
             out,
             ".TP\n.B {}\n{}",
@@ -312,6 +339,18 @@ fn render_man(source: &HelpSource) -> String {
             roff(&job.description)
         )
         .unwrap();
+    }
+    if source.jobs.len() > 5 {
+        out.push_str(".SH MORE COMMANDS\n");
+        for job in source.jobs.iter().skip(5) {
+            writeln!(
+                out,
+                ".TP\n.B {}\n{}",
+                roff(&job.command),
+                roff(&job.description)
+            )
+            .unwrap();
+        }
     }
     writeln!(out, ".SH SAFE DEFAULTS\n{}", roff(&source.safe_defaults)).unwrap();
     writeln!(out, ".SH SSH\n.B {}", roff(&source.ssh)).unwrap();

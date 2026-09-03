@@ -14,7 +14,7 @@ Core jobs:
   xc pack photos/                  pack with a safe derived destination
   xc list photos.tar.zst           see what is inside
   xc check photos.tar.zst          decode and validate without writing
-  xc unpack photos.tar.zst         restore into an isolated directory
+  xc unpack photos.tar.zst         restore photos/ from its one top-level folder
   xc -x --member path ARCHIVE DIR  restore one selected member
 
 Run `xc help examples` for copyable examples, profiles, and SSH streaming.
@@ -157,6 +157,24 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub raw_output_file: bool,
 
+    /// How the extract destination was chosen. Set by `xc unpack` so the
+    /// plan line, receipts, and dry-run documents can say so (U9); explicit
+    /// when the user named the destination themselves.
+    #[arg(long, hide = true, value_enum)]
+    pub destination_rule: Option<DestinationRule>,
+
+    /// The profile word for the plan line, and whether the pack destination
+    /// was derived. Set by `xc pack` so the preflight can name both (U19);
+    /// unset when the user named the destination themselves.
+    #[arg(long, hide = true, value_name = "PROFILE")]
+    pub pack_profile: Option<String>,
+
+    /// The pack destination was derived (from the source name, or from the
+    /// current directory for multi-source packs). Set by `xc pack` so the
+    /// preflight can say so (U19).
+    #[arg(long, hide = true)]
+    pub pack_derived: bool,
+
     /// Restore metadata group: mode, times, ownership, xattrs, acls, security, or all (repeatable)
     #[arg(long, value_name = "GROUP", value_delimiter = ',', action = ArgAction::Append)]
     pub preserve: Vec<String>,
@@ -210,6 +228,15 @@ pub struct Cli {
     /// Include archive members matching a glob (repeatable; list/test/extract)
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
     pub include: Vec<String>,
+
+    /// Keep OS junk (.DS_Store, ._*, __MACOSX/, Thumbs.db, desktop.ini,
+    /// .Spotlight-V100, .Trashes); excluded by default when creating
+    #[arg(long)]
+    pub include_junk: bool,
+
+    /// Drop OS junk instead of restoring it (extract only)
+    #[arg(long)]
+    pub no_junk: bool,
 
     /// Select an exact archive member (repeatable; list/test/extract)
     #[arg(long, value_name = "NAME", action = ArgAction::Append)]
@@ -309,9 +336,9 @@ pub enum Command {
         long_about = "Pack SOURCE... into a tar.zst archive.\n\nExamples:\n  xc pack photos/\n  xc pack photos/ backup.tar.zst\n  xc pack photos/ notes/ --output backup.tar.zst"
     )]
     Pack(PackCli),
-    /// Unpack an archive into an isolated directory
+    /// Unpack an archive; a single top-level folder is restored as itself
     #[command(
-        long_about = "Unpack an archive into an isolated directory.\n\nExamples:\n  xc unpack photos.tar.zst\n  xc unpack photos.tar.zst --here"
+        long_about = "Unpack an archive.\n\nExamples:\n  xc unpack photos.tar.zst\n  xc unpack photos.tar.zst --here"
     )]
     Unpack(UnpackCli),
     /// Check an archive without writing files
@@ -319,6 +346,9 @@ pub enum Command {
         after_help = "Examples:\n  xc check photos.tar.zst\n  xc check photos.tar.zst --json"
     )]
     Check(CheckCli),
+    /// Print one archive member to stdout
+    #[command(after_help = "Examples:\n  xc cat photos.tar.zst photos/config.yml")]
+    Cat(CatCli),
     /// Benchmark compression (measurement in Rust, orchestration optional)
     Bench(BenchCli),
     /// Inspect archive contents and metadata without extracting
@@ -338,7 +368,7 @@ pub enum Command {
 #[derive(Debug, Args, Clone)]
 pub struct PackCli {
     /// Files or directories to archive; a final archive-suffixed path is the destination
-    #[arg(value_name = "SOURCE", required = true)]
+    #[arg(value_name = "SOURCE")]
     pub sources: Vec<PathBuf>,
 
     /// Archive destination; use this for a name without a recognized archive suffix
@@ -379,6 +409,45 @@ pub struct PackCli {
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
     pub exclude: Vec<String>,
 
+    /// File of exclude globs, one per line
+    #[arg(long, value_name = "FILE", action = ArgAction::Append)]
+    pub exclude_from: Vec<PathBuf>,
+
+    /// Read create sources from a file (repeatable; use - for stdin)
+    #[arg(long, value_name = "FILE", action = ArgAction::Append)]
+    pub files_from: Vec<PathBuf>,
+
+    /// Treat --files-from records as literal paths, including leading dashes
+    #[arg(long)]
+    pub verbatim_files_from: bool,
+
+    /// Read --files-from records as NUL-delimited
+    #[arg(long)]
+    pub null: bool,
+
+    /// chdir before resolving sources
+    #[arg(short = 'C', long, value_name = "DIR")]
+    pub directory: Option<PathBuf>,
+
+    /// Keep OS junk (.DS_Store, ._*, __MACOSX/, Thumbs.db, desktop.ini,
+    /// .Spotlight-V100, .Trashes); excluded by default
+    #[arg(long)]
+    pub include_junk: bool,
+
+    /// Show wall, user, sys CPU time and CPU efficiency. Goes to stderr
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub stats: Option<String>,
+
+    /// Delete sources after a successful create (requires --force if not a TTY)
+    #[arg(long, conflicts_with = "keep")]
+    pub remove: bool,
+
     /// Print the inferred plan without writing
     #[arg(long)]
     pub dry_run: bool,
@@ -406,17 +475,70 @@ pub struct UnpackCli {
     #[arg(value_name = "ARCHIVE", required = true)]
     pub archive: PathBuf,
 
-    /// Restore destination; defaults to an isolated directory beside ARCHIVE
+    /// Restore destination; defaults to the archive's single top-level
+    /// folder, or an isolated directory beside ARCHIVE otherwise
     #[arg(long, value_name = "DIR", conflicts_with = "here")]
     pub output: Option<PathBuf>,
+
+    /// Restore only these members: exact names (`photos/config.yml`) or
+    /// include globs (`photos/*.yml`); a missing exact name fails before
+    /// any write
+    #[arg(long, value_name = "PATH", action = ArgAction::Append)]
+    pub only: Vec<String>,
+
+    /// Drop OS junk (.DS_Store, ._*, __MACOSX/, Thumbs.db, desktop.ini,
+    /// .Spotlight-V100, .Trashes) instead of restoring it; the count is
+    /// reported as skipped
+    #[arg(long)]
+    pub no_junk: bool,
 
     /// Restore into the current directory
     #[arg(long, conflicts_with = "output")]
     pub here: bool,
 
+    /// Extract-side path stripping
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub strip_components: u32,
+
+    /// Keep existing extracted paths (the default)
+    #[arg(long, group = "unpack-conflict")]
+    pub keep_existing: bool,
+
+    /// Replace existing extracted files and links; never removes a non-empty directory
+    #[arg(long, group = "unpack-conflict")]
+    pub overwrite: bool,
+
+    /// Replace an extracted path only when the archive member is newer
+    #[arg(long, group = "unpack-conflict")]
+    pub overwrite_if_newer: bool,
+
+    /// Stop extraction at the first existing-path conflict
+    #[arg(long, group = "unpack-conflict")]
+    pub fail_on_conflict: bool,
+
+    /// Write directly into the extraction destination instead of staging first
+    #[arg(long)]
+    pub in_place: bool,
+
+    /// Restore metadata group: mode, times, ownership, xattrs, acls, security, or all (repeatable)
+    #[arg(long, value_name = "GROUP", value_delimiter = ',', action = ArgAction::Append)]
+    pub preserve: Vec<String>,
+
+    /// Do not restore metadata group: mode, times, ownership, xattrs, acls, security, or all (repeatable)
+    #[arg(long = "no-preserve", value_name = "GROUP", value_delimiter = ',', action = ArgAction::Append)]
+    pub no_preserve: Vec<String>,
+
+    /// Fail if extended metadata cannot be stored or restored
+    #[arg(long)]
+    pub strict_metadata: bool,
+
     /// Print the inferred plan without writing
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Emit the dry-run plan as versioned JSON
+    #[arg(long)]
+    pub json: bool,
 
     /// Progress display: auto, bar, plain, or off
     #[arg(long, value_enum, value_name = "MODE")]
@@ -429,6 +551,17 @@ pub struct UnpackCli {
     /// Errors only, no progress bar
     #[arg(short, long)]
     pub quiet: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct CatCli {
+    /// Archive to read a member from
+    #[arg(value_name = "ARCHIVE", required = true)]
+    pub archive: PathBuf,
+
+    /// Member name(s); exactly one file member is printed
+    #[arg(value_name = "MEMBER")]
+    pub members: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -770,6 +903,29 @@ pub enum SnapshotMode {
     Off,
 }
 
+/// Why an extract destination is what it is (U9).
+///
+/// `Explicit` is a path the user typed (`--output`, `--here`, or a classic
+/// positional). `Isolated` is the stem-derived directory of today.
+/// `SingleTopDir` is the aunpack rule: the archive held exactly one
+/// top-level folder, so that folder became the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DestinationRule {
+    Explicit,
+    Isolated,
+    SingleTopDir,
+}
+
+impl DestinationRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DestinationRule::Explicit => "explicit",
+            DestinationRule::Isolated => "isolated",
+            DestinationRule::SingleTopDir => "single-top-dir",
+        }
+    }
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct InfoCli {
     /// Archive path, or - for stdin
@@ -799,9 +955,21 @@ pub struct ListCli {
     #[arg(value_name = "ARCHIVE")]
     pub archive: PathBuf,
 
-    /// Output format
-    #[arg(long, value_enum, default_value_t = ListOutputFormat::Names)]
-    pub format: ListOutputFormat,
+    /// Output format (names, tsv, json; `long` means tsv, deprecated)
+    #[arg(long, value_enum)]
+    pub format: Option<ListOutputFormat>,
+
+    /// Human-readable long listing: modes, sizes, dates, link targets
+    #[arg(long, short = 'l')]
+    pub long: bool,
+
+    /// Tree view with per-directory totals
+    #[arg(long)]
+    pub tree: bool,
+
+    /// Limit the tree to N levels of depth (1 is top-level only)
+    #[arg(long, value_name = "N", requires = "tree")]
+    pub depth: Option<usize>,
 
     /// Explicit archive format for stdin or extensionless input
     #[arg(long, value_enum)]
@@ -819,6 +987,9 @@ pub struct ListCli {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ListOutputFormat {
     Names,
+    /// Tab-separated values (machine-readable).
+    Tsv,
+    /// Deprecated alias for `tsv`; warns, then behaves identically.
     Long,
     Json,
 }

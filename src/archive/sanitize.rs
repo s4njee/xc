@@ -165,6 +165,52 @@ pub fn normalize_link_target(path: &Path) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(portable))
 }
 
+/// The archive's own root directory, as stored by `tar -C dir -cf x.tar .`.
+///
+/// GNU and BSD tar both record the sourced directory itself as a `./`
+/// member. That entry names no member at all: a directory there *is* the
+/// destination being restored, while anything else named `.` (a file, a
+/// link) is still refused by the caller.
+///
+/// Absolute, drive-prefixed, and UNC names are never roots — those stay
+/// refused by the normalizer.
+pub fn is_archive_root_name(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        // Non-UTF-8 member names take the non-Unicode path in
+        // `normalize_member`; only an empty one can be root-like, since
+        // `.` itself is ASCII.
+        return path.as_os_str().is_empty();
+    };
+    if text.starts_with('/') || text.starts_with("\\\\") {
+        return false;
+    }
+    if text.len() >= 2 && text.as_bytes()[1] == b':' && text.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    // Fold separators exactly like `normalize_member` so `.\` agrees
+    // with `./`.
+    text.replace('\\', "/")
+        .split('/')
+        .all(|c| c.is_empty() || c == ".")
+}
+
+/// Either the archive's root or a normal member name.
+pub enum RootOrMember {
+    /// `./`, `.`, or empty: the archive's own root, not a member.
+    Root,
+    Member(PathBuf),
+}
+
+/// Like `normalize_member`, but recognizing the archive's own root instead
+/// of refusing it. The caller still decides by entry type: a directory
+/// there is the destination root, anything else is refused.
+pub fn normalize_member_or_root(path: &Path) -> Result<RootOrMember, Error> {
+    if is_archive_root_name(path) {
+        return Ok(RootOrMember::Root);
+    }
+    normalize_member(path).map(RootOrMember::Member)
+}
+
 /// Return a relative path with no `..`, prefixes, or root.
 ///
 /// This is the member-name check. Callers still have to confirm the resolved
@@ -201,6 +247,12 @@ pub fn sanitize_member(path: &Path) -> Result<PathBuf, Error> {
 }
 
 /// Strip the first `n` normal components. `None` means the path vanished.
+///
+/// A leading `./` counts as a stripped component, matching bsdtar and GNU
+/// tar: `--strip-components=1` on `./a.txt` restores `a.txt`, not nothing.
+/// (U8: `tar -cf x.tar .` archives name every member that way.) Paths that
+/// reach here have already passed the normalizer, so no `..`, prefix, or
+/// root can hide among the components.
 pub fn strip_components(path: &Path, n: u32) -> Option<PathBuf> {
     if n == 0 {
         return Some(path.to_path_buf());
@@ -211,6 +263,11 @@ pub fn strip_components(path: &Path, n: u32) -> Option<PathBuf> {
         match c {
             Component::Normal(_) if skip > 0 => skip -= 1,
             Component::Normal(part) => out.push(part),
+            // The current directory is not a component worth keeping, but
+            // it is one worth counting when stripping still owes levels:
+            // that is what makes a leading `./` the first stripped
+            // component rather than invisible to the count.
+            Component::CurDir if skip > 0 => skip -= 1,
             Component::CurDir => {}
             _ => return None,
         }
@@ -304,6 +361,61 @@ mod tests {
         assert_eq!(strip_components(p, 1).unwrap(), PathBuf::from("b/c.txt"));
         assert_eq!(strip_components(p, 2).unwrap(), PathBuf::from("c.txt"));
         assert!(strip_components(p, 3).is_none());
+    }
+
+    /// U8: a leading `./` counts as the first stripped component, matching
+    /// bsdtar and GNU tar — `--strip-components=1` on `./a.txt` restores
+    /// `a.txt`, not nothing.
+    #[test]
+    fn strip_counts_a_leading_dot() {
+        let p = Path::new("./a.txt");
+        assert_eq!(strip_components(p, 0).unwrap(), p);
+        assert_eq!(strip_components(p, 1).unwrap(), PathBuf::from("a.txt"));
+        assert!(strip_components(p, 2).is_none());
+        let nested = Path::new("./a/b.txt");
+        assert_eq!(
+            strip_components(nested, 1).unwrap(),
+            PathBuf::from("a/b.txt")
+        );
+        assert_eq!(strip_components(nested, 2).unwrap(), PathBuf::from("b.txt"));
+        // Plain paths are untouched by the counting.
+        let plain = Path::new("a/b.txt");
+        assert_eq!(strip_components(plain, 1).unwrap(), PathBuf::from("b.txt"));
+    }
+
+    /// U8: `./`, `.`, and empty name the archive's own root, not a member.
+    /// Absolute, drive-prefixed, and UNC names are never roots.
+    #[test]
+    fn archive_root_names_are_only_relative_dots() {
+        for root in ["", ".", "./", "././", ".\\", "./."] {
+            assert!(is_archive_root_name(Path::new(root)), "{root:?}");
+            assert!(
+                matches!(
+                    normalize_member_or_root(Path::new(root)),
+                    Ok(RootOrMember::Root)
+                ),
+                "{root:?}"
+            );
+        }
+        for not_root in [
+            "a.txt",
+            "./a.txt",
+            "a/./b",
+            "/",
+            "/a",
+            "C:",
+            "C:\\",
+            "//server/share",
+            "\\\\server\\share",
+            "..",
+            "../a",
+        ] {
+            assert!(!is_archive_root_name(Path::new(not_root)), "{not_root:?}");
+        }
+        assert!(matches!(
+            normalize_member_or_root(Path::new("a.txt")),
+            Ok(RootOrMember::Member(_))
+        ));
     }
 
     #[test]

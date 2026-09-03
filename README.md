@@ -70,7 +70,8 @@ verbosity. Password inputs are never echoed and never appear in either stream â€
 `--password-prompt` reads without echo, and the other three sources read from a
 file, an environment variable, or an inherited descriptor.
 
-**Safe defaults.** `unpack` restores beside the archive into an isolated
+**Safe defaults.** `unpack` restores a lone top-level folder as itself, and
+otherwise restores beside the archive into an isolated
 directory rather than into the current one. Existing paths are kept, not
 clobbered. Extraction stages into a temporary tree and commits transactionally,
 so an interrupted run does not leave a half-restored directory. Create fails
@@ -114,8 +115,8 @@ destination you named yourself.
 
 ### xc unpack
 
-Restore an archive into an isolated directory beside it, named after the
-archive's stem.
+Restore an archive beside it: a lone top-level folder comes back as itself,
+anything else lands in an isolated directory named after the archive's stem.
 
 | Option | Meaning |
 | --- | --- |
@@ -624,7 +625,7 @@ xc list photos.tar.zst
 xc check photos.tar.zst
 ```
 
-Restore into an isolated directory beside the archive:
+Restore beside the archive (a lone top-level folder comes back as itself):
 
 ```bash
 xc unpack photos.tar.zst

@@ -522,6 +522,7 @@ mod tests {
                 exclude: &[],
                 exclude_from: &[],
                 allow_partial: false,
+                junk: false,
             },
         )
         .unwrap()

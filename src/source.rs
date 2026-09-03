@@ -16,6 +16,11 @@ pub struct WalkOptions<'a> {
     /// A partial archive is the explicit compatibility mode. Normal creates
     /// fail at the first walker error instead of silently omitting a path.
     pub allow_partial: bool,
+    /// Filter OS junk (U12): `.DS_Store`, `._*` sidecars, `__MACOSX/`,
+    /// `Thumbs.db`, `desktop.ini`, `.Spotlight-V100`, `.Trashes`. Checked
+    /// after the user's own excludes, so theirs win the attribution, and
+    /// counted separately so the receipt can name what the policy caught.
+    pub junk: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,11 +156,58 @@ pub struct EntryCounts {
     pub total: u64,
 }
 
+/// What the pack walk measured, for the receipt at the end of the run: the
+/// logical input, the entry split, and what the OS-junk filter caught.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PackSummary {
+    pub logical_bytes: u64,
+    pub counts: EntryCounts,
+    pub junk: JunkReport,
+}
+
 #[derive(Debug)]
 pub struct Walked {
     pub entries: Vec<SourceEntry>,
     pub skipped: u32,
     pub excluded: u64,
+    /// What the OS-junk filter caught (U12), with a sample for the receipt.
+    pub junk: JunkReport,
+}
+
+/// What the OS-junk filter caught on the way past.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JunkReport {
+    /// Entries left out by the junk policy (never user excludes).
+    pub count: u64,
+    /// Sample for the receipt: the first match's label.
+    pub sample: &'static str,
+    /// Every match shared the sample label.
+    pub uniform: bool,
+}
+
+impl JunkReport {
+    fn note(&mut self, sample: &'static str) {
+        if self.count == 0 {
+            self.sample = sample;
+            self.uniform = true;
+        } else if self.sample != sample {
+            self.uniform = false;
+        }
+        self.count += 1;
+    }
+
+    /// Short receipt fragment, or empty when nothing was left out.
+    /// `left out 1 .DS_Store`; mixed kinds stay honest with a plain count.
+    pub fn receipt_fragment(&self) -> Option<String> {
+        if self.count == 0 {
+            return None;
+        }
+        Some(if self.uniform {
+            format!("left out {} {}", self.count, self.sample)
+        } else {
+            format!("left out {} OS-junk files", self.count)
+        })
+    }
 }
 
 /// Read a byte-preserving source list without loading the entire file into
@@ -252,6 +304,7 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
     let mut entries = Vec::new();
     let mut skipped = 0u32;
     let mut excluded = 0u64;
+    let mut junk = JunkReport::default();
 
     for source in sources {
         let meta = match fs::symlink_metadata(source) {
@@ -265,14 +318,16 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
         };
         if meta.is_symlink() && !opts.dereference {
             let name = archive_name(source, source);
-            if !path_excluded(&exclude, &name) {
-                entries.push(SourceEntry {
-                    src: source.clone(),
-                    name,
-                    snapshot: SourceSnapshot::capture(source)?,
-                });
-            } else {
-                excluded += 1;
+            match filter_name(&exclude, opts.junk, &name) {
+                Filter::Keep => {
+                    entries.push(SourceEntry {
+                        src: source.clone(),
+                        name,
+                        snapshot: SourceSnapshot::capture(source)?,
+                    });
+                }
+                Filter::UserExcluded => excluded += 1,
+                Filter::Junk(sample) => junk.note(sample),
             }
             continue;
         }
@@ -286,9 +341,16 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
                 Ok(ent) => {
                     let src = ent.path().to_path_buf();
                     let name = archive_name(source, &src);
-                    if path_excluded(&exclude, &name) {
-                        excluded += 1;
-                        continue;
+                    match filter_name(&exclude, opts.junk, &name) {
+                        Filter::Keep => {}
+                        Filter::UserExcluded => {
+                            excluded += 1;
+                            continue;
+                        }
+                        Filter::Junk(sample) => {
+                            junk.note(sample);
+                            continue;
+                        }
                     }
                     let snapshot = match SourceSnapshot::capture(&src) {
                         Ok(snapshot) => snapshot,
@@ -345,10 +407,14 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
             )));
         }
     }
+    if opts.junk && junk.count > 0 && entries.iter().all(|e| e.snapshot.file_type().is_dir()) {
+        return Err(only_junk_error(&junk));
+    }
     Ok(Walked {
         entries,
         skipped,
         excluded,
+        junk,
     })
 }
 
@@ -359,7 +425,7 @@ pub fn walk_stream<F>(
     sources: &[PathBuf],
     opts: &WalkOptions<'_>,
     mut visit: F,
-) -> Result<(u32, u64), Error>
+) -> Result<(u32, u64, JunkReport), Error>
 where
     F: FnMut(SourceEntry) -> Result<(), Error>,
 {
@@ -367,6 +433,8 @@ where
     let mut names = std::collections::HashSet::new();
     let mut skipped = 0u32;
     let mut excluded = 0u64;
+    let mut junk = JunkReport::default();
+    let mut visited = 0u64;
     for source in sources {
         let meta = match fs::symlink_metadata(source) {
             Ok(meta) => meta,
@@ -379,21 +447,29 @@ where
         };
         if meta.is_symlink() && !opts.dereference {
             let name = archive_name(source, source);
-            if path_excluded(&exclude, &name) {
-                excluded += 1;
-            } else {
-                if !names.insert(name.clone()) {
-                    return Err(Error::usage(format!(
-                        "duplicate archive member name '{}' from source list",
-                        name.display()
-                    )));
+            match filter_name(&exclude, opts.junk, &name) {
+                Filter::Keep => {}
+                Filter::UserExcluded => {
+                    excluded += 1;
+                    continue;
                 }
-                visit(SourceEntry {
-                    src: source.clone(),
-                    name,
-                    snapshot: SourceSnapshot::capture(source)?,
-                })?;
+                Filter::Junk(sample) => {
+                    junk.note(sample);
+                    continue;
+                }
             }
+            if !names.insert(name.clone()) {
+                return Err(Error::usage(format!(
+                    "duplicate archive member name '{}' from source list",
+                    name.display()
+                )));
+            }
+            visited += 1;
+            visit(SourceEntry {
+                src: source.clone(),
+                name,
+                snapshot: SourceSnapshot::capture(source)?,
+            })?;
             continue;
         }
         for item in WalkDir::new(source)
@@ -404,9 +480,16 @@ where
                 Ok(ent) => {
                     let src = ent.path().to_path_buf();
                     let name = archive_name(source, &src);
-                    if path_excluded(&exclude, &name) {
-                        excluded += 1;
-                        continue;
+                    match filter_name(&exclude, opts.junk, &name) {
+                        Filter::Keep => {}
+                        Filter::UserExcluded => {
+                            excluded += 1;
+                            continue;
+                        }
+                        Filter::Junk(sample) => {
+                            junk.note(sample);
+                            continue;
+                        }
                     }
                     if !names.insert(name.clone()) {
                         return Err(Error::usage(format!(
@@ -423,6 +506,11 @@ where
                         }
                         Err(error) => return Err(error),
                     };
+                    // Only content counts toward "something to pack":
+                    // directories alone are structure, not an archive (U12).
+                    if !snapshot.file_type().is_dir() {
+                        visited += 1;
+                    }
                     visit(SourceEntry {
                         src,
                         name,
@@ -458,7 +546,10 @@ where
             }
         }
     }
-    Ok((skipped, excluded))
+    if opts.junk && visited == 0 && junk.count > 0 {
+        return Err(only_junk_error(&junk));
+    }
+    Ok((skipped, excluded, junk))
 }
 
 fn archive_name(source: &Path, path: &Path) -> PathBuf {
@@ -518,11 +609,46 @@ pub(crate) fn path_excluded(set: &GlobSet, name: &Path) -> bool {
     set.is_match(name)
 }
 
+/// What the source filters decide about one archive name. The user's own
+/// excludes are checked first, so they win the attribution; OS junk
+/// (U12) is counted separately so the receipt can name what the policy
+/// caught rather than lumping it under `--exclude`.
+enum Filter {
+    Keep,
+    UserExcluded,
+    Junk(&'static str),
+}
+
+fn filter_name(exclude: &GlobSet, junk: bool, name: &Path) -> Filter {
+    if path_excluded(exclude, name) {
+        return Filter::UserExcluded;
+    }
+    if junk {
+        if let Some((_, sample)) = crate::junk::classify(name) {
+            return Filter::Junk(sample);
+        }
+    }
+    Filter::Keep
+}
+
+/// The only-junk refusal (U12): filtering left nothing to pack, so say
+/// which filter did it instead of writing an empty archive.
+fn only_junk_error(junk: &JunkReport) -> Error {
+    let what = if junk.uniform {
+        format!(" ({})", junk.sample)
+    } else {
+        String::new()
+    };
+    Error::usage(format!(
+        "nothing to pack: everything matched the OS-junk filter{what}; pass --include-junk to keep such files",
+    ))
+}
+
 /// Logical input summary for B2: sum of regular file sizes (not on-disk
 /// blocks), and entry counts split by type. Uses `symlink_metadata` so a
 /// symlink itself is counted as a link, not its target, unless `dereference`
 /// is true (then the target is counted).
-pub fn summarize_walked(walked: &Walked) -> (u64, EntryCounts) {
+pub fn summarize_walked(walked: &Walked) -> PackSummary {
     let mut logical_bytes = 0u64;
     let mut counts = EntryCounts::default();
     for e in &walked.entries {
@@ -544,7 +670,11 @@ pub fn summarize_walked(walked: &Walked) -> (u64, EntryCounts) {
             counts.files += 1;
         }
     }
-    (logical_bytes, counts)
+    PackSummary {
+        logical_bytes,
+        counts,
+        junk: walked.junk.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +700,7 @@ mod tests {
                 exclude: &[],
                 exclude_from: &[],
                 allow_partial: false,
+                junk: false,
             },
         )
         .unwrap();
@@ -609,6 +740,7 @@ mod tests {
                 exclude: &["*.log".into()],
                 exclude_from: &[],
                 allow_partial: false,
+                junk: false,
             },
         )
         .unwrap();
@@ -634,5 +766,105 @@ mod tests {
                 .to_string()
                 .contains("changed while it was being archived")
         );
+    }
+
+    /// U12: the junk filter counts separately from user excludes, and the
+    /// user's own excludes win the attribution when both match.
+    #[test]
+    fn junk_filter_counts_and_yields_to_user_excludes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("tree");
+        fs::create_dir(&root).unwrap();
+        File::create(root.join("keep.txt")).unwrap();
+        File::create(root.join(".DS_Store")).unwrap();
+        fs::create_dir(root.join("__MACOSX")).unwrap();
+        File::create(root.join("__MACOSX/real.txt")).unwrap();
+
+        let walked = walk(
+            std::slice::from_ref(&root),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: true,
+            },
+        )
+        .unwrap();
+        // tree, keep.txt; junk is .DS_Store plus the __MACOSX tree.
+        assert_eq!(walked.entries.len(), 2);
+        assert_eq!(walked.junk.count, 3);
+        assert_eq!(walked.junk.sample, ".DS_Store");
+        assert!(!walked.junk.uniform);
+
+        // A user exclude for the same name counts as excluded, not junk.
+        let walked = walk(
+            std::slice::from_ref(&root),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[".DS_Store".into()],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(walked.excluded, 1);
+        assert_eq!(walked.junk.count, 2);
+
+        // Off means off: junk archives like everything else.
+        let walked = walk(
+            std::slice::from_ref(&root),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(walked.entries.len(), 5);
+        assert_eq!(walked.junk.count, 0);
+    }
+
+    /// U12: filtering down to nothing but junk is an error naming the
+    /// filter, not an empty archive — while a merely empty tree still
+    /// packs (existing behavior).
+    #[test]
+    fn only_junk_refuses_but_empty_dirs_pack() {
+        let dir = tempdir().unwrap();
+        let junky = dir.path().join("junky");
+        fs::create_dir(&junky).unwrap();
+        File::create(junky.join(".DS_Store")).unwrap();
+        let error = walk(
+            std::slice::from_ref(&junky),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: true,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("OS-junk filter"), "{error}");
+        assert!(error.contains("--include-junk"), "{error}");
+
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let walked = walk(
+            std::slice::from_ref(&empty),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(walked.entries.len(), 1);
     }
 }

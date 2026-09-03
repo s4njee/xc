@@ -10,6 +10,7 @@ use std::sync::{Mutex, Once};
 use std::time::Instant;
 
 mod attrs;
+mod cat;
 mod extract;
 mod info;
 pub(crate) mod open;
@@ -18,6 +19,7 @@ mod rar;
 pub(crate) mod sanitize;
 mod sevenz_pool;
 mod sevenzip;
+mod smart;
 mod tar;
 mod volume;
 mod zip;
@@ -32,12 +34,13 @@ pub(crate) fn rar_unreadable(path: &std::path::Path) -> Error {
     // Only the path is untrusted, so only the path is sanitized; `Error::corrupt`
     // would otherwise escape this message's own newlines along with it.
     let name = crate::error::safe_message(&path.display().to_string());
+    let quoted = crate::shell::quote(path);
     // Exit 4, the same code the "unrecognized archive format" message it
     // replaces uses, because callers already branch on that.
     Error::Corrupt(format!(
         "{name}: this is a RAR archive, which this build cannot read\n  \
          built without the `rar` feature, which vendors RARLAB's unrar\n  \
-         try: `unar {name}`, or `7z x {name}`"
+         try: `unar {quoted}`, or `7z x {quoted}`"
     ))
 }
 
@@ -49,10 +52,11 @@ pub(crate) fn rar_unreadable(path: &std::path::Path) -> Error {
 /// probe 32 KB to improve one error message is not a trade worth taking.
 pub(crate) fn iso_unreadable(path: &std::path::Path) -> Error {
     let name = crate::error::safe_message(&path.display().to_string());
+    let quoted = crate::shell::quote(path);
     Error::Corrupt(format!(
         "{name}: this looks like an ISO disc image, which xc cannot read\n  \
          xc archives files; reading a filesystem image is a different job\n  \
-         try: `7z x {name}`, or mount it"
+         try: `7z x {quoted}`, or mount it"
     ))
 }
 
@@ -66,8 +70,11 @@ pub(crate) fn rar_creation_refused() -> Error {
     )
 }
 
+pub use cat::cat;
 pub use extract::{extract, extract_measured, list, test_archive, test_archive_measured};
+pub(crate) use info::{ExtractPreview, preview_extract, render_preview_block};
 pub use info::{list_format, member_names, run as info};
+pub use smart::single_top_dir;
 
 /// Seekable discard sink used by benchmarks. `bytes` is the final logical
 /// output length, while the CRC covers the write stream (including rewrites
@@ -172,6 +179,15 @@ pub struct ReadSummary {
     pub logical_bytes: u64,
     /// Members left in place because they already existed (`--keep`).
     pub kept: u64,
+    /// Every validated archive member, restored or not. Only the tar path
+    /// fills this in (U11): it lets a selective restore report `1 of 3,027`.
+    /// `0` means unknown, and the receipt omits the fraction rather than
+    /// printing a denominator it invented.
+    pub total: u64,
+    /// OS-junk members restored (U12, default mode). Only the tar path
+    /// fills this in; `junk_kinds` holds the `JunkKind` bits present.
+    pub junk_restored: u64,
+    pub junk_kinds: u8,
 }
 
 impl ReadSummary {
@@ -212,7 +228,7 @@ pub(crate) fn set_transaction_committing(active: bool) {
 pub type CreateResult = (
     Outcome,
     Option<Phases>,
-    Option<(u64, EntryCounts)>,
+    Option<crate::source::PackSummary>,
     OutputSummary,
 );
 
@@ -235,6 +251,9 @@ pub fn dry_run(job: &Job) -> Result<(), Error> {
                     // an archive, so one bad path does not hide the rest of
                     // the source plan.
                     allow_partial: true,
+                    // A dry run shows what a real run would do, junk
+                    // policy included (U12 names it below in the plan).
+                    junk: !job.include_junk,
                 },
             )?;
             eprintln!(
@@ -282,7 +301,7 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
 
     let phased = crate::stats::is_phases(job);
     let mut phases = Phases::default();
-    let mut io_summary: Option<(u64, EntryCounts)> = None;
+    let mut io_summary: Option<crate::source::PackSummary> = None;
 
     // B7: handle null sink and memory source mode
     let (outcome, output) = if streaming_stdout {
@@ -378,14 +397,14 @@ fn write_omission_report(dest: &Path, skipped: u32) -> Result<(), Error> {
 fn preflight(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(), Error> {
     if dest.is_dir() {
         return Err(Error::usage(format!(
-            "destination '{}' is a directory",
-            dest.display()
+            "destination {} is a directory",
+            crate::shell::quote(dest)
         )));
     }
     if dest.exists() && !force {
         return Err(Error::usage(format!(
-            "destination '{}' already exists (pass --force to overwrite)",
-            dest.display()
+            "destination {} already exists (pass --force to overwrite)",
+            crate::shell::quote(dest)
         )));
     }
     for s in sources {
@@ -403,9 +422,9 @@ fn preflight_remove(sources: &[PathBuf], dest: &Path, force: bool) -> Result<(),
         }
         if dest.starts_with(s) {
             return Err(Error::usage(format!(
-                "refusing --remove: destination '{}' lives inside source '{}'",
-                dest.display(),
-                s.display()
+                "refusing --remove: destination {} lives inside source {}",
+                crate::shell::quote(dest),
+                crate::shell::quote(s)
             )));
         }
     }
@@ -453,7 +472,7 @@ fn create_raw(
     sources: &[PathBuf],
     dest: &Path,
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, EntryCounts)>>,
+    io_summary: Option<&mut Option<crate::source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     if sources.len() != 1 {
         return Err(Error::usage(
@@ -461,6 +480,16 @@ fn create_raw(
         ));
     }
     let src = &sources[0];
+    // U12: a lone junk source is refused with the filter's name, not
+    // compressed into a one-file archive of junk.
+    if !job.include_junk {
+        if let Some((_, sample)) = crate::junk::classify(src) {
+            return Err(Error::usage(format!(
+                "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
+                src = src.display(),
+            )));
+        }
+    }
     let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
     let source_snapshot = crate::source::SourceSnapshot::capture(src)?;
     if meta.is_dir() {
@@ -505,7 +534,11 @@ fn create_raw(
             counts.dirs = 1;
         }
         let logical = if ft.is_file() { meta.len() } else { 0 };
-        *slot = Some((logical, counts));
+        *slot = Some(crate::source::PackSummary {
+            logical_bytes: logical,
+            counts,
+            junk: crate::source::JunkReport::default(),
+        });
     }
 
     // B7: handle sink and source_mode
@@ -686,7 +719,7 @@ fn create_raw_stdout(
     job: &Job,
     sources: &[PathBuf],
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, EntryCounts)>>,
+    io_summary: Option<&mut Option<crate::source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     if sources.len() != 1 {
         return Err(Error::usage(
@@ -694,6 +727,15 @@ fn create_raw_stdout(
         ));
     }
     let src = &sources[0];
+    // U12: same lone-junk refusal as `create_raw`.
+    if !job.include_junk {
+        if let Some((_, sample)) = crate::junk::classify(src) {
+            return Err(Error::usage(format!(
+                "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
+                src = src.display(),
+            )));
+        }
+    }
     let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
     if meta.is_dir() {
         return Err(Error::usage(format!(
@@ -717,7 +759,11 @@ fn create_raw_stdout(
         } else if meta.is_file() {
             counts.files = 1;
         }
-        *slot = Some((if meta.is_file() { meta.len() } else { 0 }, counts));
+        *slot = Some(crate::source::PackSummary {
+            logical_bytes: if meta.is_file() { meta.len() } else { 0 },
+            counts,
+            junk: crate::source::JunkReport::default(),
+        });
     }
     let attrs = if job.store_xattrs {
         attrs::collect(src, job.dereference)?
@@ -833,22 +879,49 @@ impl Drop for TempGuard {
     }
 }
 
-fn install_interrupt_handler() {
+/// Arm the handler. Idempotent, and cheap enough to call on every job.
+///
+/// This used to be reached only through `TempGuard`, i.e. only when a job
+/// created staging. `--in-place` creates none — so the one mode that really
+/// does leave a half-written directory behind was also the one where Ctrl-C
+/// took the default disposition and killed the process without a word.
+pub(crate) fn install_interrupt_handler() {
     HANDLER.call_once(|| {
         let _ = ctrlc::set_handler(|| {
-            let bench = BENCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
-            let committing = TRANSACTION_COMMITTING.load(std::sync::atomic::Ordering::SeqCst);
-            if !bench
-                && !committing
-                && let Ok(g) = CURRENT_TEMP.lock()
+            use std::sync::atomic::Ordering::SeqCst;
+            // Before anything slow: removing a large staging tree is seconds
+            // of work, and it is not time the user spent waiting for the job.
+            crate::interrupt::stamp();
+            // `bench` runs many jobs in one process and reports what it
+            // collected, so it only records the key and returns.
+            if BENCH_ACTIVE.load(SeqCst) {
+                INTERRUPTED.store(true, SeqCst);
+                return;
+            }
+            let committing = TRANSACTION_COMMITTING.load(SeqCst);
+            // Inside the commit, finishing is safer than obeying: the journal
+            // rolls the whole transaction back afterwards, so the destination
+            // ends up untouched either way. The first key press says so
+            // instead of appearing to be ignored.
+            if committing && !crate::interrupt::commit_warned() {
+                crate::interrupt::warn_committing();
+                INTERRUPTED.store(true, SeqCst);
+                return;
+            }
+            if let Ok(g) = CURRENT_TEMP.lock()
                 && let Some(path) = g.as_ref()
             {
                 remove_temp_path(path);
             }
-            INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            if !bench && !committing {
-                std::process::exit(130);
-            }
+            INTERRUPTED.store(true, SeqCst);
+            crate::interrupt::report(if committing {
+                // A second press inside the commit leaves partly-moved state
+                // that no journal will now get to undo.
+                crate::interrupt::Left::AbandonedCommit
+            } else {
+                crate::interrupt::Left::Cleaned
+            });
+            std::process::exit(130);
         });
     });
 }

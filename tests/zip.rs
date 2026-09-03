@@ -138,8 +138,10 @@ fn infer_zip_from_extension_and_magic() {
         .args(["unpack", "archive.data"])
         .assert()
         .success();
+    // U9: one top-level folder restores as itself, whatever the archive is
+    // called — the stem is not imposed on the content.
     assert_eq!(
-        fs::read(dir.path().join("archive/folder/hello.txt")).unwrap(),
+        fs::read(dir.path().join("folder/hello.txt")).unwrap(),
         b"hello zip\n"
     );
 }

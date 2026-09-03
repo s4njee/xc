@@ -52,8 +52,9 @@ xc unpack project.tar.zst
 `unpack` derives an isolated sibling directory from the archive name. Extraction
 validates the complete archive before materializing selected output, stages the
 destination, and keeps existing conflicting paths by default. Use `--here` only
-for an explicit current-directory restore; expert legacy extraction flags remain
-available for `--overwrite`, `--fail-on-conflict`, or `--in-place`.
+for an explicit current-directory restore; `--overwrite`,
+`--overwrite-if-newer`, `--fail-on-conflict`, `--in-place`, `--preserve`, and
+`--strip-components` work on `unpack` directly.
 
 ### 5. Restore one file
 

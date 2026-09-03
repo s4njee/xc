@@ -498,7 +498,7 @@ which were still gated on `is_terminal()`. The `-v` step-down from `bar` to
 straight to stderr, and those would tear a redrawing bar. Routing them through
 the renderer is still the open item.
 
-### U6 — Interrupts say what happened · P1 · S
+### U6 — Interrupts say what happened · P1 · S · Done (2026-09-03)
 
 **As a** user who pressed Ctrl-C
 **I want** one line saying what was removed and what was left alone
@@ -509,20 +509,41 @@ spinner's line.
 
 Acceptance:
 
-- Pack: `xc: interrupted after 0.8 s — huge-int.tar.zst was not written
-  (partial file removed)`; with `--remove` the sources are named as kept
-- Unpack: `xc: interrupted — huge-int/ was not created (staging removed)`;
+- ~~Pack: `xc: interrupted after 0.8 s — huge-int.tar.zst was not written
+  (partial file removed)`; with `--remove` the sources are named as kept~~
+  done. `tests/interrupt.rs::interrupted_pack_names_the_destination_it_did_not_write`
+  and `interrupted_pack_says_the_sources_were_kept` pin the wording, the 130,
+  the cleanup, and that `-q` leaves exactly the one line.
+- ~~Unpack: `xc: interrupted — huge-int/ was not created (staging removed)`;
   `--in-place`: `… stopped after 1,204 of 3,027 entries; huge-int/ is
-  incomplete`, listing the count because the promise is different
-- Ctrl-C during commit prints `finishing the commit; press Ctrl-C again to
+  incomplete`, listing the count because the promise is different~~ done.
+  The `of 3,027` half needed the total, which a streaming restore does not
+  have — except `--in-place`, which already re-decodes the whole archive in
+  `prevalidate_before_in_place`. That pass now hands its member count to
+  `interrupt::set_total`, so only the in-place message carries `of N`; the
+  staged message keeps the honest count-up.
+- ~~Ctrl-C during commit prints `finishing the commit; press Ctrl-C again to
   abandon it` rather than appearing to ignore the key; a second Ctrl-C
-  abandons and reports the state as above
-- The message goes through the progress renderer so it lands below a
-  finished bar, and is printed even under `plain`
-- Exit stays 130; `-q` prints only the one line; the existing fault tests
-  (A2) gain an assertion on the message
+  abandons and reports the state as above~~ done. The implementation had
+  drifted to `undoing the commit…`; restored to the backlog wording and
+  pinned by `ctrl_c_during_the_commit_says_it_is_finishing`. The abandoned
+  message stays hedged (`may be incomplete or absent`) because `exit` from
+  the handler thread does not stop the worker — claiming either outcome
+  would be wrong. Also fixed an 18-space gap before `unpack again`.
+- ~~The message goes through the progress renderer so it lands below a
+  finished bar, and is printed even under `plain`~~ done. The drawn bar is
+  `abandon`ed (not `finish`ed, which would snap to a lying 100%) and the line
+  is emitted straight to stderr, so `plain`/`off`/`-q` all still print it.
+  Pinned by `the_message_lands_below_the_bar_it_interrupted`.
+- ~~Exit stays 130; `-q` prints only the one line; the existing fault tests
+  (A2) gain an assertion on the message~~ done, with two hardening fixes the
+  suite caught: per-member skip/error lines are suppressed once
+  `was_interrupted()` is set, and `main`'s generic error branch reports the
+  interrupt instead of a torn-member `EINVAL` when the flag is set — both
+  keep `-q` to the single line. Coverage lives in `tests/interrupt.rs`
+  (7 real-SIGINT tests) rather than by retargeting A2's fault tests.
 
-### U7 — Terminal snapshot tests · P1 · M
+### U7 — Terminal snapshot tests · P1 · M · Done (2026-09-03)
 
 **As a** maintainer
 **I want** the progress line, receipts, and interrupt messages pinned
@@ -530,17 +551,38 @@ Acceptance:
 
 Acceptance:
 
-- A `tests/tty.rs` harness runs `xc` under a real pty (a dev-dependency on a
+- ~~A `tests/tty.rs` harness runs `xc` under a real pty (a dev-dependency on a
   pty crate, or `script(1)` where available) with controlled `TERM`, width,
-  and `NO_COLOR`, and captures raw bytes
-- Snapshots cover: final bar frame and receipt for pack/unpack/check/info at
+  and `NO_COLOR`, and captures raw bytes~~ done, with neither: the harness
+  uses `libc::forkpty` directly (`libc` is already a dev-dependency for the
+  interrupt tests), so there is no new crate and no `script(1)` portability
+  question. Child and parent share one contract — the child only
+  setenv/chdir/execs. Width comes from the pty `winsize` (120 and 50),
+  `TERM` is set or unset per case, `NO_COLOR` likewise. Unix-only, like the
+  interrupt suite.
+- ~~Snapshots cover: final bar frame and receipt for pack/unpack/check/info at
   120 and 50 columns; `plain` output on a redirected stderr; `TERM` unset;
   `NO_COLOR`; a warning printed mid-bar; SIGINT at three points (during
-  scan, during write, during commit); a member name containing escape bytes
-- Frames are normalized (elapsed, rate, and ETA masked) before comparison so
-  the tests are not timing-flaky; the *structure* is asserted, not the clock
-- Non-TTY runs of every job are asserted byte-exact on stderr, so `plain`
-  cannot leak into scripts that expect silence under 2 s
+  scan, during write, during commit); a member name containing escape bytes~~
+  done. `list`-to-a-TTY (no bar, names are the progress) is pinned too.
+  SIGINT is split where it is stable: write-phase under the pty here,
+  scan/write/commit in `tests/interrupt.rs`, which drives real signals at
+  temp-file/commit-window triggers rather than sleeps.
+- ~~Frames are normalized (elapsed, rate, and ETA masked) before comparison so
+  the tests are not timing-flaky; the *structure* is asserted, not the clock~~
+  done. `normalize` strips CSI redraws, folds `\r`/`\r\n`, and masks the
+  `HH:MM:SS` bar clock, `about … left` / `almost done`, and receipt
+  durations — char-based, after a byte-indexed version mangled multibyte
+  UTF-8 (`→`, `…`) in the snapshots themselves. There is no rate to mask:
+  U5's `plain` was specified with one but shipped without, and the bar never
+  had one. Sizes, ratios, counts, and percents stay: they are the assertion.
+- ~~Non-TTY runs of every job are asserted byte-exact on stderr, so `plain`
+  cannot leak into scripts that expect silence under 2 s~~ done for the
+  stderr jobs (pack, unpack, check): fast piped runs print receipt lines
+  only, no `\r`/ESC. `info`/`list` write to stdout (covered for
+  `list --format json` in `tests/progress.rs`).
+
+11 tests, ~4 s, stable across repeats; the full suite stays green.
 
 ---
 
@@ -550,7 +592,7 @@ Everything in this epic is a place where a tar user does the obvious thing and
 `xc` does something they did not expect. Each is one moment of doubt, and
 doubt is why people go back to tar.
 
-### U8 — Archives made with `tar -cf x.tar .` restore · P0 · S
+### U8 — Archives made with `tar -cf x.tar .` restore · P0 · S · Done (2026-09-03)
 
 **As a** user with an existing tar archive
 **I want** `xc unpack` to handle a root `./` entry
@@ -558,19 +600,51 @@ doubt is why people go back to tar.
 
 Acceptance:
 
-- A member named `./`, `.`, or `` (after stripping `./` prefixes) that is a
+- ~~A member named `./`, `.`, or `` (after stripping `./` prefixes) that is a
   directory is treated as the destination root: its metadata (mtime, mode)
   may be applied to the destination directory under the existing metadata
-  policy, and nothing else happens
-- Members named `./a/b` restore as `a/b`; this already works via
-  `Component::CurDir`, and gains a test alongside the root case
-- A *file* named `.` is still refused with the existing unsafe-path error
-- `check`, `list`, `info`, and both CLI surfaces agree; the exit code for the
-  fixture becomes 0
-- Fixtures: `tar -C d -cf x.tar .` from GNU tar and bsdtar, the same via
-  `-z`, and a 7z/zip with a `./` entry if either tool can produce one
+  policy, and nothing else happens~~ done. New `sanitize::is_archive_root_name`
+  (`""`, `.`, `./`, `././`, `.\` and trailing-dot forms; absolute,
+  drive-prefixed, and UNC names are never roots) plus
+  `normalize_member_or_root`, wired into every read path — tar
+  extract/validate/check/list, zip extract/validate/list/check, 7z
+  extract/validate/list/manifest-check, RAR members/extract, and info
+  inspect/collect for all four. Verified the `./` mtime lands on the
+  destination directory (`stat` shows the archive's timestamp, not unpack
+  time). The root is skipped for selection, the member plan, and all counts
+  (bookkeeping like the manifest members, not content).
+- ~~Members named `./a/b` restore as `a/b`; this already works via
+  `Component::CurDir`, and gains a test alongside the root case~~ done
+  (`tests/root_entry.rs::dot_root_restores_on_every_surface`).
+- ~~A *file* named `.` is still refused with the existing unsafe-path error~~
+  done — `refusing to extract '.': empty path`, exit 4, on unpack, `-x`,
+  list, check, and info. `sanitize_member` itself is untouched, so every
+  other refusal (absolute, `..`, drive, device) reads exactly as before.
+- ~~`check`, `list`, `info`, and both CLI surfaces agree; the exit code for the
+  fixture becomes 0~~ done, including classic `-x`/`-l`/`-t` and derived,
+  `--output`, `--here`/`--in-place` destinations.
+- ~~Fixtures: `tar -C d -cf x.tar .` from GNU tar and bsdtar, the same via
+  `-z`, and a 7z/zip with a `./` entry if either tool can produce one~~ done
+  with substitutions recorded: no GNU tar on this machine, so the GNU shape
+  is a hand-rolled `DIRTYPE ./` + `./a.txt` writer (byte shape verified
+  against Python's `GNU_FORMAT` output); bsdtar native plus `-czf` via the
+  system `tar` (`COPYFILE_DISABLE=1` for hermeticity, skipped where no tar
+  exists). **Neither 7zz nor Info-ZIP can produce a `./` entry — both strip
+  it** (verified), so the zip path is pinned by a hand-rolled stored-zip
+  writer with an explicit `./` entry instead; the 7z/RAR branches share the
+  same helper and are covered by its unit tests plus the existing format
+  suites.
 
-### U9 — The default restore puts `photos/` back as `photos/` · P0 · M
+  Found while testing, fixed in the same slice: `--strip-components=1` on a
+  dot archive restored *nothing* (exit 0) — `normalize` ate the `./` before
+  the stripper ever saw it. Now a leading `./` counts as the first stripped
+  component, matching bsdtar (`./a.txt` → `a.txt`), and stripping reads the
+  validated raw member path. Safe by construction: the normalizer still runs
+  first and fails closed on `..`/absolute/drive, so no new name can reach
+  the stripper. Pinned by `strip_components_counts_the_dot` and
+  `strip_counts_a_leading_dot`.
+
+### U9 — The default restore puts `photos/` back as `photos/` · P0 · M · Done (2026-09-03)
 
 **As a** user who ran `xc pack photos/` and then `xc unpack photos.tar.zst`
 **I want** to get `photos/` back
@@ -584,29 +658,63 @@ to protect against tarbombs; it should not tax the well-formed case.
 
 Acceptance:
 
-- For a *derived* destination only: if the archive's top level is a single
+- ~~For a *derived* destination only: if the archive's top level is a single
   directory, that directory becomes the destination (`photos.tar.zst` →
   `photos/`), and the plan line says so:
-  `plan: unpack photos.tar.zst → photos/ (the archive's one top-level folder)`
-- A single top-level directory whose name differs from the archive stem
+  `plan: unpack photos.tar.zst → photos/ (the archive's one top-level folder)`~~
+  done. `run_unpack` scans top levels before choosing; the classic argv then
+  carries `--strip-components 1` so the folder lands as itself, plus a hidden
+  `--destination-rule` for the plan line, receipts, and dry-run documents —
+  the round-trip channel U19 prescribes, arriving early. Pinned in
+  `tests/aunpack.rs` (14 tests) and by the pre-existing `docs/examples.sh`
+  smoke test, which had encoded the old bug (`test -f
+  project/project/README.txt`) and now asserts the fixed layout.
+- ~~A single top-level directory whose name differs from the archive stem
   (`backup-2026.tar.zst` containing `photos/`) restores as `photos/`, and the
-  plan line names it — the archive stem is not imposed on the content
-- Multiple top-level entries, or a single top-level *file*, keep the isolated
-  directory named after the archive, exactly as today
-- `--output DIR` and `--here` are literal, as they are now; the smart rule
+  plan line names it — the archive stem is not imposed on the content~~ done.
+- ~~Multiple top-level entries, or a single top-level *file*, keep the isolated
+  directory named after the archive, exactly as today~~ done, as does a lone
+  top-level link (treated like a file — the conservative reading).
+- ~~`--output DIR` and `--here` are literal, as they are now; the smart rule
   applies only when `xc` chose the name, because that is the only case where
-  it can be wrong about what the user wanted
-- The decision requires the archive's top-level listing before materializing,
-  which the validate-before-write pass (A3) already has; no second decode
-- `--dry-run` prints the same plan line; `unpack --json` gains a
-  `destination_rule` field
-- The usability-study task 4 wording ("restore it without reusing the
+  it can be wrong about what the user wanted~~ done, including the classic
+  positional destination, which never scans.
+- ~~The decision requires the archive's top-level listing before materializing,
+  which the validate-before-write pass (A3) already has; no second decode~~
+  **half as written.** A3's member plan for tar completes only at stream end,
+  so there is no pre-materialization listing to reuse — the scan is new
+  (`src/archive/smart.rs`): header-only streaming for tar with early exit at
+  the second distinct top, member-table reads for zip/7z/RAR, raw streams
+  short-circuit to isolated. Measured rather than assumed: unmeasurable on a
+  metadata-bound 8,000-file restore (3.35 s both arms, file-creation bound),
+  ~40 ms on a 60 MB decode-bound fixture (0.11 s vs 0.06–0.07 s) — one
+  header pass with no writes. The scan agrees with extraction by construction
+  (U8 root handling, `.`-file refusal, U4 manifest exclusion, same
+  normalizer). Stdin never scans: no derived destination exists there.
+- ~~`--dry-run` prints the same plan line; `unpack --json` gains a
+  `destination_rule` field~~ done. `UnpackCli` gains `--json` (forwarded to
+  the classic `--dry-run --json` plan); dry runs print the `plan:` line for
+  extracts; the JSON operation carries `"destination_rule":
+  "explicit" | "isolated" | "single-top-dir"`, always present.
+- ~~The usability-study task 4 wording ("restore it without reusing the
   existing directory") and the tar-migration table are updated to the
-  behaviour that ships
+  behaviour that ships~~ done, plus the `safe_defaults` sentence in
+  `docs/help-source.toml` (regenerated artifacts), the README's three stale
+  isolated-directory claims, and the `unpack` help texts.
 
-Depends: U8.
+  Two observations kept out of scope. The `.xc/` manifest exclusion is
+  load-bearing, not cosmetic: manifest members sit at the archive root, so
+  without it no `--manifest` single-folder archive would ever take the smart
+  destination (pinned by test). And the manifest already restored as a
+  regular file before this story (verify with `--output`); under smart it
+  lands one level up (`photos/manifest.v1`) instead of under `.xc/`. That
+  placement shift is recorded, not fixed — suppressing bookkeeping files on
+  restore belongs to whoever owns the manifest lifecycle, not the
+  destination rule. U18 inherits one interaction: there is no `--strip` on
+  the `unpack` surface yet, so the smart strip cannot collide with a user
+  strip today.
 
-### U10 — A taken destination offers the free one · P1 · S
+### U10 — A taken destination offers the free one · P1 · S · Done (2026-09-03)
 
 **As a** user whose `photos/` still exists
 **I want** `xc unpack photos.tar.zst` to offer `photos-2/`
@@ -619,20 +727,37 @@ guess could write to disk".
 
 Acceptance:
 
-- On a TTY: `photos/ already exists — restore to photos-2/ instead? [Y/n]`;
+- ~~On a TTY: `photos/ already exists — restore to photos-2/ instead? [Y/n]`;
   `Y` proceeds with the plan line updated; `n` exits 1 with the existing
-  message
-- Not on a TTY, or with `-q`: unchanged error and exit 1, so scripts cannot
-  be surprised
-- `--output` collisions are not prompted; the user named it, so the message
-  stands
-- The same rule for `pack`'s derived collision: `photos.tar.zst exists —
+  message~~ done. New `src/prompt.rs` (`can_prompt` gate, `confirm` reader,
+  unit-tested `parse_answer` where empty means yes); `run_unpack` asks only
+  for derived destinations, then proceeds with the free name so the plan
+  line, receipt, and U9 strip rule all follow the destination actually used.
+  Gibberish re-asks (bounded at three); everything but yes falls back to
+  the existing error.
+- ~~Not on a TTY, or with `-q`: unchanged error and exit 1, so scripts cannot
+  be surprised~~ done — gated on stderr being a terminal, `!quiet`, and a
+  real (non-dry) run. The pre-existing non-TTY assertions
+  (`taken_smart_dest_errors` et al.) cover the unchanged path.
+- ~~`--output` collisions are not prompted; the user named it, so the message
+  stands~~ done, on both surfaces (explicit pack `--output` included).
+- ~~The same rule for `pack`'s derived collision: `photos.tar.zst exists —
   write photos-2.tar.zst instead? [Y/n]`; `--force` is never offered by the
-  prompt, only by the error text, as today
-- The prompt reads from the terminal, not stdin, so `xc unpack a.tar.zst <
-  list` and piped invocations stay non-interactive
+  prompt, only by the error text, as today~~ done. `--force` never applied
+  to derived names before and still does not; the prompt does not name it.
+- ~~The prompt reads from the terminal, not stdin, so `xc unpack a.tar.zst <
+  list` and piped invocations stay non-interactive~~ done: the answer comes
+  from `/dev/tty`, and a piped `y` on stdin is ignored (pinned by test). A
+  missing terminal behind a TTY stderr (exotic redirection) degrades to the
+  existing error rather than blocking.
 
-### U11 — Restore one thing, or read it, without the classic surface · P1 · M
+  Pinned by `tests/prompt.rs` (11 tests under `forkpty`, no sleeps — the
+  reply is written to the pty input queue before the child can read, so
+  there is no timing race) plus the `parse_answer` unit tests. Classic `-x`
+  needs nothing: without a positional destination it restores into `.`,
+  so it never holds a derived name.
+
+### U11 — Restore one thing, or read it, without the classic surface · P1 · M · Done (2026-09-03)
 
 **As a** user who wants one file out of an archive
 **I want** to say so on the job surface
@@ -644,21 +769,45 @@ has no equivalent at all.
 
 Acceptance:
 
-- `xc unpack ARCHIVE --only PATH...` restores the named members (exact
+- ~~`xc unpack ARCHIVE --only PATH...` restores the named members (exact
   normalized names) and `--only 'photos/*.yml'` accepts the existing include
-  globs; a missing exact member is an error before any write, as A13 requires
-- `xc cat ARCHIVE MEMBER` writes one member's bytes to stdout with the A18
+  globs; a missing exact member is an error before any write, as A13 requires~~
+  done. `run_unpack` splits the values, not the machinery: anything with glob
+  metacharacters (`*?[{`) rides the existing `--include` path, the rest ride
+  `--member`, so A13's missing-member error, pre-strip validation, and the
+  smart destination all behave exactly as the classic spellings. A literal
+  `*` in a real member name stays reachable through classic `--member`.
+- ~~`xc cat ARCHIVE MEMBER` writes one member's bytes to stdout with the A18
   stream contract (diagnostics to stderr); two members or a directory is a
-  usage error that names `--only`
-- `xc unpack --only` uses the smart destination rule from U9 and reports
-  `restored 1 of 3,027 entries` in the receipt
-- Both are in `xc help examples`, the migration table, and the fish/zsh/bash
-  completions with member-name completion where the shell supports it
-- The classic `--member` spelling keeps working and the docs map it
+  usage error that names `--only`~~ done (`src/archive/cat.rs`, all four
+  containers; raw streams have no names and say so). Unsafe members fail
+  closed on the way past, like listing; links and specials name `--only`
+  too. A bar draws on a TTY for late members in big archives, withheld
+  sentences otherwise.
+- ~~`xc unpack --only` uses the smart destination rule from U9 and reports
+  `restored 1 of 3,027 entries` in the receipt~~ done. The denominator is the
+  validated member count (`ReadSummary.total`, tar path only — zip/7z/RAR
+  keep U4's terse receipt, the same family of limitation); the fraction
+  shows only under a positive selection, so full restores read exactly as
+  before.
+- ~~Both are in `xc help examples`, the migration table, and the fish/zsh/bash
+  completions with member-name completion where the shell supports it~~ done
+  except the last clause. Examples, migration rows (selective + `-O`), the
+  member/unpack job descriptions, and a `--only` option entry are in; `cat`
+  completes as a first word in all three shells via a new `[[job]] cat`
+  entry. That entry forced a scheme change worth recording: `xc-docs`
+  demanded exactly five jobs, so extras now render under "More commands"
+  while the first five stay fixed and ordered (U17's page is untouched).
+  **Dynamic member-name completion is not implemented**: every shell in this
+  scheme completes first words only, and per-position archive listing would
+  be a completion engine of its own — post-v3.
+- ~~The classic `--member` spelling keeps working and the docs map it~~ done:
+  unchanged behavior, mapped both ways in the migration table and the member
+  job description, and pinned by test alongside the new spellings.
 
 Depends: U9.
 
-### U12 — Junk you never wanted · P1 · M
+### U12 — Junk you never wanted · P1 · M · Done (2026-09-03)
 
 **As a** user packing a folder or opening a Finder zip
 **I want** `.DS_Store`, `__MACOSX/`, `._*`, `Thumbs.db`, and `desktop.ini`
@@ -672,25 +821,49 @@ to, and *says* what it kept.
 
 Acceptance:
 
-- `pack` excludes the fixed OS-junk list by default; the receipt reports
+- ~~`pack` excludes the fixed OS-junk list by default; the receipt reports
   `left out 1 .DS_Store (--include-junk keeps them)` only when something was
   left out; `--include-junk` restores the old behaviour; `backup` never
-  applies the filter (S23's fidelity rule)
-- The list is short, fixed, documented, and versioned with the profile
+  applies the filter (S23's fidelity rule)~~ done. New `src/junk.rs`
+  (classifier + labels) feeds `WalkOptions.junk` on every create walk; the
+  receipt names the sample for uniform runs and stays honest with a plain
+  count otherwise, and stays silent on clean trees. `--include-junk` on both
+  surfaces; `backup` opts out explicitly in its synthesized argv rather than
+  relying on a default.
+- ~~The list is short, fixed, documented, and versioned with the profile
   fixtures: `.DS_Store`, `._*` AppleDouble sidecars, `__MACOSX/`, `Thumbs.db`,
   `desktop.ini`, `.Spotlight-V100`, `.Trashes`. Not `.git`, not
-  `node_modules` — those are project decisions, and `--exclude` exists
-- `unpack` restores everything by default; the receipt reports `restored 6
+  `node_modules` — those are project decisions, and `--exclude` exists~~
+  done, pinned by `junk::tests` (exact set both ways) and visible in
+  `--explain`, dry-run plans, and the `[[option]]` docs.
+- ~~`unpack` restores everything by default; the receipt reports `restored 6
   macOS sidecars (__MACOSX, ._*) — --no-junk drops them`; `--no-junk` skips
-  the same fixed list and reports the count as skipped, not as an error
-- `list` marks junk members in the human long format (U13) so the user can
-  see them before deciding
-- Excluded junk is visible in `--explain` and `--dry-run` as a named policy,
-  because A17 says nothing is skipped invisibly
-- A pack that contains *only* junk after filtering is an error naming the
-  filter, not an empty archive
+  the same fixed list and reports the count as skipped, not as an error~~
+  done on all four containers. Junk counts ride `ReadSummary` next to the
+  U11 total (all formats fill just the junk fields — cheap, since every
+  extract loop already visits each member). `--no-junk` skips flow into the
+  existing skipped channel (exit 2 like every other skipped restore).
+- ~~`list` marks junk members in the human long format (U13) so the user can
+  see them before deciding~~ done early against the current `--format long`:
+  a trailing `(junk)` on the name field, column count unchanged, so U13's
+  future `--format tsv` rename inherits it byte-compatible.
+- ~~Excluded junk is visible in `--explain` and `--dry-run` as a named policy,
+  because A17 says nothing is skipped invisibly~~ done on both, for both
+  directions (`junk: excluded …` / `kept`, `dropped` / `restored`).
+- ~~A pack that contains *only* junk after filtering is an error naming the
+  filter, not an empty archive~~ done, in `walk`/`walk_stream` (so buffered,
+  streaming, stdout, and raw paths agree) plus the raw single-file check.
+  "Empty" means no content: bare structure dirs still pack exactly as before.
 
-### U13 — A listing a person can read · P1 · S
+  Three judgment calls worth knowing. User `--exclude`s are checked first,
+  so they win the attribution (a junk name you excluded yourself counts as
+  excluded, and `--include-junk` does not resurrect it). An explicitly named
+  junk source still filters — packing junk is never the intent, and the
+  error names the one-flag way out. And `--no-junk` with an exact `--member`
+  junk request skips-and-counts rather than "not found": the filter runs
+  after validation on every format, uniformly.
+
+### U13 — A listing a person can read · P1 · S · Done (2026-09-03)
 
 **As a** user looking inside an archive
 **I want** sizes, dates, and a tree
@@ -698,23 +871,42 @@ Acceptance:
 
 Acceptance:
 
-- `xc list --long` (and `-l` on the job surface) prints
+- ~~`xc list --long` (and `-l` on the job surface) prints
   `-rw-r--r--  400 KiB  2026-09-02 19:22  photos/img1.txt`, right-aligned
-  sizes in the S8 style, local time, symlink targets after `→`
-- `xc list --tree` prints a tree with per-directory totals; `--depth N`
+  sizes in the S8 style, local time, symlink targets after `→`~~ done.
+  Sizes share one right-aligned `fmt_bytes` column; dates are local time
+  (`time` gained the `local-offset` feature, UTC fallback); targets follow
+  `→`. Unknown modes read as no permissions rather than inventing any.
+- ~~`xc list --tree` prints a tree with per-directory totals; `--depth N`
   truncates it; top-level-only is `--depth 1`, which is also what U9 and U15
-  print
-- On a TTY, `list` ends with a summary line on stderr: `63 members, 16.2 MiB
+  print~~ done. Totals are recursive non-directory entries plus their
+  summed logical bytes (`photos/ (3 entries, 19 B)`); implied directories
+  are synthesized since archives often omit them; `--depth 1` shows tops
+  with full totals and hides children, the shape U14's dry-run block wants.
+- ~~On a TTY, `list` ends with a summary line on stderr: `63 members, 16.2 MiB
   logical, 12.4 MiB in the archive`; not on a pipe, so `xc list | wc -l` is
-  unchanged
-- The current tab-separated form is renamed `--format tsv` and kept
+  unchanged~~ done, for every format including JSON (stderr is not the
+  machine channel). Stdin omits the archive segment it cannot know.
+- ~~The current tab-separated form is renamed `--format tsv` and kept
   byte-identical; `--format long` is an alias for `tsv` for one release with
-  a deprecation note, then removed
-- Junk from U12 is marked in `--long` and `--tree` with a trailing `(junk)`
-- Snapshot tests for every format at 120 and 50 columns, including a name
-  with control bytes
+  a deprecation note, then removed~~ done. `tsv` is byte-identical by
+  construction (the render path is untouched, U12 marker included);
+  `--format long` warns on stderr and behaves identically. Classic `-l`
+  stays silent TSV — the compat surface is frozen.
+- ~~Junk from U12 is marked in `--long` and `--tree` with a trailing `(junk)`~~
+  done, on names in both (implied tree dirs included via ancestry).
+- ~~Snapshot tests for every format at 120 and 50 columns, including a name
+  with control bytes~~ done in `tests/list_display.rs` (7 tests): human and
+  tree escape (`�␊`, raw bytes never reach the terminal) while TSV keeps
+  them raw per the machine contract; times are masked, structure asserted.
 
-### U14 — Preview before you restore · P2 · S
+  `--long`/`--tree` refuse to combine with each other and with an explicit
+  `--format` — usage errors, not precedence rules. The layouts are fixed
+  width by design (no width-aware shrinking, unlike the progress bar), so a
+  narrow terminal wraps long lines; the 50-column snapshots pin that
+  nothing is lost in that case.
+
+### U14 — Preview before you restore · P2 · S · Done (2026-09-03, taken early)
 
 **As a** user about to unpack something someone sent me
 **I want** to see what will land where
@@ -722,14 +914,37 @@ Acceptance:
 
 Acceptance:
 
-- `xc unpack --dry-run` on a TTY prints the plan line, the top-level entries
+- ~~`xc unpack --dry-run` on a TTY prints the plan line, the top-level entries
   with counts and sizes (U13's `--depth 1`), the junk summary, and any
-  conflicts under the current policy, each with the flag that changes it
-- The same block is shown by `xc unpack` itself when stderr is a TTY and the
+  conflicts under the current policy, each with the flag that changes it~~
+  done. New `archive::preview_extract` (in `info.rs`, reusing its collectors)
+  folds tops, junk, and conflicts; `render_preview_block` prints tops in
+  exactly the `--depth 1` shape, a one-line junk status, and the conflicts
+  (capped at ten plus a count) with the policy's own flag wording. Piped
+  dry runs stay the stable plan — the block is a TTY preflight.
+- ~~The same block is shown by `xc unpack` itself when stderr is a TTY and the
   archive has more than one top-level entry or any conflicts, as a preflight
-  that does not wait for input — U10 owns the only prompt
-- `--dry-run --json` stays the stable A17 plan, extended with the top-level
-  entries
+  that does not wait for input — U10 owns the only prompt~~ done, in
+  `run_legacy` (both surfaces) behind `show_in_preflight`. A clean single
+  top restores with no block — and no extra listing pass.
+- ~~`--dry-run --json` stays the stable A17 plan, extended with the top-level
+  entries~~ done: `operation.top_level` carries name/type/entries/bytes/junk
+  per top entry. `write_json_plan` takes the computed preview, so the JSON
+  shares the one collection instead of decoding twice.
+
+  Two things found on the way. First, a latent U9 bug the preview's strip
+  parity exposed: dot-prefixed single-top archives (`tar -C d -cf x.tar .`
+  over one folder) went smart but stripped once, resurrecting
+  `photos/photos/` — `--strip 1` eats `./`, not the top. The scan now tracks
+  dot-prefix uniformity and the smart strip is 2 for uniformly prefixed
+  archives, 1 for bare ones; mixed archives stay isolated, where nothing is
+  lost (fixed in `smart.rs` with unit, tar-level, and system-tar tests).
+  Second, the cost, measured not assumed: the preflight is one extra header
+  listing pass on TTY unpacks — ~50 ms on a 57 MB decode-bound micro-restore,
+  noise against real restores — and dry runs pay a second decode next to the
+  validation they already did. The strip logic all four extract loops share
+  is now one helper (`smart::apply_strip`), so the preview cannot promise
+  what extraction will not do.
 
 Depends: U9, U12, U13.
 
@@ -764,6 +979,35 @@ Acceptance:
   non-UTF-8 byte (escaped for display, and the suggestion says so rather than
   printing a command that cannot be typed)
 
+**Done (2026-09-03).** The `shell::quote` helper (`src/shell.rs`) this story was
+written around existed in the tree but had never compiled — its match arms
+used `Some`/`None` against `from_utf8`'s `Result`, so no caller could have
+built. Fixed to `Ok`/`Err`; the unit tests it shipped with (bare stays bare,
+hostile names, leading dash, `sh` parse-back, non-UTF-8 escaping) pass
+unaltered.
+
+- ~~One `shell_quote` used by every suggestion~~ done. Unix: bare when
+  `needs_no_quotes`, otherwise single-quotes with `'\''`; a leading `-` gains
+  a `./` prefix because quoting cannot save a flag; non-UTF-8 renders as
+  `\xNN` with `unpastable_note` saying the command cannot be pasted.
+- ~~Applied to every listed site~~ done, and to the backticked suggestions the
+  list missed: `run_cat`'s `--only` pointer, `cat`'s restore-instead pointer
+  (archive and member both quoted), the damage report's `` `xc check …` ``,
+  the RAR/ISO `try:` lines (`unar`/`7z x`), the classic-surface preflight
+  collisions (`is a directory`, `already exists`), and the source-is-dest
+  refusals on both surfaces. The ambiguous one-path note now covers the
+  derived copy name too, not just the typed path.
+- ~~Golden tests~~ done in `tests/suggest.rs` (6 tests): spaced receipt
+  `next:` plus an end-to-end paste (the extracted command runs through `sh`
+  against the test binary), derived-collision wording and suffix placement,
+  single-quote escaping with `sh` parse-back, `./-x` for a leading dash,
+  spaced `cat`/damage suggestions, and a raw-byte non-UTF-8 case asserting
+  the escaped form, the note, and that no raw byte reaches the terminal.
+
+  Receipt `next:` lines stay bare (`next: xc check …`, no backticks) as
+  before — quoting applies to the command text either way, and rewording
+  every receipt test was not this story's job.
+
 ### U16 — A typo is a typo, not a pack · P0 · S
 
 **As a** user who typed `unpakc`
@@ -791,7 +1035,40 @@ Acceptance:
   `--listed-incremental`) name the migration page instead of "unexpected
   argument"
 
-### U17 — Bare `xc` is the five-job page · P1 · S
+**Done (2026-09-03).** New `src/mistake.rs`, checked from `run()` before clap
+parses, plus a tar-option scan in `main`'s clap-error branch.
+
+- ~~Typo error~~ done exactly as specified, including the exit 1 and the
+  remaining arguments riding along shell-quoted (`try: \`xc check 'my
+  arch.tar.zst' --json\``). Matching is ASCII case-insensitive, so `PACK`
+  also reads as a typo; an exact job name is never a typo — clap owns it.
+- ~~Existing file keeps the classic reading~~ done: the existence probe runs
+  first, pinned by packing a real file named `unpakc`.
+- ~~Tar clusters translate~~ done. A cluster is one `-` plus 2+ known tar
+  letters with exactly one of `c`/`x`/`t` and a required `f`, so xc's own
+  `-x`, `-c`, `-t` never route here. All seven required shapes translate
+  with the operands in the migration table's order, and each suggested argv
+  is asserted to parse via `Cli::try_parse_from`. Shapes with no single xc
+  spelling (no operands, `-C` on create, members on extract, `-O` without
+  exactly one member) get `that is a tar flag cluster, but xc cannot
+  translate that shape` plus the migration page, rather than a guess.
+  Generalizations beyond the seven, all from the same table: `-xzf a -C dir`
+  → `--output dir`, `-tvf` → `list --format long`, `-xOf archive member` →
+  `cat`. Two bugs the tests caught on the way: the renderer first ran flags
+  through path-quoting (`./--output`), and `PACK` measured distance 4 —
+  both fixed, the second by case-insensitive matching.
+- ~~Long options name the page~~ done with per-token pointers (`--preserve
+  ownership` for `--same-owner`, `xc cat` for `-O`, no snapshots for
+  `--listed-incremental`), printed *instead of* clap's error. The scan stops
+  at `--`, so a file really named `-O` stays reachable and is pinned so.
+
+  One observed gap, not fixed here: `xc pack photos --output x.tgz` parses
+  and runs but writes zstd bytes — `.tgz` is known to the classic surface
+  (which warns) but missing from the pack surface's suffix table in
+  `profile_format_from_path`. That table's three-way split is S26's subject,
+  not this story's.
+
+### U17 — Bare `xc` is the five-job page · P1 · S · Done (2026-09-03)
 
 **As a** new user
 **I want** `xc` with no arguments to show me five commands
@@ -799,16 +1076,40 @@ Acceptance:
 
 Acceptance:
 
-- Bare `xc`, `xc help`, and `xc --help` print the job page: one line per
+- ~~Bare `xc`, `xc help`, and `xc --help` print the job page: one line per
   job, one example each, the safe-defaults sentence, and `xc help --all` /
-  `xc help <job>` pointers; it fits in 24 lines
-- `xc help --all` prints today's full page; `xc <job> --help` is unchanged
-- The no-subcommand *usage error* (`xc src` with no destination) keeps its
-  targeted message and does not print either page
-- All three come from `docs/help-source.toml` so the man page, completions,
-  and `xc-help.txt` agree; `docs_generation` tests cover the new page
+  `xc help <job>` pointers; it fits in 24 lines~~ done. The page is
+  `xc-help.txt` rendered at runtime from `docs/help-source.toml` (new
+  `print_job_page` in `main.rs`, via `scripts/xc_docs.rs` as a library
+  module), so it is byte-identical to the checked-in artifact by
+  construction; bare `xc` is intercepted in `main` because clap's
+  `arg_required_else_help` path exits 2 on stderr. `xc -h` prints it too.
+- ~~`xc help --all` prints today's full page; `xc <job> --help` is unchanged~~
+  done. `--all` re-parses as `--help` and is byte-identical to the old full
+  page (pinned by test); `xc help <job>` re-parses as `xc <job> --help` for
+  all nine subcommands and is asserted equal per job. Added one line to the
+  job page pointing at both deeper levels, regenerated all six artifacts.
+- ~~The no-subcommand *usage error* (`xc src` with no destination) keeps its
+  targeted message and does not print either page~~ done, pinned by test, as
+  is the unknown-topic error (`xc help frobnicate` keeps clap's error).
+- ~~All three come from `docs/help-source.toml` so the man page, completions,
+  and `xc-help.txt` agree; `docs_generation` tests cover the new page~~ done.
+  New `tests/job_help.rs` (7 tests) covers all of the above.
 
-### U18 — One surface for the flags people actually use · P1 · M
+  One pre-existing test retargeted: `docs_name_only_commands_that_exist_today`
+  greps the full page for `info`/`list`/`backup`/`restore`, so it now runs
+  `help --all` instead of `--help`.
+
+  Found while testing, fixed in the same slice: the interrupt test
+  `the_message_lands_below_the_bar_it_interrupted` asserted the message is
+  the last stderr line, but a SIGINT landing between the steady-tick redraw
+  and the handler's `abandon` leaves a final `\r`-frame sharing that line —
+  same correct behavior, racy assertion. It now asserts containment plus the
+  non-100% frame. Cleaned two pre-existing `-D warnings` failures the CI
+  build caught (`mut` in `tests/interrupt.rs`, dead `OsString` imports in
+  `tests/preview.rs` and `tests/prompt.rs`); `cargo fmt` applied.
+
+### U18 — One surface for the flags people actually use · P1 · M · Done (2026-09-03)
 
 **As a** user who learned `xc pack` and `xc unpack`
 **I want** `-C`, `--strip-components`, `--exclude-from`, `--files-from`,
@@ -821,18 +1122,54 @@ today.
 
 Acceptance:
 
-- `pack` gains `-C`, `--exclude-from`, `--files-from` (+ `--null`,
+- ~~`pack` gains `-C`, `--exclude-from`, `--files-from` (+ `--null`,
   `--verbatim-files-from`), `--stats`, `--remove`; `unpack` gains
   `--strip-components`, `--overwrite`, `--overwrite-if-newer`,
   `--fail-on-conflict`, `--in-place`, `--preserve`; each is the same
-  implementation as the classic flag, reached through one resolution path
-- Every rule in `profile::resolve` runs for both surfaces by construction;
-  the S25 thread test is the first of a per-rule pair
-- The migration table has no row whose xc column uses `-c`/`-x`/`-l`/`-t`
-  spelling except the row that explains the classic surface exists
-- `xc help examples` and the completions cover the new spellings
+  implementation as the classic flag, reached through one resolution path~~
+  done. `pack` also gains `--keep-existing`'s siblings via the shared
+  conflict group, plus `--no-preserve` and `--strict-metadata` alongside
+  `--preserve` (splitting the pair would have been a new divergence of the
+  same shape). Every flag rides the classic argv round trip, so the one
+  implementation in `plan::Job::from_cli` runs on both surfaces. Details:
+  `--files-from` sources join positionals before the shape checks, so
+  missing-file and collision errors see the full list; `SOURCES` is no
+  longer `required` so `--files-from` alone parses; `-C` chdirs before
+  existence checks with the classic path model (relative destinations
+  resolve inside `-C`); `--stats` gained its missing snapshot block in
+  `run_legacy` (the flag parsed but printed nothing on the job path);
+  `--strip-components` is refused alongside the smart destination's own
+  strip; an explicit conflict policy turns a non-empty `--output` from a
+  U10 collision into the per-member job, as classic treats it.
+- ~~Every rule in `profile::resolve` runs for both surfaces by construction;
+  the S25 thread test is the first of a per-rule pair~~ done. The
+  single-threaded-codec guard moved from `profile::resolve` (job-only) to
+  `plan::Job::from_cli` (both): `--gzip -T4` now refuses with exit 1
+  instead of silently ignoring the count. `tests/matrix.rs`'s S25 test
+  covers both surfaces; the backlog note claiming the divergence stays is
+  updated.
+- ~~The migration table has no row whose xc column uses `-c`/`-x`/`-l`/`-t`
+  spelling except the row that explains the classic surface exists~~ done.
+  Six rows moved to job spellings (`--exclude-from`, `-C`, `--files-from`,
+  `--strip-components`, `--preserve`, header-rewrite); the remaining two
+  classic mentions are the SSH-streaming row (now the only `-x` row, kept
+  because raw stdout streaming has no job spelling) and the selective row
+  documenting both spellings side by side. Pinned by
+  `documented_job_spellings_parse`, which also asserts every moved row's
+  command is accepted by its surface.
+- ~~`xc help examples` and the completions cover the new spellings~~ done.
+  `docs/examples.md` names the unpack-side flags directly; nine new
+  `[[option]]` entries in `help-source.toml` regenerate all six artifacts
+  (completions gain nothing new — first words only — but the option table
+  in the man page and markdown does).
 
-### U19 — Pack says where it is going before it goes · P1 · S
+  New `tests/job_flags.rs` (9 tests): files-from parity incl. `--null`
+  and the `--verbatim-files-from` guard, exclude-from, `-C` incl. classic
+  dry-run agreement, `--stats`, `--remove`, strip round trip plus the
+  smart-strip refusal, all four conflict policies, in-place + preserve
+  incl. the bogus-group error, and the docs/table coverage above.
+
+### U19 — Pack says where it is going before it goes · P1 · S · Done (2026-09-03)
 
 **As a** user running `xc pack a/ b/`
 **I want** to see the destination before the work starts
@@ -844,7 +1181,7 @@ directory's name) is the one most likely to be wrong.
 
 Acceptance:
 
-- `plan: pack photos/ junk/ → ux.tar.zst [tar.zst, balanced] (named after the
+- ~~`plan: pack photos/ junk/ → ux.tar.zst [tar.zst, balanced] (named after the
   current directory)` on a TTY before the bar starts; `--dry-run` prints the
   same line plus the resolved plan as today. **Half of this landed with U4**,
   which now prints `plan: pack 2 sources → ux.tar.zst [tar+zstd;
@@ -852,10 +1189,30 @@ Acceptance:
   split out for: the profile word and the derived-name clause. Both are known
   only to the `pack` surface, which resolves them and then re-enters through
   classic argv, so carrying them to the plan line needs a channel on `Job` —
-  the same trick `--progress` uses to survive that round trip
-- With a derived name and more than one source, the U10 prompt style is
-  used on a TTY: `write ux.tar.zst? [Y/n]`; non-TTY proceeds as today
-- The line is part of the U7 snapshot set
+  the same trick `--progress` uses to survive that round trip~~ done, with
+  the line reshaped along the way. It now reads
+  `plan: pack photos junk → ux.tar.zst [tar, balanced] (named after the
+  current directory)`: source *names* instead of a count (a count hides
+  which trees are going in), `tar` instead of `tar+zstd` (the container the
+  line already brackets), and the profile word where the codec used to be
+  (the profile is the decision; the codec is its consequence). The channel
+  is two hidden classic flags, `--pack-profile PROFILE` and
+  `--pack-derived`, carried on `Job` like `--destination-rule`; classic
+  packs carry neither and read `plan: pack photos junk → classic.tar.zst
+  [tar, balanced]` with no clause. Single-source derived names read
+  `(derived name)`; the current-directory clause applies to multi-source
+  packs only. `--dry-run` prints the same line before the resolved plan on
+  both the job and classic paths (the classic dry run previously printed
+  no preflight for creates at all).
+- ~~With a derived name and more than one source, the U10 prompt style is
+  used on a TTY: `write ux.tar.zst? [Y/n]`; non-TTY proceeds as today~~
+  done in `run_pack`, before `--explain` and collision handling. `n` exits
+  1 naming `--output`; `-q`, dry runs, explicit destinations, and
+  single-source packs never prompt. Pinned by four pty tests alongside
+  U10's suite.
+- ~~The line is part of the U7 snapshot set~~ done: two `tests/tty.rs`
+  cases pin the multi-source derived line with its clause and the explicit
+  line without one, at 120 columns under `--dry-run`.
 
 ---
 
@@ -934,7 +1291,7 @@ Depends: U20.
 
 ### Slice 1 — Stop the first-session defects
 
-U8, U15, U16, U3.
+~~U8~~, ~~U15~~, ~~U16~~, ~~U3~~.
 
 Four small stories, all P0, all reproducible from the starting point in under
 a minute. After this slice a tar user's existing archives restore, their typos
@@ -943,7 +1300,7 @@ ratio where a percentage belongs.
 
 ### Slice 2 — Progress you can read
 
-~~U5~~ *(partly)*, ~~U1~~, ~~U2~~, ~~U4~~, then U6, U19, then U7.
+~~U5~~ *(partly)*, ~~U1~~, ~~U2~~, ~~U4~~, ~~U6~~, ~~U7~~, then U19.
 
 The renderer first (U5), because everything else draws through it. Unpack
 before pack (U2 before U1) because its total is free. Snapshot tests last in
@@ -960,7 +1317,7 @@ until something actually looked at the bytes on stderr.
 
 ### Slice 3 — Restores land where you expect
 
-U9, U10, U11, U12, U13.
+~~U9~~, ~~U10~~, ~~U11~~, ~~U12~~, ~~U13~~.
 
 U9 is the visible one; U13 is what U9, U12, and U14 print. U12's default
 change (pack leaves junk out) is the one decision in this backlog that
@@ -976,11 +1333,11 @@ mention once.
 
 ### Slice 5 — Proof
 
-U20, U21, U22, then U14.
+U20, U21, U22 (U14 taken early, Slice 3).
 
 ### Post-v3 depth
 
-U14 if it did not fit; a `--progress json` stream for wrappers; `xc watch`
+A `--progress json` stream for wrappers; `xc watch`
 style live listing during a long pack; Windows console (Windows Terminal vs.
 conhost) snapshots once A27 has a Windows CI lane.
 

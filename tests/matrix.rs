@@ -95,9 +95,8 @@ fn infer_tar_gz_from_extension() {
 /// count is accepted on both surfaces and round-trips, and that gzip and
 /// bzip2 -- which really do have one encoder thread here -- are still refused.
 ///
-/// The refusal is only checked on `pack`: the classic surface never had this
-/// guard and accepts `-T4` for gzip and bzip2 silently. That divergence is
-/// recorded in SHIP-BACKLOG.md rather than changed here.
+/// S25/U18: the refusal now lives on the one resolution path both surfaces
+/// share, so the classic spellings refuse exactly like the job surface.
 #[test]
 fn xz_accepts_an_explicit_thread_count_but_gzip_and_bzip2_do_not() {
     round_trip(&["--xz", "-1", "-T4"], "out.tar.xz");
@@ -132,6 +131,20 @@ fn xz_accepts_an_explicit_thread_count_but_gzip_and_bzip2_do_not() {
                 "--threads",
                 "4",
             ])
+            .assert()
+            .failure()
+            .stderr(contains("supports one encoder thread"));
+    }
+
+    // The same guard through the classic spellings: `--gzip -T4` refuses
+    // rather than silently ignoring the count (S25).
+    for args in [
+        vec!["--gzip", "-T4", "folder", "c.tar.gz"],
+        vec!["--gzip", "--threads", "4", "folder", "c2.tar.gz"],
+        vec!["--bzip2", "--threads", "4", "folder", "c3.tar.bz2"],
+    ] {
+        xc().current_dir(dir.path())
+            .args(&args)
             .assert()
             .failure()
             .stderr(contains("supports one encoder thread"));

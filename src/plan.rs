@@ -189,6 +189,15 @@ pub struct Job {
     pub conflict_policy: ConflictPolicy,
     pub in_place: bool,
     pub raw_output_file: bool,
+    /// Why the extract destination is what it is. Explicit unless `xc
+    /// unpack` chose it (U9's aunpack rule travels the classic round trip
+    /// the same way `--progress` does).
+    pub destination_rule: crate::cli::DestinationRule,
+    /// The profile word for the pack preflight, and how the pack
+    /// destination was chosen. `None` unless `xc pack` set it (U19 travels
+    /// the classic round trip the same way `--destination-rule` does).
+    pub pack_profile: Option<String>,
+    pub pack_derived: bool,
     pub metadata: MetadataPolicy,
     pub strict_metadata: bool,
     /// Collect extended attributes and ACLs from sources while packing.
@@ -208,6 +217,11 @@ pub struct Job {
     pub strip_components: u32,
     pub dry_run: bool,
     pub dry_run_json: bool,
+    /// Keep OS junk when packing; by default `pack` leaves the fixed
+    /// OS-junk list out (U12). `backup` always keeps (S23).
+    pub include_junk: bool,
+    /// Drop OS junk when restoring, counting it as skipped (U12).
+    pub no_junk: bool,
     pub remove: bool,
     pub allow_partial: bool,
     pub stats: Option<String>,
@@ -297,6 +311,14 @@ impl Job {
         if cli.in_place && mode != Mode::Extract {
             return Err(Error::usage("--in-place is only valid when extracting"));
         }
+        if cli.include_junk && mode != Mode::Create {
+            return Err(Error::usage(
+                "--include-junk is only valid when creating an archive",
+            ));
+        }
+        if cli.no_junk && mode != Mode::Extract {
+            return Err(Error::usage("--no-junk is only valid when extracting"));
+        }
         if cli.raw_output_file && mode != Mode::Extract {
             return Err(Error::usage(
                 "--raw-output-file is only valid when extracting",
@@ -336,20 +358,27 @@ impl Job {
                 }
                 if cli.paths.len() == 1 && files_from.is_empty() {
                     if !cli.create && Format::looks_like_archive(&cli.paths[0]) {
+                        let mut copy = cli.paths[0].as_os_str().to_os_string();
+                        copy.push("-copy.tar.zst");
+                        let copy = PathBuf::from(copy);
                         return Err(Error::usage(format!(
-                            "ambiguous one-path invocation '{}': it could be an archive to unpack or a source to pack\n  \
+                            "ambiguous one-path invocation {}: it could be an archive to unpack or a source to pack\n  \
                              unpack: `xc unpack {}`\n  \
-                             pack:   `xc pack {} --output {}-copy.tar.zst`",
-                            cli.paths[0].display(),
-                            cli.paths[0].display(),
-                            cli.paths[0].display(),
-                            cli.paths[0].display(),
+                             pack:   `xc pack {} --output {}`{}",
+                            crate::shell::quote(&cli.paths[0]),
+                            crate::shell::quote(&cli.paths[0]),
+                            crate::shell::quote(&cli.paths[0]),
+                            crate::shell::quote(&copy),
+                            crate::shell::unpastable_note(&[
+                                cli.paths[0].as_path(),
+                                copy.as_path()
+                            ]),
                         )));
                     }
                     return Err(Error::usage(format!(
                         "missing destination (the last argument is the archive to write)\n  \
                          did you mean `xc pack {}`?",
-                        cli.paths[0].display()
+                        crate::shell::quote(&cli.paths[0])
                     )));
                 }
                 let mut paths = cli.paths;
@@ -369,8 +398,8 @@ impl Job {
                 }
                 if sources.iter().any(|s| s == &dest) {
                     return Err(Error::usage(format!(
-                        "destination '{}' is also listed as a source",
-                        dest.display()
+                        "destination {} is also listed as a source",
+                        crate::shell::quote(&dest)
                     )));
                 }
                 if !cli.force
@@ -379,9 +408,9 @@ impl Job {
                         .any(|s| dest_lives_inside_source(dest.as_path(), s))
                 {
                     return Err(Error::usage(format!(
-                        "destination '{}' lives inside a source directory; \
+                        "destination {} lives inside a source directory; \
                          that would include the archive in itself (pass --force to override)",
-                        dest.display()
+                        crate::shell::quote(&dest)
                     )));
                 }
                 Kind::Create { sources, dest }
@@ -521,6 +550,17 @@ impl Job {
 
         let threads_requested = cli.threads;
         let threads = resolve_threads(threads_requested);
+        // S25/U18: the single-threaded-codec guard lives here, on the one
+        // resolution path both CLI surfaces share, so `--threads 4` with gzip
+        // or bzip2 is refused identically whether it arrives as `pack
+        // --threads 4` or `--gzip -T4`. `Codec::as_str` already names the
+        // codec the user asked for (`gzip`, not the inferred `tar.gz`).
+        if matches!(codec, Codec::Gzip | Codec::Bzip2) && threads_requested > 1 {
+            return Err(Error::usage(format!(
+                "format '{}' supports one encoder thread; use --threads 1, or tar.xz / a zstd format for multiple threads",
+                codec.as_str(),
+            )));
+        }
         let buf_size = resolve_buf_size(cli.buf_size.as_ref())?;
         let volume_size = cli
             .volume_size
@@ -629,6 +669,11 @@ impl Job {
             conflict_policy,
             in_place: cli.in_place,
             raw_output_file: cli.raw_output_file,
+            destination_rule: cli
+                .destination_rule
+                .unwrap_or(crate::cli::DestinationRule::Explicit),
+            pack_profile: cli.pack_profile,
+            pack_derived: cli.pack_derived,
             metadata,
             strict_metadata: cli.strict_metadata,
             store_xattrs: cli.xattrs,
@@ -644,6 +689,8 @@ impl Job {
             strip_components: cli.strip_components,
             dry_run: cli.dry_run,
             dry_run_json: cli.json,
+            include_junk: cli.include_junk,
+            no_junk: cli.no_junk,
             remove: cli.remove,
             allow_partial: cli.allow_partial,
             stats: cli.stats,
@@ -752,10 +799,22 @@ impl Job {
                 }
                 writeln!(w)?;
                 writeln!(w, "dest:      {}", dest.display())?;
+                // U12: the junk filter is a named source policy (A17).
+                if self.include_junk {
+                    writeln!(w, "junk:      kept (--include-junk)")?;
+                } else {
+                    writeln!(w, "junk:      excluded OS-junk (--include-junk keeps)")?;
+                }
             }
             Kind::Extract { archive, dest_dir } => {
                 writeln!(w, "archive:   {}", archive.display())?;
                 writeln!(w, "dest:      {}", dest_dir.display())?;
+                // U12: the restore-side policy, named (A17).
+                if self.no_junk {
+                    writeln!(w, "junk:      dropped (--no-junk)")?;
+                } else {
+                    writeln!(w, "junk:      restored (--no-junk drops)")?;
+                }
             }
             Kind::List { archive } | Kind::Test { archive } => {
                 writeln!(w, "archive:   {}", archive.display())?;
@@ -864,16 +923,41 @@ impl Job {
         Ok(())
     }
 
-    pub fn write_json_plan(&self, mut w: impl Write) -> io::Result<()> {
+    pub fn write_json_plan(
+        &self,
+        mut w: impl Write,
+        preview: Option<&crate::archive::ExtractPreview>,
+    ) -> io::Result<()> {
         let kind = match &self.kind {
             Kind::Create { sources, dest } => serde_json::json!({
                 "sources": sources.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
                 "destination": dest.display().to_string(),
             }),
-            Kind::Extract { archive, dest_dir } => serde_json::json!({
-                "archive": archive.display().to_string(),
-                "destination": dest_dir.display().to_string(),
-            }),
+            Kind::Extract { archive, dest_dir } => {
+                let mut operation = serde_json::json!({
+                    "archive": archive.display().to_string(),
+                    "destination": dest_dir.display().to_string(),
+                    "destination_rule": self.destination_rule.as_str(),
+                });
+                // U14: the machine plan carries the same top-level entries
+                // the TTY block shows.
+                if let Some(preview) = preview {
+                    operation["top_level"] = serde_json::json!(
+                        preview
+                            .tops
+                            .iter()
+                            .map(|top| serde_json::json!({
+                                "name": top.name,
+                                "type": if top.is_dir { "directory" } else { "file" },
+                                "entries": top.entries,
+                                "bytes": top.bytes,
+                                "junk": top.junk,
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                operation
+            }
             Kind::List { archive } | Kind::Test { archive } => serde_json::json!({
                 "archive": archive.display().to_string(),
             }),
@@ -1027,9 +1111,10 @@ impl Job {
                     exclude: &bench.exclude,
                     exclude_from: &bench.exclude_from,
                     allow_partial: false,
+                    junk: false,
                 },
             )?;
-            let (total, _) = crate::source::summarize_walked(&walked);
+            let total = crate::source::summarize_walked(&walked).logical_bytes;
             if total > MEMORY_LIMIT {
                 return Err(Error::usage(format!(
                     "--source-mode memory: corpus {} exceeds limit {} ({}); refusing to preload into RAM",
@@ -1066,6 +1151,9 @@ impl Job {
             conflict_policy: ConflictPolicy::Overwrite,
             in_place: false,
             raw_output_file: false,
+            destination_rule: crate::cli::DestinationRule::Explicit,
+            pack_profile: None,
+            pack_derived: false,
             metadata: MetadataPolicy::default(),
             strict_metadata: false,
             store_xattrs: false,
@@ -1083,6 +1171,8 @@ impl Job {
             strip_components: 0,
             dry_run: false,
             dry_run_json: false,
+            include_junk: false,
+            no_junk: false,
             remove: false,
             allow_partial: false,
             stats: bench.stats,

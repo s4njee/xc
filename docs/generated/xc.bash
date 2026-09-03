@@ -1,7 +1,7 @@
 # Generated from docs/help-source.toml; do not edit.
 _xc() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local jobs="pack list check unpack -x"
+  local jobs="pack list check unpack -x cat"
   COMPREPLY=( $(compgen -W "$jobs" -- "$cur") )
 }
 complete -F _xc xc
@@ -12,3 +12,4 @@ complete -F _xc xc
 #   check: Check an archive
 #   unpack: Restore safely
 #   member: Restore one selected member
+#   cat: Read one file member

@@ -9,9 +9,14 @@ Core jobs:
   xc unpack project.tar.zst                  Restore safely
   xc -x --member project/config.yml project.tar.zst ./restore Restore one file
 
-Safe defaults: unpack restores beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk.
+More commands:
+  xc cat project.tar.zst project/config.yml  Read one file
+
+Safe defaults: unpack restores a lone top-level folder as itself, else beside the archive into an isolated directory; existing paths are kept; extraction stages and commits transactionally; create fails closed if a requested source cannot be read or changes during the walk.
 
 Examples and profiles: `xc help examples`.
+
+More help: `xc help --all` for every flag, `xc help <job>` for one command.
 
 Send over SSH:
   xc --format tar.zst project - | ssh host 'xc -x --format tar.zst - /restore'

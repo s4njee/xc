@@ -36,7 +36,7 @@ sha2 = "0.10.9"
 tar = "0.4.46"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
-time = "0.3.47"
+time = { version = "0.3.47", features = ["local-offset"] }
 unicode-normalization = "0.1.25"
 walkdir = "2.5.0"
 zstd = { version = "0.13.3", features = ["zstdmt"] }
@@ -62,6 +62,10 @@ rar = ["dep:unrar-ng"]
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+# Already a runtime dependency; the interrupt tests need `kill(2)` directly,
+# because spawning `kill(1)` costs milliseconds per signal and the commit
+# window they aim at is shorter than that.
+libc = "0.2.175"
 predicates = "3.1.4"
 tempfile = "3.27.0"
 xattr = "1.6.1"

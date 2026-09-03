@@ -264,29 +264,78 @@ pub fn job_preflight(job: &crate::plan::Job) -> String {
     use crate::plan::Kind;
 
     match &job.kind {
-        Kind::Create { sources, dest } => format!(
-            "plan: pack {} {} → {} [{}+{}; complete-or-fail]",
-            sources.len(),
-            if sources.len() == 1 {
-                "source"
+        Kind::Create { sources, dest } => {
+            // U19: the profile word and the derived-name clause ride the
+            // round trip from `xc pack` (`--pack-profile` / `--pack-derived`),
+            // so the line names the profile and says when the name was
+            // xc's choice rather than the user's. The multi-source derived
+            // name comes from the current directory — the one most likely
+            // to surprise. Classic packs carry neither flag and read as
+            // before, with no clause at all.
+            let profile = job.pack_profile.as_deref().unwrap_or("balanced");
+            let line = if sources.len() == 1 {
+                format!(
+                    "plan: pack {} → {} [{}, {}]",
+                    sources[0].display(),
+                    dest.display(),
+                    job.container.as_str(),
+                    profile,
+                )
             } else {
-                "sources"
-            },
-            dest.display(),
-            job.container.as_str(),
-            job.codec.as_str(),
-        ),
-        Kind::Extract { archive, dest_dir } => format!(
-            "plan: unpack {} → {} [conflicts: {}; {}]",
-            archive.display(),
-            dest_dir.display(),
-            job.conflict_policy.as_str(),
-            if job.in_place {
-                "in-place, partial output possible"
+                // Name the sources: a count hides which trees are going in.
+                let names: Vec<String> = sources
+                    .iter()
+                    .map(|s| {
+                        let name = s.display().to_string();
+                        let name = name.strip_suffix('/').unwrap_or(&name);
+                        name.rsplit('/').next().unwrap_or(&name).to_string()
+                    })
+                    .collect();
+                format!(
+                    "plan: pack {} → {} [{}, {}]",
+                    names.join(" "),
+                    dest.display(),
+                    job.container.as_str(),
+                    profile,
+                )
+            };
+            if job.pack_derived {
+                let clause = if sources.len() > 1 {
+                    "(named after the current directory)"
+                } else {
+                    "(derived name)"
+                };
+                format!("{line} {clause}")
             } else {
-                "transactional"
+                line
             }
-        ),
+        }
+        Kind::Extract { archive, dest_dir } => {
+            // U9: the smart destination names the rule that chose it,
+            // because only xc-chosen names may be clever. The trailing
+            // slash is the directory the folder comes back as.
+            let dest = if job.destination_rule == crate::cli::DestinationRule::SingleTopDir {
+                format!("{}/", dest_dir.display())
+            } else {
+                dest_dir.display().to_string()
+            };
+            let line = format!(
+                "plan: unpack {} → {} [conflicts: {}; {}]",
+                archive.display(),
+                dest,
+                job.conflict_policy.as_str(),
+                if job.in_place {
+                    "in-place, partial output possible"
+                } else {
+                    "transactional"
+                }
+            );
+            if job.destination_rule == crate::cli::DestinationRule::SingleTopDir {
+                format!("{line} (the archive's one top-level folder)")
+            } else {
+                line
+            }
+        }
         Kind::List { archive } => format!("plan: list {} [no writes]", archive.display()),
         Kind::Test { archive } => format!("plan: check {} [no writes]", archive.display()),
     }
@@ -328,10 +377,11 @@ pub fn fmt_elapsed(d: Duration) -> String {
 /// What the run measured, for the closing receipt. Every field is optional
 /// because the containers differ in what they can report, and a receipt that
 /// omits a number is honest where one that prints zero is not.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Receipt {
-    /// Create: logical input bytes and the entry split, from the write path.
-    pub input: Option<(u64, crate::source::EntryCounts)>,
+    /// Create: logical input bytes, the entry split, and the junk report,
+    /// from the write path.
+    pub input: Option<crate::source::PackSummary>,
     /// Extract and check: what the read pass walked.
     pub read: crate::archive::ReadSummary,
     pub skipped: Option<u32>,
@@ -362,52 +412,101 @@ pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, receipt: &Receipt)
     match &job.kind {
         Kind::Create { dest, .. } => {
             let written = std::fs::metadata(dest).map(|metadata| metadata.len()).ok();
-            let body = match (receipt.input, written) {
+            // U12: the receipt names what the junk filter left out, but only
+            // when it left something out — a clean tree reads exactly as
+            // before.
+            let junk_tail = receipt
+                .input
+                .as_ref()
+                .and_then(|input| input.junk.receipt_fragment())
+                .map(|fragment| format!(", {fragment} (--include-junk keeps them)"))
+                .unwrap_or_default();
+            let body = match (receipt.input.as_ref(), written) {
                 // The interesting case: both ends of the pipe are known, so the
                 // receipt can answer "did this help?" without a second command.
-                (Some((logical, counts)), Some(out)) => format!(
-                    "packed {} — {} → {} ({}), {} entries, {}",
+                (Some(input), Some(out)) => format!(
+                    "packed {} — {} → {} ({}), {} entries, {}{}",
                     dest.display(),
-                    fmt_bytes(logical),
+                    fmt_bytes(input.logical_bytes),
                     fmt_bytes(out),
-                    fmt_saving(logical, out),
-                    fmt_count(counts.total),
+                    fmt_saving(input.logical_bytes, out),
+                    fmt_count(input.counts.total),
                     took,
+                    junk_tail,
                 ),
                 (None, Some(out)) => {
                     format!("packed {} ({}, {})", dest.display(), fmt_bytes(out), took)
                 }
                 _ => format!("packed {} ({})", dest.display(), took),
             };
-            format!("complete: {body}{tail}\nnext: xc check {}", dest.display())
+            format!(
+                "complete: {body}{tail}\nnext: xc check {}{}",
+                crate::shell::quote(dest),
+                crate::shell::unpastable_note(&[dest.as_path()])
+            )
         }
         Kind::Extract { archive, dest_dir } => {
-            let body = if receipt.read.counted() {
+            // U12: a restore keeps everything by default and says what it
+            // kept — the junk kinds only appear when some rode along.
+            let junk_tail = if receipt.read.junk_restored > 0 {
                 format!(
-                    "restored {} entries ({}) to {} in {}",
-                    fmt_count(receipt.read.entries),
-                    fmt_bytes(receipt.read.logical_bytes),
-                    dest_dir.display(),
-                    took,
+                    ", including {} OS-junk {} ({}) — --no-junk drops them",
+                    fmt_count(receipt.read.junk_restored),
+                    if receipt.read.junk_restored == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    },
+                    crate::junk::JunkKind::labels(receipt.read.junk_kinds).join(", "),
                 )
             } else {
+                String::new()
+            };
+            let body = if receipt.read.counted() {
+                // U11: a selective restore names what it took out of what
+                // it walked. The denominator is the validated member count;
+                // only the tar path knows it (see `ReadSummary::total`).
+                if job.selection.has_positive_selection() && receipt.read.total > 0 {
+                    format!(
+                        "restored {} of {} entries ({}) to {} in {}{}",
+                        fmt_count(receipt.read.entries),
+                        fmt_count(receipt.read.total),
+                        fmt_bytes(receipt.read.logical_bytes),
+                        dest_dir.display(),
+                        took,
+                        junk_tail,
+                    )
+                } else {
+                    format!(
+                        "restored {} entries ({}) to {} in {}{}",
+                        fmt_count(receipt.read.entries),
+                        fmt_bytes(receipt.read.logical_bytes),
+                        dest_dir.display(),
+                        took,
+                        junk_tail,
+                    )
+                }
+            } else {
                 format!(
-                    "unpacked {} → {} ({})",
+                    "unpacked {} → {} ({}){}",
                     archive.display(),
                     dest_dir.display(),
-                    took
+                    took,
+                    junk_tail,
                 )
             };
             format!(
-                "complete: {body}{tail}\nnext: xc check {}",
-                archive.display()
+                "complete: {body}{tail}\nnext: xc check {}{}",
+                crate::shell::quote(archive),
+                crate::shell::unpastable_note(&[archive.as_path()])
             )
         }
         Kind::List { archive } => format!(
-            "complete: listed {} ({}){tail}\nnext: xc check {}",
+            "complete: listed {} ({}){tail}\nnext: xc check {}{}",
             archive.display(),
             took,
-            archive.display(),
+            crate::shell::quote(archive),
+            crate::shell::unpastable_note(&[archive.as_path()])
         ),
         Kind::Test { archive } => {
             let body = if receipt.read.counted() {
@@ -422,8 +521,9 @@ pub fn job_receipt(job: &crate::plan::Job, elapsed: Duration, receipt: &Receipt)
                 format!("checked {} ({}), no problems", archive.display(), took)
             };
             format!(
-                "complete: {body}{tail}\nnext: xc unpack {}",
-                archive.display()
+                "complete: {body}{tail}\nnext: xc unpack {}{}",
+                crate::shell::quote(archive),
+                crate::shell::unpastable_note(&[archive.as_path()])
             )
         }
     }

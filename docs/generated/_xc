@@ -10,7 +10,8 @@ _xc() {
         'list:See what is inside' \
         'check:Check an archive' \
         'unpack:Restore safely' \
-        '-x:Restore one selected member' 
+        '-x:Restore one selected member' \
+        'cat:Read one file member' 
       ;;
   esac
 }

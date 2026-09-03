@@ -15,7 +15,7 @@ pub fn create(
     sources: &[PathBuf],
     dest: &Path,
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     note_gzip_threads(job);
     if !job.manifest {
@@ -33,12 +33,12 @@ pub fn create(
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: job.allow_partial,
+            junk: !job.include_junk,
         },
     )?;
 
     if let Some(slot) = io_summary {
-        let (logical, counts) = source::summarize_walked(&walked);
-        *slot = Some((logical, counts));
+        *slot = Some(source::summarize_walked(&walked));
     }
 
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
@@ -151,18 +151,20 @@ fn create_streaming(
     sources: &[PathBuf],
     dest: &Path,
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     let started = phases.is_some().then(Instant::now);
     let progress = crate::progress::Progress::compression(job);
     // U1: this path writes the first member before the tree has been walked,
     // so the total has to arrive from somewhere else. Count alongside, and let
-    // the bar promote itself when the answer lands.
+    // the bar promote itself when the answer lands. The counter walks with
+    // the same options as the real walk, junk filter included (U12).
     progress.attach_counter(crate::progress::count_in_background(
         sources,
         job.dereference,
         &job.exclude,
         &job.exclude_from,
+        !job.include_junk,
     ));
     let memory_cache = job.memory_cache.as_deref();
     let (skipped, summary, output) = if job.sink == Sink::Null {
@@ -222,7 +224,7 @@ pub fn create_stdout(
     job: &Job,
     sources: &[PathBuf],
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     note_gzip_threads(job);
     if !job.manifest {
@@ -238,6 +240,7 @@ pub fn create_stdout(
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: job.allow_partial,
+            junk: !job.include_junk,
         },
     )?;
     if let Some(slot) = io_summary {
@@ -300,7 +303,7 @@ fn create_streaming_stdout(
     job: &Job,
     sources: &[PathBuf],
     phases: Option<&mut Phases>,
-    io_summary: Option<&mut Option<(u64, crate::source::EntryCounts)>>,
+    io_summary: Option<&mut Option<source::PackSummary>>,
 ) -> Result<(Outcome, OutputSummary), Error> {
     let started = phases.is_some().then(Instant::now);
     let progress = crate::progress::Progress::compression(job);
@@ -435,7 +438,7 @@ fn write_tar_streaming<W: Write>(
     sources: &[PathBuf],
     progress: &crate::progress::Progress,
     memory_cache: Option<&HashMap<PathBuf, Vec<u8>>>,
-) -> Result<(W, u32, (u64, crate::source::EntryCounts)), Error> {
+) -> Result<(W, u32, crate::source::PackSummary), Error> {
     let mut builder = ::tar::Builder::new(writer);
     builder.follow_symlinks(job.dereference);
     builder.sparse(false);
@@ -443,13 +446,14 @@ fn write_tar_streaming<W: Write>(
     let mut skipped = 0u32;
     let mut logical = 0u64;
     let mut counts = crate::source::EntryCounts::default();
-    let (walk_skipped, _) = source::walk_stream(
+    let (walk_skipped, _, walk_junk) = source::walk_stream(
         sources,
         &WalkOptions {
             dereference: job.dereference,
             exclude: &job.exclude,
             exclude_from: &job.exclude_from,
             allow_partial: job.allow_partial,
+            junk: !job.include_junk,
         },
         |entry| {
             let meta =
@@ -489,7 +493,12 @@ fn write_tar_streaming<W: Write>(
     )?;
     skipped += walk_skipped;
     builder.finish()?;
-    Ok((builder.into_inner()?, skipped, (logical, counts)))
+    let summary = crate::source::PackSummary {
+        logical_bytes: logical,
+        counts,
+        junk: walk_junk,
+    };
+    Ok((builder.into_inner()?, skipped, summary))
 }
 
 /// Open a source file for archiving.

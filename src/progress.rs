@@ -559,8 +559,13 @@ impl Drop for Progress {
             // which would make `--verbose` appear to do nothing.
             bar.finish();
             // Move subsequent diagnostics (such as the completion receipt)
-            // below the persisted bar.
-            eprintln!();
+            // below the persisted bar — but only when a bar was actually
+            // drawn. Plain mode holds a hidden bar, and emitting the separator
+            // for it put a stray blank line on stderr for every redirected
+            // run, including ones that printed nothing else.
+            if self.render == Render::Bar {
+                eprintln!();
+            }
         }
     }
 }

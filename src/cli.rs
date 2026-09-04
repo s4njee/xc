@@ -444,8 +444,11 @@ pub struct PackCli {
     )]
     pub stats: Option<String>,
 
-    /// Delete sources after a successful create (requires --force if not a TTY)
-    #[arg(long, conflicts_with = "keep")]
+    /// Delete sources after a successful create (requires --force if not a TTY).
+    /// `--keep` lives only on the classic surface, so there is no sibling
+    /// flag to conflict with here; naming one trips clap's debug asserts
+    /// and `xc pack --help` panics in debug builds.
+    #[arg(long)]
     pub remove: bool,
 
     /// Print the inferred plan without writing

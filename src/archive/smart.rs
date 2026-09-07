@@ -61,6 +61,7 @@ fn describe(archive: &Path, error: Error) -> Error {
 
 /// Fold validated member `(name, is_dir)` pairs into the aunpack decision.
 /// Shared by the table-backed formats; tar streams instead.
+#[cfg(any(feature = "rar", test))]
 fn scan_names(names: impl IntoIterator<Item = (PathBuf, bool)>) -> Option<PathBuf> {
     let mut tops: Option<(PathBuf, bool)> = None;
     for (name, is_dir) in names {
@@ -105,6 +106,7 @@ fn finish(tops: Option<(PathBuf, bool)>) -> Option<PathBuf> {
 
 /// RAR tools do not emit `./`-prefixed members (established in U8), so the
 /// normalized names `members()` returns are already bare: strip 1.
+#[cfg(feature = "rar")]
 fn finish_rar(top: Option<PathBuf>) -> Option<SmartDest> {
     top.map(|top| SmartDest { top, strip: 1 })
 }
@@ -214,6 +216,9 @@ fn scan_tar(archive: &Path, reader: Box<dyn Read + Send>) -> Result<Option<Smart
     let mut prefix = Prefix::default();
     for entry in entries {
         let entry = entry.map_err(|e| describe(archive, Error::corrupt(e.to_string())))?;
+        if super::extract::is_tar_metadata(entry.header().entry_type()) {
+            continue;
+        }
         let raw = path_from_bytes(&entry.path_bytes());
         if sanitize::is_archive_root_name(&raw) {
             if !entry.header().entry_type().is_dir() {
@@ -241,8 +246,11 @@ fn scan_zip(archive: &Path, path: &Path) -> Result<Option<SmartDest>, Error> {
     let mut tops: Option<(PathBuf, bool)> = None;
     let mut prefix = Prefix::default();
     for index in 0..reader.len() {
+        // A8: names only, so read the central directory rather than
+        // decrypting — the scan must not need a password the destination
+        // rule has no way to ask for.
         let entry = reader
-            .by_index(index)
+            .by_index_raw(index)
             .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
         let stored = PathBuf::from(entry.name().replace('\\', "/"));
         if sanitize::is_archive_root_name(&stored) {

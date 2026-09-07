@@ -65,16 +65,6 @@ impl SparseMap {
     }
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd",
-))]
 /// Whether `meta` alone proves the file has no holes.
 ///
 /// A file with at least as many bytes allocated as it is long cannot contain
@@ -95,6 +85,16 @@ pub fn is_provably_dense(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
 pub fn detect_sparse_file(file: &File, meta: &std::fs::Metadata) -> io::Result<Option<SparseMap>> {
     let size = meta.len();
     if size == 0 {
@@ -207,7 +207,9 @@ fn seek_cmd(file: &File, offset: u64, whence: libc::c_int) -> io::Result<u64> {
     }
 }
 
+#[cfg(unix)]
 const SEEK_DATA: libc::c_int = libc::SEEK_DATA;
+#[cfg(unix)]
 const SEEK_HOLE: libc::c_int = libc::SEEK_HOLE;
 
 /// Copy every data run (never a hole) into a private unlinked spool file.
@@ -461,7 +463,10 @@ fn replay_packed_sparse<R: Read>(
     Ok(())
 }
 
-#[cfg(test)]
+// Every test here makes a genuine sparse file with `pwrite` past a hole and
+// reads `st_blocks` back, so the module as a whole is unix-only. Windows has
+// its own, much shorter, expectation below.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::source::SourceSnapshot;
@@ -791,5 +796,29 @@ mod tests {
         );
         // The 512KB middle run and ~4MiB tail must not consume file blocks.
         assert!(alloc_blocks(&out_path) * 512 < logical, "holes stay holes");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Windows reports every file dense. `FSCTL_QUERY_ALLOCATED_RANGES` could
+    /// do better; until it exists, holes become zero bytes in the archive,
+    /// which is the portable fallback the module comment describes.
+    #[test]
+    fn every_file_reports_dense() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&[7u8; 4096]).unwrap();
+        file.set_len(1 << 20).unwrap();
+        drop(file);
+
+        let file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        assert!(detect_sparse_file(&file, &meta).unwrap().is_none());
+        assert!(!is_provably_dense(&meta));
     }
 }

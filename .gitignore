@@ -1,2 +1,5 @@
 /target
 corpora/
+
+.commandcode/
+.DS_Store

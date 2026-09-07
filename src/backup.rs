@@ -2225,7 +2225,46 @@ fn lock_owner_alive(path: &Path) -> Result<Option<bool>, Error> {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        if pid < 0 {
+            return Ok(None);
+        }
+        // The counterpart of `kill(pid, 0)`: ask for the weakest possible
+        // handle on the process and read the answer from whether it opens.
+        // `PROCESS_QUERY_LIMITED_INFORMATION` exists precisely so a caller can
+        // do this without the rights needed to inspect or affect the process.
+        //
+        // SAFETY: a plain Win32 call with a scalar pid; the handle it returns
+        // is closed immediately below and is never shared.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+        if !handle.is_null() {
+            // SAFETY: `handle` was just opened by this thread and is not used
+            // again after the close.
+            unsafe { CloseHandle(handle) };
+            return Ok(Some(true));
+        }
+        // SAFETY: reads the calling thread's own last-error value.
+        match unsafe { GetLastError() } {
+            // No such process id: the owner is gone and the lock is stale.
+            ERROR_INVALID_PARAMETER => Ok(Some(false)),
+            // It exists; this process just may not query it. Same reading as
+            // `EPERM` on unix.
+            ERROR_ACCESS_DENIED => Ok(Some(true)),
+            // Anything else is not an answer, and a lock is not something to
+            // guess about.
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         Ok(None)
@@ -3203,14 +3242,19 @@ fn materialize_entry(source: &Path, target: &Path, kind: &str) -> Result<(), Err
         }
         "directory" => fs::create_dir_all(target).map_err(Error::Io)?,
         "symlink" => {
-            let link = fs::read_link(source).map_err(|error| Error::io_path(source, error))?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(link, target)
-                .map_err(|error| Error::io_path(target, error))?;
             #[cfg(not(unix))]
-            return Err(Error::usage(
-                "incremental symlink staging is unsupported on this platform",
-            ));
+            {
+                let _ = source;
+                return Err(Error::usage(
+                    "incremental symlink staging is unsupported on this platform",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let link = fs::read_link(source).map_err(|error| Error::io_path(source, error))?;
+                std::os::unix::fs::symlink(link, target)
+                    .map_err(|error| Error::io_path(target, error))?;
+            }
         }
         _ => {
             return Err(Error::usage(

@@ -423,6 +423,10 @@ fn extract_into(
     }
 }
 
+// One entry, one call: the eight arguments are the reader, the writer, and the
+// six pieces of per-archive state a 7z member touches. Bundling them into a
+// struct would add a type with one use.
+#[allow(clippy::too_many_arguments)]
 fn handle_entry(
     entry: &ArchiveEntry,
     data: &mut dyn Read,
@@ -441,7 +445,9 @@ fn handle_entry(
     // writing, and is nothing to decode when verifying.
     let normalized = match sanitize::normalize_member_or_root(&stored)? {
         sanitize::RootOrMember::Root if entry.is_directory() => {
-            if opts.write {
+            // A4: mtime only (as it already was) and only when nothing is
+            // stripped, matching the tar path.
+            if opts.write && opts.strip_components == 0 {
                 directories.push(DirectoryMetadata {
                     path: target
                         .as_ref()
@@ -465,15 +471,19 @@ fn handle_entry(
         }
         sanitize::RootOrMember::Member(normalized) => normalized,
     };
-    // U12: --no-junk pretends junk members are not in the archive (see
-    // the tar path for the ordering rationale).
-    if opts.no_junk && crate::junk::is_junk(&normalized) {
-        io::copy(data, &mut io::sink())?;
-        return Ok(true);
-    }
     if opts.selection.decision(&normalized) != Decision::Include {
         io::copy(data, &mut io::sink())?;
         return Ok(false);
+    }
+    // U12: --no-junk pretends junk members are not in the archive.
+    // Counted only once the member has been *selected*: a positive
+    // `--only` that never asked for the junk must not report it as
+    // skipped, or a clean restore of one file exits 2 over members
+    // nobody wanted. An exact `--member` request for a junk name is
+    // selected, so it still skips-and-counts as U12 decided.
+    if opts.no_junk && crate::junk::is_junk(&normalized) {
+        io::copy(data, &mut io::sink())?;
+        return Ok(true);
     }
     let Some(rel) = super::smart::apply_strip(&stored, &normalized, opts.strip_components)? else {
         io::copy(data, &mut io::sink())?;
@@ -744,6 +754,11 @@ fn add_entries_serial<W: Write + Seek>(
     let mut skipped = 0;
     let mut tracker = crate::links::HardLinkTracker::new();
     for entry in entries {
+        // E1-S5: per-entry cancellation. The error unwinds to the
+        // `TempGuard` that removes the partial archive.
+        if super::was_interrupted() {
+            return Err(Error::Interrupted);
+        }
         log_entry(job, entry, progress);
         match add_entry(writer, job, entry, &mut tracker, memory_cache, progress) {
             Ok(AddEntryOutcome::Written { dropped }) => {
@@ -796,6 +811,11 @@ fn add_entries_parallel<W: Write + Seek>(
     let mut ready: Vec<Result<Ready, Error>> = Vec::new();
 
     for entry in entries {
+        // E1-S5: per-entry cancellation. The error unwinds to the
+        // `TempGuard` that removes the partial archive.
+        if super::was_interrupted() {
+            return Err(Error::Interrupted);
+        }
         log_entry(job, entry, progress);
         let (plan, dropped) = match plan_entry(job, entry, &mut tracker) {
             Ok(planned) => planned,
@@ -1077,7 +1097,7 @@ fn sz_corrupt(path: &Path, err: sevenz_rust2::Error) -> Error {
     Error::corrupt(format!("{}: {err}", path.display()))
 }
 
-fn sz_password(path: &Path, err: sevenz_rust2::Error) -> Error {
+pub(crate) fn sz_password(path: &Path, err: sevenz_rust2::Error) -> Error {
     match err {
         sevenz_rust2::Error::PasswordRequired => Error::usage(format!(
             "{}: password required; use --password-file, --password-env, --password-fd, or --password-prompt",
@@ -1131,7 +1151,7 @@ mod tests {
                 in_place: false,
                 metadata: crate::plan::MetadataPolicy::default(),
                 strict_metadata: false,
-                selection: &Selection::from_cli(&[], &[], &[], false, &[], &[]).unwrap(),
+                selection: &Selection::from_cli(&[], &[], &[], false, &[], &[], false).unwrap(),
                 password: None,
                 buf_size: 1 << 20,
                 no_junk: false,

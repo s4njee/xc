@@ -38,7 +38,7 @@ pub fn create(
     )?;
 
     if let Some(slot) = io_summary {
-        *slot = Some(source::summarize_walked(&walked));
+        *slot = Some(source::summarize_walked_linked(&walked, !job.dereference));
     }
 
     let walk_dur = walk_start.map(|t| t.elapsed()).unwrap_or_default();
@@ -244,7 +244,7 @@ pub fn create_stdout(
         },
     )?;
     if let Some(slot) = io_summary {
-        *slot = Some(source::summarize_walked(&walked));
+        *slot = Some(source::summarize_walked_linked(&walked, !job.dereference));
     }
     let walk_dur = walk_start
         .map(|started| started.elapsed())
@@ -375,6 +375,13 @@ fn write_tar<W: Write>(
     let mut seen_inos: HashMap<(u64, u64), PathBuf> = HashMap::new();
 
     for entry in &walked.entries {
+        // E1-S5: the one cancellation check on the pack side. Returning an
+        // error here rather than breaking is deliberate -- the caller's
+        // `TempGuard` is what removes the half-written archive, and it only
+        // runs its cleanup when the pack does not succeed.
+        if super::was_interrupted() {
+            return Err(Error::Interrupted);
+        }
         // The walk already recorded this; re-`stat`ing purely to report a size
         // cost one syscall per entry, even under `-q` where nothing reads it.
         let size = Some(if entry.snapshot.is_file() {
@@ -432,6 +439,26 @@ fn write_tar<W: Write>(
     Ok((inner, skipped))
 }
 
+/// Whether this entry is a further name for an inode already written, so its
+/// data is about to be stored as a link header rather than a copy. Mirrors the
+/// condition in [`append_entry`], and reads the same map.
+///
+/// The identity comes from the walk snapshot, which captured `nlink` alongside
+/// the rest of the metadata, so asking costs nothing. `hard_link_id` is `None`
+/// for a file with a single name -- which cannot be a repeat -- and `None` off
+/// unix, where `append_entry` writes no link headers at all and every name
+/// really does carry its own copy of the data.
+fn repeats_a_hard_link(
+    job: &Job,
+    snapshot: &source::SourceSnapshot,
+    seen_inos: &HashMap<(u64, u64), PathBuf>,
+) -> bool {
+    !job.dereference
+        && snapshot
+            .hard_link_id()
+            .is_some_and(|id| seen_inos.contains_key(&id))
+}
+
 fn write_tar_streaming<W: Write>(
     writer: W,
     job: &Job,
@@ -456,20 +483,40 @@ fn write_tar_streaming<W: Write>(
             junk: !job.include_junk,
         },
         |entry| {
-            let meta =
-                fs::symlink_metadata(&entry.src).map_err(|e| Error::io_path(&entry.src, e))?;
+            // E1-S5, streaming twin of the check in `write_tar`. The walk
+            // stops on the first error, and the `TempGuard` above removes the
+            // partial archive on the way out.
+            if super::was_interrupted() {
+                return Err(Error::Interrupted);
+            }
+            // Streaming twin of the reuse in `write_tar`: the walk already
+            // recorded what this entry is and how big it is, and re-`stat`ing
+            // purely to classify it cost one syscall per entry on the default
+            // pack path, even under `-q` where nothing reads the tally.
+            let file_type = entry.snapshot.file_type();
             counts.total += 1;
-            if meta.is_dir() {
+            if file_type.is_dir() {
                 counts.dirs += 1;
-            } else if meta.file_type().is_symlink() {
+            } else if file_type.is_symlink() {
                 counts.symlinks += 1;
             } else {
                 counts.files += 1;
-                if meta.is_file() {
-                    logical += meta.len();
+                // A hard link's data is written once: `append_entry` gives the
+                // second and later names of an inode a link header with no
+                // payload. Charging the size again would report an input the
+                // archive never held, and a compression ratio to match (U4).
+                // `seen_inos` is the table `append_entry` is about to add this
+                // entry to, so the answer here is the writer's own, not a
+                // second guess at it.
+                if file_type.is_file() && !repeats_a_hard_link(job, &entry.snapshot, &seen_inos) {
+                    logical += entry.snapshot.len();
                 }
             }
-            let size = if meta.is_file() { meta.len() } else { 0 };
+            let size = if file_type.is_file() {
+                entry.snapshot.len()
+            } else {
+                0
+            };
             progress.log_entry(job, entry.name.display(), Some(size));
             progress.set_message(entry.name.display());
             progress.entry_done();
@@ -520,6 +567,19 @@ fn open_source(path: &Path) -> Result<File, Error> {
     }
     #[cfg(not(unix))]
     {
+        // No `O_NOFOLLOW`. The nearest honest equivalent is to ask what is at
+        // the path and refuse a link immediately before opening it: that turns
+        // the common case of a swapped entry into the same plain error unix
+        // gets, but the check is not atomic with the open, so it narrows the
+        // window rather than closing it. The snapshot check on the resulting
+        // handle still has to agree afterwards, which is what catches the rest.
+        let meta = fs::symlink_metadata(path).map_err(|e| Error::io_path(path, e))?;
+        if meta.is_symlink() {
+            return Err(Error::io_path(
+                path,
+                io::Error::other("source changed while it was being archived"),
+            ));
+        }
         File::open(path).map_err(|e| Error::io_path(path, e))
     }
 }

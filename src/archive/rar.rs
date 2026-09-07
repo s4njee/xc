@@ -157,14 +157,18 @@ pub fn extract(
         };
         let size = entry.unpacked_size;
 
-        // U12: --no-junk pretends junk members are not in the archive (see
-        // the tar path for the ordering rationale).
-        if job.no_junk && crate::junk::is_junk(&normalized) {
+        let selected = job.selection.decision(&normalized) == Decision::Include;
+        // U12: --no-junk pretends junk members are not in the archive.
+        // Counted only once the member has been *selected*: a positive
+        // `--only` that never asked for the junk must not report it as
+        // skipped, or a clean restore of one file exits 2 over members
+        // nobody wanted. An exact `--member` request for a junk name is
+        // selected, so it still skips-and-counts as U12 decided.
+        if selected && job.no_junk && crate::junk::is_junk(&normalized) {
             skipped += 1;
             opened = header.skip().map_err(|e| rar_error(archive, e))?;
             continue;
         }
-        let selected = job.selection.decision(&normalized) == Decision::Include;
         let rel = super::smart::apply_strip(&stored, &normalized, job.strip_components)?;
         let Some(rel) = rel.filter(|_| selected) else {
             opened = header.skip().map_err(|e| rar_error(archive, e))?;

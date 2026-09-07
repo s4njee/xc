@@ -24,6 +24,7 @@ mod tests {
                 threads: 1,
                 long: None,
                 extreme: false,
+                block_size: None,
             },
         );
         encoder.write_all(b"hello bzip2").unwrap();

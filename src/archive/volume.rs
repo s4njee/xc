@@ -191,7 +191,11 @@ fn numbered_base(path: &Path) -> Option<(PathBuf, Option<u64>)> {
     Some((path.with_file_name(base), Some(number)))
 }
 
-fn part_path(path: &Path, index: u64, width: usize) -> PathBuf {
+/// `NAME.001`, with `width` digits.
+///
+/// `pub(crate)` for `engine::volume_plan`, which has to name the same parts
+/// this writes without writing any of them.
+pub(crate) fn part_path(path: &Path, index: u64, width: usize) -> PathBuf {
     path.with_file_name(format!(
         "{}.{}",
         path.file_name()

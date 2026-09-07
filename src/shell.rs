@@ -18,11 +18,11 @@ use std::path::Path;
 pub fn quote(path: &Path) -> String {
     #[cfg(windows)]
     {
-        return quote_windows(path);
+        quote_windows(path)
     }
     #[cfg(not(windows))]
     {
-        return quote_unix(path);
+        quote_unix(path)
     }
 }
 
@@ -50,10 +50,7 @@ fn quote_unix(path: &Path) -> String {
     // same relative file and parses as a positional. Absolute paths never
     // start with a dash.
     let prefixed: Vec<u8> = if bytes.first() == Some(&b'-') {
-        [b'.', b'/']
-            .into_iter()
-            .chain(bytes.iter().copied())
-            .collect()
+        (*b"./").into_iter().chain(bytes.iter().copied()).collect()
     } else {
         bytes.to_vec()
     };
@@ -89,6 +86,7 @@ fn needs_no_quotes(text: &str) -> bool {
 }
 
 /// Single-quote with the standard `'\''` escape for embedded quotes.
+#[cfg(not(windows))]
 fn quote_str(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('\'');
@@ -106,6 +104,7 @@ fn quote_str(text: &str) -> String {
 
 /// Non-UTF-8 bytes render as `\xNN` inside quotes: visibly escaped, and
 /// visibly not the original name (see [`is_pastable`]).
+#[cfg(not(windows))]
 fn escape_bytes(bytes: &[u8]) -> String {
     let mut out = String::from("'");
     for byte in bytes {

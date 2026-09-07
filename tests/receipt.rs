@@ -146,3 +146,43 @@ fn kept_members_are_reported_apart_from_skipped_ones() {
         "{text}"
     );
 }
+
+/// A plain `tar` compresses nothing, so its receipt has to hand back roughly
+/// the input it was given. Hard links used to break that: the input was
+/// charged once per name while the archive stored the data once, and the
+/// difference was reported as compression that never happened.
+#[cfg(unix)]
+#[test]
+fn a_plain_tar_of_hard_links_claims_no_compression() {
+    let dir = tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("a.bin"), vec![0x5Au8; 1024 * 1024]).unwrap();
+    for name in ["b.bin", "c.bin"] {
+        fs::hard_link(tree.join("a.bin"), tree.join(name)).unwrap();
+    }
+
+    let text = stderr_of(
+        xc().current_dir(dir.path())
+            .args(["--tar", "tree", "hl.tar"]),
+    );
+    let receipt = text
+        .lines()
+        .find(|line| line.contains("complete: packed"))
+        .unwrap_or_else(|| panic!("no receipt in: {text}"))
+        .to_string();
+
+    // `input → archive (pp%, r×)`. Tar adds headers and padding, so the
+    // archive is a shade larger than its input; it is never a third of it.
+    let factor: f64 = receipt
+        .split_once('×')
+        .and_then(|(head, _)| head.rsplit_once(", "))
+        .map(|(_, number)| number.trim().parse().expect("a compression factor"))
+        .unwrap_or_else(|| panic!("no compression factor in: {receipt}"));
+    assert!(
+        (0.95..=1.05).contains(&factor),
+        "a plain tar cannot compress: {receipt}"
+    );
+    assert!(receipt.contains("1.00 MiB → "), "{receipt}");
+    assert!(receipt.contains("4 entries"), "{receipt}");
+}

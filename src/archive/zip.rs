@@ -137,6 +137,11 @@ fn write_entries<W: Write + Seek>(
     let mut dropped = 0;
     let mut tracker = crate::links::HardLinkTracker::new();
     for entry in entries {
+        // E1-S5: per-entry cancellation. The error unwinds to the
+        // `TempGuard` that removes the partial archive.
+        if super::was_interrupted() {
+            return Err(Error::Interrupted);
+        }
         let size = fs::symlink_metadata(&entry.src).ok().map(|metadata| {
             if metadata.is_file() {
                 metadata.len()
@@ -348,10 +353,18 @@ pub fn extract(
         let is_dir = entry.is_dir();
         let normalized = match sanitize::normalize_member_or_root(&stored)? {
             sanitize::RootOrMember::Root if is_dir => {
-                directories.push(DirectoryMetadata {
-                    path: target.final_root().to_path_buf(),
-                    metadata: zip_restore_metadata(entry.unix_mode(), entry.last_modified()),
-                });
+                // A4: mtime only, and only when nothing is stripped — see
+                // the tar path for why the root's mode is not the
+                // archive's to set.
+                if job.strip_components == 0 {
+                    directories.push(DirectoryMetadata {
+                        path: target.final_root().to_path_buf(),
+                        metadata: RestoreMetadata {
+                            mode: None,
+                            ..zip_restore_metadata(entry.unix_mode(), entry.last_modified())
+                        },
+                    });
+                }
                 io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
                 continue;
             }
@@ -360,15 +373,19 @@ pub fn extract(
             }
             sanitize::RootOrMember::Member(normalized) => normalized,
         };
-        // U12: --no-junk pretends junk members are not in the archive (see
-        // the tar path for the ordering rationale).
+        if job.selection.decision(&normalized) != Decision::Include {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
+            continue;
+        }
+        // U12: --no-junk pretends junk members are not in the archive.
+        // Counted only once the member has been *selected*: a positive
+        // `--only` that never asked for the junk must not report it as
+        // skipped, or a clean restore of one file exits 2 over members
+        // nobody wanted. An exact `--member` request for a junk name is
+        // selected, so it still skips-and-counts as U12 decided.
         if job.no_junk && crate::junk::is_junk(&normalized) {
             io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
             skipped += 1;
-            continue;
-        }
-        if job.selection.decision(&normalized) != Decision::Include {
-            io::copy(&mut entry, &mut io::sink()).map_err(|e| zip_corrupt(archive, e))?;
             continue;
         }
         let Some(rel) = super::smart::apply_strip(&stored, &normalized, job.strip_components)?

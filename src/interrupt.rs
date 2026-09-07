@@ -15,9 +15,51 @@ use crate::stats::{fmt_count, fmt_elapsed};
 use indicatif::ProgressBar;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// A per-job stop signal.
+///
+/// The process-global `INTERRUPTED` flag in [`crate::archive`] answers "did
+/// someone press Ctrl-C in this process", which is the only question a
+/// single-job command-line run can ask. An embedder runs several jobs in one
+/// process and needs to stop exactly one of them, so every job carries a token
+/// of its own ([`crate::plan::Job::cancel`]) and the work loops consult it
+/// alongside the global flag.
+///
+/// Cloning shares the flag: a `CancelToken` handed to a UI thread and the one
+/// travelling on the `Job` are the same signal. Tripping it is one-way — a
+/// cancelled job is finished, not paused (a pause gate is a later story).
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the job carrying this token to stop at its next check point.
+    ///
+    /// Safe to call from any thread, including a signal handler thread, and
+    /// safe to call more than once.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Whether two handles name the same signal rather than merely two
+    /// untripped tokens. Used to take exactly one token off the live list when
+    /// a job ends; `PartialEq` is deliberately not implemented, because
+    /// comparing two tokens by *state* is a different and much more tempting
+    /// question with a much worse answer.
+    pub fn same_signal(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// What the job was doing, and the facts that change what stopping it means.
 #[derive(Debug, Clone)]
@@ -46,7 +88,29 @@ pub enum Left {
     /// A second Ctrl-C landed inside the commit, which is the one window where
     /// stopping cannot be made clean.
     AbandonedCommit,
+    /// The destination was already renamed into place. What the key press
+    /// caught was one of the steps that only run *after* a successful write —
+    /// the volume split, the omission report, `--remove` — so the archive is
+    /// on disk and `Cleaned`'s "was not written" would be a lie. Which of
+    /// those steps it was is carried by `PHASE`, because each leaves the
+    /// filesystem in a different shape.
+    Committed,
 }
+
+/// The destination does not exist yet; an interrupt here leaves nothing.
+const PHASE_BUILDING: u8 = 0;
+/// `commit_temp` renamed the temporary into place: complete and readable.
+const PHASE_WRITTEN: u8 = 1;
+/// Mid `volume::split`: the whole archive *and* some of its parts are on disk.
+const PHASE_SPLITTING: u8 = 2;
+/// The split finished, which removes the unsplit archive — so the destination
+/// path is deliberately gone and only the numbered parts remain.
+const PHASE_SPLIT: u8 = 3;
+/// `--remove` has stopped asking and started deleting the sources.
+const PHASE_REMOVING: u8 = 4;
+
+/// No verdict has been published yet.
+const VERDICT_UNSET: u8 = u8::MAX;
 
 struct Registration {
     activity: Activity,
@@ -61,6 +125,18 @@ static CURRENT: Mutex<Option<Registration>> = Mutex::new(None);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// One report per job. The handler thread reports and then exits 130, but that
+/// `exit` does not stop the working thread, which can reach `main`'s error
+/// branch and report too — printing two lines that said opposite things about
+/// once in thirty abandoned commits, even under `-q`. A mutex rather than a
+/// flag because the losing thread has to *wait* for the winner's line — see
+/// [`report`].
+static REPORTED: Mutex<bool> = Mutex::new(false);
+/// How far past "still writing" the job had got when the key was pressed.
+static PHASE: AtomicU8 = AtomicU8::new(PHASE_BUILDING);
+/// The handler's verdict, published *before* the flag the working thread
+/// watches, so whichever of the two prints first prints the same sentence.
+static VERDICT: AtomicU8 = AtomicU8::new(VERDICT_UNSET);
 /// Milliseconds from the job's start to the key press, stamped before the
 /// handler starts deleting anything. Removing a large staging tree takes real
 /// time — 1.4 s for 8,000 files — and reporting that as part of the run said
@@ -73,6 +149,11 @@ pub fn register(activity: Activity) {
     ENTRIES.store(0, Ordering::Relaxed);
     TOTAL.store(0, Ordering::Relaxed);
     COMMIT_WARNED.store(false, Ordering::Relaxed);
+    if let Ok(mut reported) = REPORTED.lock() {
+        *reported = false;
+    }
+    PHASE.store(PHASE_BUILDING, Ordering::SeqCst);
+    VERDICT.store(VERDICT_UNSET, Ordering::SeqCst);
     STAMP_MS.store(u64::MAX, Ordering::Relaxed);
     if let Ok(mut slot) = CURRENT.lock() {
         *slot = Some(Registration {
@@ -135,6 +216,72 @@ pub fn stamp() {
     }
 }
 
+/// The destination is renamed into place and complete. Everything after this
+/// point — the volume split, the omission report, `--remove` — runs with a real
+/// archive on disk, so an interrupt there must stop claiming there is none.
+pub fn mark_written() {
+    PHASE.store(PHASE_WRITTEN, Ordering::SeqCst);
+}
+
+/// Splitting the committed archive into numbered parts. Both the whole file
+/// and a prefix of the parts exist while this runs.
+pub fn mark_splitting_volumes() {
+    PHASE.store(PHASE_SPLITTING, Ordering::SeqCst);
+}
+
+/// The split is done, which deleted the unsplit archive. The destination path
+/// is meant to be absent now, so `mark_written`'s wording would misname things.
+pub fn mark_split() {
+    PHASE.store(PHASE_SPLIT, Ordering::SeqCst);
+}
+
+/// `--remove` has stopped asking and started deleting.
+pub fn mark_removing_sources() {
+    PHASE.store(PHASE_REMOVING, Ordering::SeqCst);
+}
+
+/// What an interrupt right now would have left, judged from the phase alone.
+/// The handler overrides this for the one case a phase cannot see — a second
+/// Ctrl-C inside an unpack's commit — through [`record`].
+pub fn verdict() -> Left {
+    match VERDICT.load(Ordering::SeqCst) {
+        VERDICT_UNSET => match PHASE.load(Ordering::SeqCst) {
+            PHASE_BUILDING => Left::Cleaned,
+            _ => Left::Committed,
+        },
+        code => decode(code),
+    }
+}
+
+/// Publish the handler's verdict. Called before `INTERRUPTED` is set, so a
+/// working thread that notices the interrupt and races ahead to `main`'s error
+/// branch describes the same state the handler would have. First writer wins:
+/// what the *first* honoured Ctrl-C found is what gets described.
+pub fn record(left: Left) {
+    let _ = VERDICT.compare_exchange(
+        VERDICT_UNSET,
+        encode(left),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+}
+
+fn encode(left: Left) -> u8 {
+    match left {
+        Left::Cleaned => 0,
+        Left::AbandonedCommit => 1,
+        Left::Committed => 2,
+    }
+}
+
+fn decode(code: u8) -> Left {
+    match code {
+        1 => Left::AbandonedCommit,
+        2 => Left::Committed,
+        _ => Left::Cleaned,
+    }
+}
+
 /// True once the commit window has already absorbed one Ctrl-C.
 pub fn commit_warned() -> bool {
     COMMIT_WARNED.load(Ordering::Relaxed)
@@ -156,6 +303,25 @@ pub fn warn_committing() {
 /// One line saying what stopped and what it left. Printed even under `-q`:
 /// this is the state of the user's filesystem, not progress chatter.
 pub fn report(left: Left) {
+    // Exactly one line per job. Both the handler thread and the working thread
+    // legitimately arrive here — the handler's `exit(130)` does not stop the
+    // worker — and unguarded they sometimes both printed, which under `-q`
+    // meant two contradictory lines and nothing else to arbitrate them.
+    //
+    // The lock is held across the whole report rather than just the flag flip.
+    // A bare `swap` guard is not enough: the handler calls `exit(130)` the
+    // instant this returns, so a loser that returned early could kill the
+    // process while the winner was still formatting, and the run printed no
+    // interrupt line at all. Blocking here makes the loser wait for the
+    // winner's line to reach the fd before the exit can happen.
+    let mut reported = match REPORTED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if *reported {
+        return;
+    }
+    *reported = true;
     let Ok(slot) = CURRENT.lock() else {
         emit("xc: interrupted".to_string());
         return;
@@ -208,6 +374,37 @@ fn describe(activity: &Activity, left: Left) -> String {
                     "{} is in an unknown state — the commit was abandoned{kept}",
                     crate::shell::quote(dest)
                 ),
+                // Past the rename. `volume::split`, the omission report and
+                // `--remove` all run here, and each leaves a different shape
+                // of filesystem — the old "was not written" contradicted all
+                // three, most visibly by naming an archive that `ls` showed.
+                Left::Committed => match PHASE.load(Ordering::SeqCst) {
+                    // The split writes parts beside the whole archive and
+                    // deletes the archive last, so both are on disk now.
+                    // Hedged like the abandoned commit: which parts are
+                    // complete is not something this process can vouch for.
+                    PHASE_SPLITTING => format!(
+                        "{} was written, but splitting it into volume parts was interrupted — the parts beside it may be incomplete{kept}",
+                        crate::shell::quote(dest)
+                    ),
+                    // The split removed the unsplit archive on its way out, so
+                    // naming `dest` as present would send the user looking for
+                    // a file that is supposed to be gone.
+                    PHASE_SPLIT => format!(
+                        "{} was written and split into volume parts{kept}",
+                        crate::shell::quote(dest)
+                    ),
+                    // The one window where the sources are not simply kept.
+                    // How many are already gone is not knowable from here.
+                    PHASE_REMOVING => format!(
+                        "{} was written; removing the sources was interrupted — some may already be gone",
+                        crate::shell::quote(dest)
+                    ),
+                    _ => format!(
+                        "{} was written and is complete{kept}",
+                        crate::shell::quote(dest)
+                    ),
+                },
             }
         }
         Activity::Unpack {
@@ -238,6 +435,13 @@ fn describe(activity: &Activity, left: Left) -> String {
             Left::AbandonedCommit => format!(
                 "the commit was abandoned after {}; {} may be incomplete or absent — unpack again into a fresh directory",
                 entries_phrase(),
+                crate::shell::quote(dest)
+            ),
+            // Unreachable today: only `commit_temp` — the pack path — marks a
+            // commit. A staged restore commits through the journal, which can
+            // still roll itself back, so it stays `Cleaned`.
+            Left::Committed => format!(
+                "{} was created; the interrupt landed after the restore finished",
                 crate::shell::quote(dest)
             ),
         },

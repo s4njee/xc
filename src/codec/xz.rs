@@ -82,7 +82,10 @@ pub fn encoder<W: Write>(writer: W, opts: &Tuning) -> io::Result<XzEncoder<W>> {
     if opts.threads > 1 {
         match MtStreamBuilder::new()
             .threads(opts.threads)
-            .block_size(resolved_block_size(level))
+            .block_size(
+                opts.block_size
+                    .unwrap_or_else(|| resolved_block_size(level)),
+            )
             .preset(preset)
             .check(Check::Crc64)
             .encoder()
@@ -116,6 +119,7 @@ mod tests {
                 threads: 1,
                 long: None,
                 extreme: false,
+                block_size: None,
             },
         )
         .unwrap();
@@ -156,6 +160,7 @@ mod tests {
                 threads: 2,
                 long: None,
                 extreme: false,
+                block_size: None,
             },
         )
         .unwrap();

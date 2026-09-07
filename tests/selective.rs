@@ -7,6 +7,7 @@
 use assert_cmd::Command;
 use std::fs;
 use std::path::Path;
+use std::process::Command as StdCommand;
 use tempfile::tempdir;
 
 fn xc() -> Command {
@@ -240,4 +241,188 @@ fn completions_cover_cat() {
         let text = fs::read_to_string(file).unwrap();
         assert!(text.contains("cat"), "{file} has no cat completion");
     }
+}
+
+// ---------------------------------------------------------------------------
+// `xc cat` fails closed on the whole archive, the way `xc list` does.
+//
+// A tar is a one-shot stream, so `cat` used to stop decoding the moment it
+// found the wanted member and never saw what came after it: an unsafe or
+// duplicate member later in the archive was refused by `list` and `check` and
+// waved through by `cat`.
+
+/// Write one ustar member. A miniature of the fixture writer in
+/// `tests/root_entry.rs`, because hostile names cannot come from `xc pack`.
+fn tar_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    assert!(name.len() < 100, "test writer takes short names");
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    let field = |header: &mut [u8], at: usize, value: &str| {
+        let bytes = value.as_bytes();
+        header[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    field(&mut header, 100, "0000644 ");
+    field(&mut header, 124, &format!("{:011o} ", data.len()));
+    field(&mut header, 136, &format!("{:011o} ", 1_700_000_000u64));
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar ");
+    // Checksum over the header with the checksum field itself blank.
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|b| *b as u32).sum();
+    field(&mut header, 148, &format!("{sum:06o}\0 "));
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(512) {
+        out.push(0);
+    }
+}
+
+fn write_tar(dir: &Path, name: &str, members: &[(&str, &[u8])]) {
+    let mut out = Vec::new();
+    for (member, data) in members {
+        tar_member(&mut out, member, data);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    fs::write(dir.join(name), out).unwrap();
+}
+
+/// An escaping member *after* the wanted one is refused, with `list`'s message
+/// and `list`'s exit code, and nothing reaches stdout.
+#[test]
+fn cat_refuses_unsafe_member_later_in_the_tar() {
+    let dir = tempdir().unwrap();
+    write_tar(
+        dir.path(),
+        "unsafe.tar",
+        &[("d/ok.txt", b"ok\n"), ("../evil.txt", b"evil\n")],
+    );
+
+    // The verdict `cat` has to match.
+    let listed = xc()
+        .current_dir(dir.path())
+        .args(["list", "unsafe.tar"])
+        .assert()
+        .failure();
+    assert_eq!(listed.get_output().status.code(), Some(4));
+
+    let asserted = xc()
+        .current_dir(dir.path())
+        .args(["cat", "unsafe.tar", "d/ok.txt"])
+        .assert()
+        .failure();
+    let out = asserted.get_output();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty(), "member bytes escaped to stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("refusing to extract '../evil.txt': path contains '..'"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr,
+        String::from_utf8_lossy(&listed.get_output().stderr),
+        "cat and list disagree about the same archive"
+    );
+}
+
+/// Two members that normalize to one name are refused rather than answered
+/// with either copy — `cat` used to stream the first, which tar's last-wins
+/// rule makes doubly wrong.
+#[test]
+fn cat_refuses_duplicate_normalized_member() {
+    let dir = tempdir().unwrap();
+    write_tar(
+        dir.path(),
+        "dup.tar",
+        &[("d/ok.txt", b"first\n"), ("./d/ok.txt", b"second\n")],
+    );
+
+    let asserted = xc()
+        .current_dir(dir.path())
+        .args(["cat", "dup.tar", "d/ok.txt"])
+        .assert()
+        .failure();
+    let out = asserted.get_output();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty(), "member bytes escaped to stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains("duplicate normalized archive member"),
+        "{stderr}"
+    );
+}
+
+/// Reading to the end of the archive does not cost a safe one its answer: an
+/// early member still prints, and a missing name still says so.
+#[test]
+fn cat_still_prints_an_early_member_of_a_safe_tar() {
+    let dir = tempdir().unwrap();
+    write_tar(
+        dir.path(),
+        "safe.tar",
+        &[("d/a.txt", b"aaa\n"), ("d/b.txt", b"bbb\n")],
+    );
+
+    let asserted = xc()
+        .current_dir(dir.path())
+        .args(["cat", "safe.tar", "d/a.txt"])
+        .assert()
+        .success();
+    assert_eq!(asserted.get_output().stdout, b"aaa\n");
+
+    xc().current_dir(dir.path())
+        .args(["cat", "safe.tar", "d/nope.txt"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("was not found"));
+}
+
+/// A *solid* 7z decodes a whole block through one stream, so an entry that is
+/// stepped over still has to be drained or the next member decodes garbage.
+/// `xc`'s own writer emits non-solid archives, so this needs `7zz`; skip
+/// cleanly when it is not installed.
+#[test]
+fn cat_reads_every_member_of_a_solid_sevenz() {
+    let Some(bin) = sevenzz() else {
+        eprintln!("skipping: no 7zz/7z on PATH");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let photos = dir.path().join("photos");
+    fs::create_dir(&photos).unwrap();
+    fs::write(photos.join("a.jpg"), b"aaa\n").unwrap();
+    fs::write(photos.join("b.txt"), b"bbb\n").unwrap();
+    fs::write(photos.join("c.md"), b"ccc\n").unwrap();
+    // `-ms=on` is 7-Zip's default, but say it: the bug only shows up inside a
+    // solid block, and a future default flip must not quietly retire this test.
+    let packed = StdCommand::new(bin)
+        .args(["a", "-bd", "-bso0", "-ms=on", "-mx=1", "solid.7z", "photos"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(packed.success());
+
+    for (member, want) in [
+        ("photos/a.jpg", &b"aaa\n"[..]),
+        ("photos/b.txt", &b"bbb\n"[..]),
+        ("photos/c.md", &b"ccc\n"[..]),
+    ] {
+        let asserted = xc()
+            .current_dir(dir.path())
+            .args(["cat", "solid.7z", member])
+            .assert()
+            .success();
+        assert_eq!(asserted.get_output().stdout, want, "{member}");
+    }
+}
+
+/// `7zz`/`7z` if either is installed, as `tests/sevenz.rs` finds it.
+fn sevenzz() -> Option<&'static str> {
+    ["7zz", "7z"].into_iter().find(|bin| {
+        StdCommand::new(bin)
+            .arg("i")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }

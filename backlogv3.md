@@ -1109,6 +1109,14 @@ Acceptance:
   build caught (`mut` in `tests/interrupt.rs`, dead `OsString` imports in
   `tests/preview.rs` and `tests/prompt.rs`); `cargo fmt` applied.
 
+  Found after the slice, fixed on top: `PackCli::remove` carried
+  `conflicts_with = "keep"` but `pack` has no `--keep` flag, so clap's debug
+  assert fired and `xc pack --help` (hence `xc help pack`) panicked in debug
+  builds — release was unaffected, which is why the suite stayed green there
+  while `help_job_matches_job_help` failed in debug. The attribute is dead
+  weight (`--keep` can never be present to conflict), so it was removed
+  rather than given a sibling; U18 owns flag parity, not this story.
+
 ### U18 — One surface for the flags people actually use · P1 · M · Done (2026-09-03)
 
 **As a** user who learned `xc pack` and `xc unpack`
@@ -1213,6 +1221,219 @@ Acceptance:
 - ~~The line is part of the U7 snapshot set~~ done: two `tests/tty.rs`
   cases pin the multi-source derived line with its clause and the explicit
   line without one, at 120 columns under `--dry-run`.
+
+---
+
+## Review pass — defects behind the Done marks (2026-09-03)
+
+E0–E2 were re-read story by story against the code, running the binary rather
+than trusting the acceptance bullets. The suite was green throughout, so none
+of this was caught by a test; each item below is reproduced, fixed, and
+pinned. Findings that were gaps in *documentation* rather than behaviour, and
+the tests that could not fail, are listed after the fixes and are not yet
+addressed.
+
+Most of these live in the seams the stories created: a second pass over the
+archive (U14's preview), a second destination rule (U9's smart strip), a
+second surface (U18's argv round trip). Each was correct alone.
+
+### Fixed
+
+- **A Ctrl-C after the archive was committed said it had not been written.**
+  `volume::split`, the omission report, and `--remove`'s source deletion all
+  run after `commit_temp` clears the temp registration, so an interrupt there
+  took the "cleaned up" branch: `v3.tar.zst was not written (partial file
+  removed)` with the archive and all 36 volume parts on disk, and with
+  `--remove` a claim the sources were kept while they were being deleted. The
+  job now marks the phase it has reached, and a new `Left::Committed` names
+  each window separately: written and complete, written but the volume split
+  interrupted (hedged — which parts are whole is not observable), written and
+  split, or written with the source deletion already begun, which drops the
+  "sources kept" clause. `--remove`'s mark is set after its confirmation
+  prompt, so an interrupt while it waits still says the sources were kept.
+  (U6)
+
+- **Two contradictory interrupt lines could print.** The handler thread
+  reports and exits 130 while the worker reaches `main`'s error branch and
+  reports too; `interrupt::report` had no once-guard. Reproduced at roughly 1
+  run in 30 under `-q` — "the commit was abandoned … may be incomplete"
+  immediately followed by "was not created (staging removed)". This was also
+  the flake in `a_second_ctrl_c_abandons_the_commit_and_says_so`. A plain
+  once-flag was not enough and briefly made it worse: the losing thread
+  returned early and the handler's `exit(130)` killed the process mid-format,
+  so *no* line printed at all. The guard is a mutex held across the whole
+  report, and the two threads are made to agree rather than race — the
+  handler publishes its verdict before setting the flag the worker polls, and
+  `main` reports that verdict instead of hard-coding "cleaned". A second
+  cause of the flake was the test's own: the window for a second Ctrl-C is
+  the short rollback, not the length of the commit, so it now retries and
+  treats a miss as the other correct outcome. (U6)
+
+- **`xc cat` did not fail closed on tar.** It returned at the matching member,
+  so nothing after it was validated: an archive `list` and `check` refuse with
+  exit 4 (`../evil.txt`) had its bytes streamed to stdout with exit 0. Same
+  for duplicate normalized members, where it emitted the *first* where tar
+  semantics are last-wins. A tar is a one-shot stream, so the fix is the full
+  validation pass with the wanted member held in an unlinked temporary until
+  the last entry passes — `cat` on a safe archive now reads to the end and is
+  no longer incremental, which is the price of fail-closed on a stream that
+  cannot be rewound. (U11)
+
+- **`xc cat` failed on every member after the first in a solid 7z.** The
+  skip branch returned without draining the entry, desynchronising the shared
+  block. xc's own 7z writer is non-solid, which is why no fixture caught it;
+  `7zz` defaults to solid. A decode failure was also reported as "stdout write
+  failed", discarding the real error. (U11)
+
+- **A hostile `./` root entry could chmod the destination, including the
+  caller's working directory, to 0000.** U8 let the archive's own root carry
+  metadata onto the destination directory; a mode of 0000 there locked the
+  restore root, exited 3, and under `--here` locked the directory the caller
+  was standing in. **The destination's mode is no longer the archive's to
+  set** — this narrows U8's "(mtime, mode) may be applied" to mtime, which is
+  the half its acceptance actually demonstrated. The tar path's
+  `strip_components == 0` gate was missing from zip and 7z, so those stamped
+  the archive root's metadata on `photos/` under U9's smart strip; both now
+  gate the same way. (U8)
+
+- **A directory member stored 0000 could not be restored at all.** Unrelated
+  to the archive root: mode is applied before the mtime, and the mtime needs a
+  descriptor `File::open` cannot get once the mode says no, so the run died
+  with EACCES on a directory it had just written. The descriptor is now opened
+  once up front, which keeps the ordering and survives any mode. (U8)
+
+- **U9's headline round trip was the lossy one.** Under the smart destination
+  the folder that becomes the destination is stripped away as a member, so
+  `photos/` came back with a default mode and today's clock —
+  `xc pack photos/ && xc unpack photos.tar.zst` lost exactly what the story is
+  named for. Its metadata now lands on the directory it became, and only under
+  the smart rule: an explicit `--strip-components` still drops those entries
+  outright, as bsdtar does. (U9)
+
+- **A pax global header was restored as a file.** `git archive` writes one;
+  nothing skipped `XGlobalHeader`, so it was validated, listed, counted, and
+  written to disk as `pax_global_header` — and counted as a second top level,
+  which kept every `git archive` tarball away from the smart destination. One
+  predicate now skips archive-level metadata entries in every tar loop:
+  extract, validate, check, list, info, the preview, and the U9 scan. (U8, U9)
+
+- **`-C` applied twice broke every classic `-x -C DIR` on a terminal and in
+  dry runs.** Validation, U14's preview and the restore each called
+  `set_current_dir`, which is idempotent only for an absolute path: a relative
+  `-C sub` resolved against the directory just entered and failed with
+  `sub: No such file or directory`, exit 3, restoring nothing. Entering a
+  directory is idempotent by nature, so `Job::enter_directory` now is too, and
+  the four inline copies call it. (U14, U18)
+
+- **The preview and the smart scan opened the archive with no password**, so
+  an encrypted zip that extracted fine on a pipe failed with "Password
+  required" on a terminal, and under `--dry-run` even when the password was
+  given. The preview needs names, sizes and kinds, which live in the central
+  directory: it reads them raw and needs no password at all, while 7z — which
+  can encrypt the header itself — is handed the job's. A genuinely missing
+  password is still refused by the validation pass. (U14)
+
+- **`--no-junk` counted junk the selection never asked for.** The skip ran
+  before the selection check in all four containers, so
+  `unpack --no-junk --only tree/a.txt` reported "6 skipped" and exited 2 over
+  members nobody wanted. The skip now runs after selection, which preserves
+  U12's judgment call: an exact `--member` request for a junk name is
+  selected, so it still skips-and-counts. (U12)
+
+- **`--only` on a name containing `* ? [ {` restored nothing and exited 0.**
+  U11 routes glob-shaped values to `--include`, whose no-match is a silent
+  success, so A13's "a missing exact member is an error before any write" held
+  for exact names only — and `--only 'photos/a[1].txt'` created an empty
+  destination and reported success. `--only` is a positive selection, so a
+  pattern matching nothing is now an error that names the pattern and points
+  at the literal spelling (`--member`). Classic `--include` keeps its filter
+  semantics: a no-match there is still a silent success, because it sweeps
+  many archives. (U11)
+
+- **Hard links inflated the bar's total and the receipt's ratio.** Both the
+  background counter and the write path charged `meta.len()` per name although
+  the data is stored once, so the bar stalled near `1/N` and a plain
+  uncompressed `tar` of a 3 MB file with two links reported
+  `8.58 MiB → 2.86 MiB (33%, 3.00×)`. Both now charge shared data once, and
+  the persisted frame and the receipt agree. ZIP and 7z still charge per name,
+  which is correct: they cannot store a link and write every name in full.
+  (U1, U3, U4)
+
+- **`xc`'s own short clusters were hijacked by the tar translator.** Classic
+  `--force` is `-f`, so `-cf`, `-tf`, `-cvf` are xc spellings that U16 caught
+  before clap ever saw them: `xc -tf ARCHIVE` (test + force) was answered with
+  a suggestion to run `list` — a *different operation* — and `-cf` was refused
+  as untranslatable in one argument order and worked in another. The rule is
+  now about letters rather than shape: a cluster is tar's only when xc cannot
+  spell it, so it carries a letter xc has no short option for (`z`, `j`, `J`,
+  `p`, `O`) or pairs `x` with `f`, which xc rejects for extraction anyway.
+  Position-independent by construction. All seven required tar shapes still
+  translate except `-tf`, which is xc's. (U16)
+
+- **`pack --stats=MODE` died with "phases: No such file or directory".**
+  Classic `--stats` is `require_equals`, so forwarding it as two tokens made
+  the mode a positional source. The job surface also silently dropped the
+  phase breakdown the mode asks for, because `run_legacy` discarded it; both
+  surfaces now print the same blocks. (U18)
+
+- **The pack collision suggested a command that could not work.** It named the
+  *colliding* path as `--output`, so the paste failed with the identical
+  error, where `unpack`'s collision had always named the free one. U15's test
+  asserted the string and never ran it; it now runs the suggestion through
+  `sh` and checks the archive appears. A "yes" to the U10 prompt that loses a
+  race to the offered name now reports the name the caller approved rather
+  than the one they declined. (U15, U10)
+
+### Coverage
+
+New `tests/restore_safety.rs` (10 tests) covers the root-entry mode, the
+0000 directory member, the smart destination's metadata, the pax global
+header, the relative `-C`, the junk-and-selection ordering, `--only`'s
+no-match with classic `--include`'s unchanged silence, and the `--stats`
+round trip. Fixtures are hand-rolled where the shape cannot come from
+`xc pack`. The other suites gained tests alongside their fixes:
+`tests/selective.rs` (cat's fail-closed and solid 7z), `tests/typo.rs`
+(cluster ownership), `tests/links.rs`, `tests/progress.rs`,
+`tests/receipt.rs` (hard links), `tests/suggest.rs` (the collision paste),
+and `tests/interrupt.rs` (7 → 10: the volume-split and `--remove` windows,
+plus 32 repetitions of the double-Ctrl-C scenario asserting exactly one
+line). Unit tests were added in `mistake`, `progress`, and `source`.
+
+### Found and not fixed
+
+Behaviour gaps, all reproduced, none of them data-safety:
+
+- U1's background counter is wired only into `create_streaming`, so
+  `--manifest`, `--format zip`, `--format 7z` and raw single-file packs never
+  get a percentage, an ETA, or the file counter.
+- 7z/zip/rar unpacks build two progress objects on the same stderr: the outer
+  is a determinate bar frozen at 0%, and a per-member `inc(1)` feeds a member
+  count into the byte counter, so the persisted frame reports member-count-as-
+  bytes. The backlog records these paths as keeping "the old spinner".
+- stdin archives are never measured (`0 B` forever); `plain` prints one line
+  and then goes silent when the total is unknown, so the "every 5 s" half of
+  U5's cadence never fires. `xc cat` has no `--progress`/`-q` at all, and the
+  7z extract path ignores `--progress`.
+- Entry counts still disagree across pack, check and unpack for the same
+  `--manifest` archive; `restored N of M`'s denominator counts the root the
+  smart strip drops, so `M of M` is unreachable.
+- Only the thread guard was ported to both surfaces, so `--level` rules still
+  diverge: `pack --output l.tar --level 5` refuses where classic writes.
+- The zsh completion is broken outright (`_describe` given literal strings)
+  and the fish one keeps only its last job; neither is executed by a test.
+- A single top-level directory with no directory *member* never takes the
+  smart destination, and root-level junk defeats it even under `--no-junk`.
+- Names still reach the terminal unescaped from the default `list` format,
+  the preview's conflict lines, and `Error::UnsafePath`.
+- `.tgz`/`.txz` are missing from the pack suffix table, so
+  `xc pack photos --output x.tgz` writes zstd bytes — and U16's translator
+  emits exactly that command as the fix for `-czf`.
+
+Tests that cannot fail, which is why several of the above shipped: U3's
+"no unqualified ratio" assertion accepts any digits before a `%`, so the
+`(60.0%)` frame it exists to forbid would pass it; the unknown-total test
+runs a local sub-second pack with no stdin and no `--progress`; and the
+50-column snapshots assert only the width-independent receipt line.
 
 ---
 

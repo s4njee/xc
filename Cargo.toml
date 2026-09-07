@@ -23,7 +23,6 @@ crc32fast = "1.5.1"
 flate2 = "1.1.10"
 globset = "0.4.20"
 indicatif = "0.18.6"
-libc = "0.2.175"
 liblzma = { version = "0.4.8", features = ["parallel"] }
 liblzma-sys = "0.4.8"
 minisign = "0.9.1"
@@ -48,7 +47,35 @@ zip = { version = "6.0.0", default-features = false, features = ["deflate-flate2
 unrar-ng = { version = "0.7.7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+# `libc` is unix-only: every call site (getrusage, lseek SEEK_DATA/SEEK_HOLE,
+# the openat/linkat/renameat extraction staging, statvfs, xattr helpers) is
+# already behind `cfg(unix)`. Windows uses `windows-sys` instead.
+libc = "0.2.175"
 xattr = "1.6.1"
+
+[target.'cfg(unix)'.dev-dependencies]
+# The interrupt tests need `kill(2)` directly, because spawning `kill(1)` costs
+# milliseconds per signal and the commit window they aim at is shorter than
+# that. The pty tests (`tty.rs`, `list_display.rs`) need `forkpty`.
+libc = "0.2.175"
+xattr = "1.6.1"
+
+[target.'cfg(windows)'.dependencies]
+# Minimal Win32 surface: `GetProcessTimes` for `--stats` CPU accounting
+# (`stats.rs`), and the `FILETIME`/`HANDLE` types plus `GetCurrentProcess` it
+# needs. Nothing else in xc calls Win32 directly.
+windows-sys = { version = "0.61.2", features = [
+    # `GetProcessTimes` and `OpenProcess` (stats.rs, backup.rs lock liveness).
+    "Win32_System_Threading",
+    # `GetProcessMemoryInfo` for peak working set (stats.rs `--stats`).
+    "Win32_System_ProcessStatus",
+    # `GlobalMemoryStatusEx` for installed RAM (environment.rs receipts).
+    "Win32_System_SystemInformation",
+    # `HANDLE`, `FILETIME`, `CloseHandle`, `GetLastError`.
+    "Win32_Foundation",
+    # `GetDiskFreeSpaceExW` for the engine's free-space guard (engine/mod.rs).
+    "Win32_Storage_FileSystem",
+] }
 
 [patch.crates-io]
 # B35: the LZMA2 worker pool needs backpressure that upstream lacks. The 7z
@@ -62,13 +89,8 @@ rar = ["dep:unrar-ng"]
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
-# Already a runtime dependency; the interrupt tests need `kill(2)` directly,
-# because spawning `kill(1)` costs milliseconds per signal and the commit
-# window they aim at is shorter than that.
-libc = "0.2.175"
 predicates = "3.1.4"
 tempfile = "3.27.0"
-xattr = "1.6.1"
 
 # Symbol stripping is free -- it costs nothing at build time and takes 17% off
 # the binary -- so it belongs in the profile everyone builds.

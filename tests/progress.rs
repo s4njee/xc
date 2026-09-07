@@ -123,6 +123,42 @@ fn reading_leaves_a_frame_that_is_not_stale() {
     }
 }
 
+/// U3's other half: the persisted frame and the receipt are two spellings of
+/// one set of totals, so they cannot disagree. Hard links were where they did
+/// — the frame reported the bytes actually read, the receipt reported the sum
+/// of the file sizes, and a shared inode is the case where those two differ.
+#[cfg(unix)]
+#[test]
+fn the_persisted_frame_and_the_receipt_agree_about_hard_links() {
+    let dir = tempdir().unwrap();
+    let tree = dir.path().join("folder");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("a.bin"), vec![0x33u8; 1024 * 1024]).unwrap();
+    fs::hard_link(tree.join("a.bin"), tree.join("b.bin")).unwrap();
+
+    let stderr = xc()
+        .current_dir(dir.path())
+        .args(["--tar", "folder", "hl.tar", "--progress", "bar"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+
+    // Both totals are the one copy of the data the archive holds, not two.
+    let last = frames(&stderr).pop().expect("a persisted frame");
+    assert!(
+        last.starts_with("Compressing 1.00 MiB "),
+        "the frame counts the data twice: {last}"
+    );
+    let text = String::from_utf8_lossy(&stderr);
+    let receipt = text
+        .lines()
+        .find(|line| line.contains("complete: packed"))
+        .unwrap_or_else(|| panic!("no receipt in: {text}"));
+    assert!(receipt.contains("— 1.00 MiB → "), "{receipt}");
+}
+
 /// U3: the only bare percentage on the line is percent complete. A ratio
 /// printed as `(60.0%)` beside a real percentage is two numbers wearing the
 /// same notation, and the ratio was the more prominent of the two.

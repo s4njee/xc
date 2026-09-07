@@ -1,3 +1,42 @@
+//! Reading archives back out: list, check, and unpack.
+//!
+//! # Staging, and what it guarantees on each platform
+//!
+//! A tree restore decodes into a `.xc-stage-*` sibling of the destination and
+//! installs the members only once the whole archive has decoded, so a failure
+//! or a Ctrl-C part way through leaves the destination as it was.
+//!
+//! On **unix** the install is done by descriptor: both trees are held open as
+//! `DirStack`s and each member costs one `linkat` plus one `unlinkat` against
+//! an already-open parent. `linkat` without `AT_SYMLINK_FOLLOW` refuses to
+//! replace an existing name, so "the destination changed while the extraction
+//! was staged" is decided by the kernel, atomically, and no component of the
+//! path can be swapped for a symlink between the check and the write.
+//!
+//! On **Windows** the install is path-based (`TreeTransaction::commit_leaf`
+//! off unix, and `move_staged_leaf`). There is no `openat` family and no
+//! `O_NOFOLLOW`, so the same properties are approximated:
+//!
+//! - **Not following links** is `symlink_metadata` on each component before
+//!   using it, refusing anything that is not a real directory
+//!   (`ensure_directory`), plus `FILE_FLAG_OPEN_REPARSE_POINT` where a handle
+//!   is opened (`open_for_metadata`).
+//! - **Not clobbering** is an `exists()` probe before the move, because
+//!   `rename` on Windows replaces silently where `linkat` refuses.
+//! - **The move itself** is `rename`, falling back to hard-link-then-unlink
+//!   and finally copy-then-unlink.
+//!
+//! Every one of those is a check-then-act rather than a single atomic
+//! operation, so the Windows guarantee is honestly **best effort**: it holds
+//! against ordinary interference and against the archive's own contents, and
+//! it does not hold against another process racing the same destination
+//! deliberately. Long paths need nothing extra — the destination is
+//! canonicalised, which on Windows yields the `\\?\` extended-length form,
+//! and every staged and final path is built by joining onto it.
+//!
+//! Ownership restoration is a no-op on Windows: there are no uid/gid to
+//! restore, and `--preserve ownership` says so rather than pretending.
+
 use super::open::{self, Opened};
 use super::sanitize;
 use super::{Outcome, ReadSummary, TempGuard, set_transaction_committing};
@@ -14,9 +53,7 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 use std::ffi::CString;
-use std::ffi::OsStr;
-#[cfg(unix)]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 #[cfg(unix)]
@@ -244,11 +281,24 @@ pub fn test_archive_measured(job: &Job, summary: &mut ReadSummary) -> Result<Out
     outcome.map_err(|e| describe_read_failure(archive, ReadOp::Check, e))
 }
 
+/// Tar entries that describe the archive rather than name content.
+///
+/// A pax *global* header (`g`) is bookkeeping the way xc's own manifest is:
+/// `git archive` writes one, and without this it was validated, listed,
+/// counted, and restored as a file called `pax_global_header` — which also
+/// gave the archive a phantom second top-level entry, so U9's smart
+/// destination never applied to a `git archive` tarball. A per-file
+/// extended header (`x`) is consumed by the tar reader itself, but it is
+/// the same kind of thing and is skipped here for the same reason.
+pub(crate) fn is_tar_metadata(ty: ::tar::EntryType) -> bool {
+    matches!(
+        ty,
+        ::tar::EntryType::XGlobalHeader | ::tar::EntryType::XHeader
+    )
+}
+
 fn chdir(job: &Job) -> Result<(), Error> {
-    if let Some(dir) = &job.directory {
-        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
-    }
-    Ok(())
+    job.enter_directory()
 }
 
 /// Restore a tar archive in a single streaming pass.
@@ -279,10 +329,10 @@ fn extract_tar<R: Read>(
     let reader = io::BufReader::with_capacity(job.buf_size, reader);
     let mut target = TreeTarget::new(dest_dir, job.in_place)?;
 
-    if job.in_place {
-        if let Some(total) = prevalidate_before_in_place(job, target.final_root())? {
-            crate::interrupt::set_total(total as u64);
-        }
+    if job.in_place
+        && let Some(total) = prevalidate_before_in_place(job, target.final_root())?
+    {
+        crate::interrupt::set_total(total as u64);
     }
 
     let mut validator = MemberValidator::new();
@@ -310,6 +360,16 @@ fn extract_tar<R: Read>(
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        // E1-S5: the one cancellation check on the restore side. Returning
+        // rather than breaking is what rolls the restore back: the staging
+        // directory and its journal are removed by `TreeTarget`'s `Drop`,
+        // which only runs when the transaction has not been committed.
+        if super::was_interrupted() {
+            return Err(Error::Interrupted);
+        }
+        if is_tar_metadata(entry.header().entry_type()) {
+            continue;
+        }
         let raw_path = path_from_bytes(&entry.path_bytes());
         let pax_sparse = pax_sparse_member(&mut entry)?;
         let member_rel = match &pax_sparse {
@@ -323,11 +383,22 @@ fn extract_tar<R: Read>(
         // still refused, exactly as before.
         let entry_is_dir = entry.header().entry_type().is_dir();
         let normalized = match sanitize::normalize_member_or_root(&member_rel)? {
+            // U8/A4: the destination root's *mode* is not the archive's to set.
+            // The `./` entry describes the directory the caller pointed at (or
+            // that xc derived), not a member inside it, and a hostile or merely
+            // unlucky mode there — 0000 in the wild — locked the restore root,
+            // and under `--here` the caller's own working directory. The mtime
+            // is harmless and is the fidelity U8 asked for, so it still lands.
+            // The strip gate stays: once components are stripped, the archive
+            // root is no longer what the destination represents.
             sanitize::RootOrMember::Root if entry_is_dir => {
                 if job.strip_components == 0 {
                     directories.push(DirectoryMetadata {
                         path: target.final_root().to_path_buf(),
-                        metadata: tar_restore_metadata(&mut entry),
+                        metadata: RestoreMetadata {
+                            mode: None,
+                            ..tar_restore_metadata(&mut entry)
+                        },
                     });
                 }
                 continue;
@@ -338,18 +409,21 @@ fn extract_tar<R: Read>(
             sanitize::RootOrMember::Member(rel) => rel,
         };
         validator.accept(&entry, target.final_root(), &normalized)?;
-        // U12: --no-junk pretends junk members are not in the archive. This
-        // runs after validation (so exact requests still resolve and count
-        // as skipped) but before selection.
-        if job.no_junk && crate::junk::is_junk(&normalized) {
-            skipped += 1;
-            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
-            continue;
-        }
         // The pre-strip name carries the ancestry (`__MACOSX/real.txt`),
         // which the stripped one may not.
         let junk_mask = crate::junk::kinds(&normalized);
         if job.selection.decision(&normalized) != Decision::Include {
+            io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
+            continue;
+        }
+        // U12: --no-junk pretends junk members are not in the archive.
+        // Counted only once the member has been *selected*: a positive
+        // `--only` that never asked for the junk must not report it as
+        // skipped, or a clean restore of one file exits 2 over members
+        // nobody wanted. An exact `--member` request for a junk name is
+        // selected, so it still skips-and-counts as U12 decided.
+        if job.no_junk && crate::junk::is_junk(&normalized) {
+            skipped += 1;
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
         }
@@ -359,6 +433,20 @@ fn extract_tar<R: Read>(
         // what extraction will not do.
         let Some(rel) = super::smart::apply_strip(&member_rel, &normalized, job.strip_components)?
         else {
+            // U9/A6: under the smart destination the folder that becomes the
+            // destination is stripped away as a member, so `photos/` used to
+            // come back with a default mode and today's mtime — the one
+            // round trip the story is named for was the lossy one. It is a
+            // real member the caller packed, so its metadata lands on the
+            // directory it became. Only the smart rule does this: an
+            // explicit `--strip-components` drops those entries outright,
+            // as bsdtar does.
+            if entry_is_dir && job.destination_rule == crate::cli::DestinationRule::SingleTopDir {
+                directories.push(DirectoryMetadata {
+                    path: target.final_root().to_path_buf(),
+                    metadata: tar_restore_metadata(&mut entry),
+                });
+            }
             io::copy(&mut entry, &mut io::sink()).map_err(|e| Error::corrupt(e.to_string()))?;
             continue;
         };
@@ -550,6 +638,32 @@ pub(crate) fn restore_metadata(
 ///
 /// Ownership and extended attributes stay path-based. Neither is on by
 /// default, so neither is worth the extra surface here.
+/// Open `path` only far enough to read or write its metadata.
+///
+/// On unix this is `File::open`, exactly as it always was. Windows refuses a
+/// plain open on a directory (that needs `FILE_FLAG_BACKUP_SEMANTICS`) and
+/// refuses `SetFileTime` on a handle that was not asked for
+/// `FILE_WRITE_ATTRIBUTES`, so restoring a directory's mtime there needs both.
+/// `FILE_FLAG_OPEN_REPARSE_POINT` keeps the open from traversing a symlink,
+/// which is the closest Windows has to `O_NOFOLLOW`.
+fn open_for_metadata(path: &Path) -> io::Result<File> {
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+}
+
 pub(crate) fn restore_metadata_on(
     path: &Path,
     file: Option<&File>,
@@ -558,6 +672,21 @@ pub(crate) fn restore_metadata_on(
     strict: bool,
     is_symlink: bool,
 ) -> Result<bool, Error> {
+    // Mode is applied before the times, but the times need a descriptor and
+    // `File::open` cannot get one once the mode says no. A member stored
+    // with mode 0000 — a directory the caller really packed that way, or an
+    // archive's own `./` root — therefore chmod'd itself out of reach and
+    // the restore died with EACCES on the path it had just written. Opening
+    // once up front keeps the ordering and survives any mode.
+    let opened;
+    let file = match file {
+        Some(file) => Some(file),
+        None if !is_symlink && (metadata.mode.is_some() || metadata.modified.is_some()) => {
+            opened = open_for_metadata(path).ok();
+            opened.as_ref()
+        }
+        None => None,
+    };
     #[cfg(unix)]
     if policy.mode
         && !is_symlink
@@ -683,7 +812,7 @@ fn set_mtime(path: &Path, modified: SystemTime, is_symlink: bool) -> Result<(), 
     // Reached only when the caller has no descriptor -- directories, hard
     // links, and the non-tar extractors. Regular tar members go through
     // `restore_metadata_on` with the descriptor they were just written to.
-    let file = File::open(path).map_err(|e| Error::io_path(path, e))?;
+    let file = open_for_metadata(path).map_err(|e| Error::io_path(path, e))?;
     file.set_times(fs::FileTimes::new().set_modified(modified))
         .map_err(|e| Error::io_path(path, e))
 }
@@ -1006,6 +1135,9 @@ pub(crate) fn validate_tar<R: Read>(reader: R, root: &Path) -> Result<HashSet<Pa
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        if is_tar_metadata(entry.header().entry_type()) {
+            continue;
+        }
         let raw_path = path_from_bytes(&entry.path_bytes());
         // Resolve PAX sparse wrappers to their real member so the validated
         // member plan matches what extraction materializes.
@@ -1045,6 +1177,9 @@ fn test_tar<R: Read>(reader: R, job: &Job, summary: &mut ReadSummary) -> Result<
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        if is_tar_metadata(entry.header().entry_type()) {
+            continue;
+        }
         let raw_path = path_from_bytes(&entry.path_bytes());
         let pax_sparse = pax_sparse_member(&mut entry)?;
         let path = match &pax_sparse {
@@ -1877,9 +2012,41 @@ fn link_staged_leaf(stage_fd: RawFd, dest_fd: RawFd, leaf: &OsStr) -> io::Result
     Ok(())
 }
 
+/// Install one staged leaf at its final name, off unix.
+///
+/// Three attempts, weakest assumption last:
+///
+/// 1. `rename`. Same volume by construction — the staging directory is a
+///    sibling of the destination — so this is the case that runs, and it moves
+///    the name in one operation.
+/// 2. `hard_link` then `remove_file`. This is what the unix path does with
+///    `linkat`/`unlinkat`. It is the fallback rather than the first choice
+///    because a staged symlink would be linked to its *target*, and because
+///    FAT/exFAT and most network shares have no hard links at all.
+/// 3. `copy` then `remove_file`, for a staging directory that ended up on a
+///    different volume than the destination.
+///
+/// Unlike `linkat`, `rename` on Windows replaces an existing name without
+/// complaint, so the caller's `exists()` probe — not the filesystem — is what
+/// stops a destination that appeared while the restore was staged from being
+/// overwritten. That probe is a check-then-act, which is the gap the module
+/// comment on Windows staging records.
 #[cfg(not(unix))]
 fn move_staged_leaf(root: &Path, staged: &Path, rel: &Path) -> io::Result<()> {
-    fs::rename(staged, root.join(rel))
+    let dest = root.join(rel);
+    let rename_err = match fs::rename(staged, &dest) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if fs::hard_link(staged, &dest).is_ok() {
+        return fs::remove_file(staged);
+    }
+    if fs::copy(staged, &dest).is_ok() {
+        return fs::remove_file(staged);
+    }
+    // Report the first failure: it is the one that describes the real
+    // obstacle, and the other two only ever ran because it happened.
+    Err(rename_err)
 }
 
 fn move_existing_to_backup(root: &Path, rel: &Path, backup: &Path) -> io::Result<()> {
@@ -2183,6 +2350,9 @@ fn list_tar<R: Read>(reader: R, job: &Job) -> Result<Outcome, Error> {
         .map_err(|e| Error::corrupt(e.to_string()))?
     {
         let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+        if is_tar_metadata(entry.header().entry_type()) {
+            continue;
+        }
         let raw_path = path_from_bytes(&entry.path_bytes());
         // A10: resolve libarchive PAX sparse wrappers to the real member and
         // report the logical size against the stored (packed) size.

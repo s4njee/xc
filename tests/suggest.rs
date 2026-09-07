@@ -5,6 +5,13 @@
 //! one cannot be spelled by any shell word, so the suggestion renders escaped
 //! and says so instead of printing a command that silently names the wrong
 //! file.
+//!
+//! Unix only. Every case asserts the exact text of a POSIX-shell suggestion --
+//! `'my photos.tar.zst'`, `./-x`, `\xNN` escapes -- and three of them then run
+//! the printed line through `sh` to prove it pastes. `shell::quote` has a
+//! separate Windows form with different rules; a golden file for that belongs
+//! next to it rather than inside this one.
+#![cfg(unix)]
 
 use assert_cmd::Command;
 use std::fs;
@@ -92,15 +99,43 @@ fn derived_pack_collision_suggests_a_pastable_command() {
         text.contains("(for example 'my photos-2.tar.zst')"),
         "collision names the quoted free name:\n{text}"
     );
+    // A15: the suggested `--output` is the *free* name. Naming the taken one
+    // produced a command that pasted cleanly and then failed with the
+    // identical collision, which is the one thing a suggestion must not do.
     assert!(
-        text.contains("`xc pack 'my photos/' --output 'my photos.tar.zst'`"),
-        "suggestion must paste back as one source:\n{text}"
+        text.contains("`xc pack 'my photos/' --output 'my photos-2.tar.zst'`"),
+        "suggestion must offer the free name:\n{text}"
     );
     // ... and the free name it offers really is what the next paste needs.
     assert!(
         !text.contains("my photos.tar.zst-2"),
         "the `-2` goes before the suffix, not after it:\n{text}"
     );
+
+    // The claim is that it pastes *and works*, so run it. Asserting the
+    // string alone is what let the broken suggestion ship.
+    #[cfg(unix)]
+    {
+        let start = text.find("or run `").expect("collision suggests a command") + "or run `".len();
+        let end = start + text[start..].find('`').expect("suggestion is closed");
+        let suggested = &text[start..end];
+        let binary = assert_cmd::cargo::cargo_bin("xc");
+        let pasted = suggested.replacen("xc", &format!("'{}'", binary.display()), 1);
+        let out = std::process::Command::new("sh")
+            .current_dir(dir.path())
+            .args(["-c", &pasted])
+            .output()
+            .expect("sh");
+        assert!(
+            out.status.success(),
+            "pasted collision fix failed: {pasted:?}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            dir.path().join("my photos-2.tar.zst").is_file(),
+            "the pasted fix must write the free name"
+        );
+    }
 }
 
 /// A single quote inside a path uses the standard `'\''` escape, and the

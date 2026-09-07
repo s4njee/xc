@@ -225,6 +225,12 @@ mod tests {
             n(&["xc", "-cf", "-v", "-vv", "-x"]),
             ["xc", "-cf", "-v", "-vv", "-x"]
         );
+        // xc's own clusters: `-f` is `--force`, so these are xc spellings
+        // and not tar pastes (see `mistake::owner`).
+        assert_eq!(
+            n(&["xc", "-tf", "-cvf", "-tvf"]),
+            ["xc", "-tf", "-cvf", "-tvf"]
+        );
     }
 
     #[test]

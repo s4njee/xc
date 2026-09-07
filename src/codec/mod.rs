@@ -13,6 +13,24 @@ pub struct Tuning {
     pub threads: u32,
     pub long: Option<u32>,
     pub extreme: bool,
+    /// Uncompressed bytes per `.xz` block, overriding the level's default.
+    /// `None` leaves [`xz::block_size`] to decide. Only the xz encoder reads
+    /// it; every other codec ignores it.
+    pub block_size: Option<u64>,
+}
+
+impl Tuning {
+    /// The tuning a codec test or a one-off encode wants: a level, one thread,
+    /// and nothing else turned on.
+    pub fn level(level: i32) -> Self {
+        Self {
+            level,
+            threads: 1,
+            long: None,
+            extreme: false,
+            block_size: None,
+        }
+    }
 }
 
 /// Stream codec. Does not apply to the 7z path (see plan.md §5).

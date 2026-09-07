@@ -84,13 +84,13 @@ pub fn link_count(meta: &fs::Metadata) -> u64 {
         use std::os::unix::fs::MetadataExt;
         meta.nlink()
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        use std::os::windows::fs::MetadataExt;
-        u64::from(meta.number_of_links())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
+        // Windows can hard-link, but `Metadata::number_of_links` is still
+        // unstable (`windows_by_handle`) and reading it would need a second
+        // open by handle per entry. Answering 1 means xc never folds a second
+        // name into a link header there: both names are archived in full,
+        // which is correct, just larger. See README COMPATIBILITY.
         let _ = meta;
         1
     }
@@ -103,13 +103,12 @@ fn inode_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         Some((meta.dev(), meta.ino()))
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        use std::os::windows::fs::MetadataExt;
-        Some((u64::from(meta.volume_serial_number()), meta.file_index()))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
+        // `volume_serial_number`/`file_index` are unstable on Windows for the
+        // same reason as `number_of_links`. `None` disables hard-link folding
+        // rather than guessing an identity, so no two files are ever wrongly
+        // declared the same inode.
         let _ = meta;
         None
     }
@@ -219,7 +218,10 @@ pub fn create_link(_target: &Path, _out: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Both are used only by the symlink tests below, which are unix-only.
+    #[cfg(unix)]
     use std::io::Read;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[test]

@@ -111,6 +111,96 @@ fn is_reserved_device_name(component: &str) -> bool {
     }
 }
 
+/// Component-level hazards that only exist on a Windows destination.
+///
+/// Behind `cfg(windows)` deliberately. `a:b`, `x.` and `y ` are ordinary,
+/// distinct file names on unix, and refusing them there would change what xc
+/// has always restored. On Windows they are not names at all:
+///
+/// - Everything after a `:` is an **alternate data stream** written *into*
+///   another file. A member called `notes:secret` would not appear in the
+///   destination at all; its bytes would be hidden inside `notes`.
+/// - The Win32 path layer strips a **trailing dot or space**, so `x.` and `x`
+///   are the same file. Two members that differ only there would silently
+///   overwrite each other, and via a `\\?\` path (which xc uses, see the
+///   `extract` module comment) the name is instead created literally and is
+///   then awkward for the user to open or delete.
+/// - `< > " | ? *` are **reserved characters**: `CreateFile` refuses them, so
+///   the member would fail late with an opaque OS error instead of a member
+///   name xc can explain. Control characters are refused for the same reason.
+///
+/// Reserved *device* names are handled by `is_reserved_device_name`, which
+/// runs on every platform: a member named `NUL` is refused even on unix,
+/// because the archive is expected to restore the same way on both.
+#[cfg(windows)]
+fn windows_component_hazard(component: &str) -> Option<&'static str> {
+    // `.` and `..` are path *syntax*, not names, and they end in a dot. They
+    // are `sanitize_member`'s business -- which drops the first and refuses
+    // the second, with its own message -- so they must not be mistaken here
+    // for a member called `a.`. An empty component (a `//` in the name) is
+    // likewise refused there.
+    if matches!(component, "" | "." | "..") {
+        return None;
+    }
+    if component.contains(':') {
+        return Some("Windows alternate data stream (':' in a member name)");
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return Some("Windows member name ends with a dot or space");
+    }
+    if component
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
+        return Some("Windows reserved character in a member name");
+    }
+    None
+}
+
+/// Member names use `/` as their separator, on every platform.
+///
+/// `Path::join`, `PathBuf::push` and `walkdir` all use the *host* separator,
+/// so on Windows both the walk that builds a member name and the normalizer
+/// that reads one back would otherwise produce `tree\keep.txt`. Backslash is
+/// not a separator in tar, zip or 7z -- it is an ordinary character in a
+/// member name -- so an archive written that way holds one member *called*
+/// `tree\keep.txt` rather than a `keep.txt` inside `tree`, and every other
+/// tool, on every platform, reads it back that way. `normalize_member` would
+/// then refuse xc's own archives, because a backslash in a member name is
+/// exactly what it treats as a Windows path in disguise.
+///
+/// It is not only the bytes on disk: `--member` and `--include` match against
+/// this name, the embedded manifest records it, and the listing prints it.
+///
+/// `Path` on Windows accepts `/` as a separator too, so the result still
+/// behaves as a path for `parent`, `file_name`, `components`, joining, and
+/// comparison. On unix `push` already produces `/`, so this is the identity
+/// function and compiles to nothing.
+#[cfg(not(windows))]
+pub(crate) fn archive_separators(name: PathBuf) -> PathBuf {
+    name
+}
+
+#[cfg(windows)]
+pub(crate) fn archive_separators(name: PathBuf) -> PathBuf {
+    let bytes = name.as_os_str().as_encoded_bytes();
+    if !bytes.contains(&b'\\') {
+        return name;
+    }
+    let swapped: Vec<u8> = bytes
+        .iter()
+        .map(|byte| if *byte == b'\\' { b'/' } else { *byte })
+        .collect();
+    // SAFETY: one ASCII byte substituted for another ASCII byte, at the same
+    // length. `OsStr`'s encoding is a superset of UTF-8 in which an ASCII byte
+    // never appears inside a multi-byte sequence, so every non-ASCII part of
+    // the name is carried through untouched and the result is still
+    // well-formed -- exactly the substitution `from_encoded_bytes_unchecked`
+    // permits.
+    let text = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(swapped) };
+    PathBuf::from(text)
+}
+
 /// Convert the separator spelling used by archive formats into a portable
 /// relative path and reject Windows-only escape and device forms even when xc
 /// is running on Unix.
@@ -141,6 +231,12 @@ pub fn normalize_member(path: &Path) -> Result<PathBuf, Error> {
     for component in portable.split('/') {
         if is_reserved_device_name(component) {
             return Err(Error::unsafe_path(path, "Windows reserved device name"));
+        }
+        // See `windows_component_hazard`: these are legal unix names, so they
+        // are only refused where they would actually do damage.
+        #[cfg(windows)]
+        if let Some(reason) = windows_component_hazard(component) {
+            return Err(Error::unsafe_path(path, reason));
         }
     }
     sanitize_member(Path::new(portable.as_ref()))
@@ -243,7 +339,7 @@ pub fn sanitize_member(path: &Path) -> Result<PathBuf, Error> {
     if out.as_os_str().is_empty() {
         return Err(Error::unsafe_path(path, "empty path"));
     }
-    Ok(out)
+    Ok(archive_separators(out))
 }
 
 /// Strip the first `n` normal components. `None` means the path vanished.
@@ -494,6 +590,102 @@ mod tests {
             let slow: String = name.nfc().collect::<String>().to_lowercase();
             assert_eq!(portable_collision_key(Path::new(name)), slow, "{name}");
         }
+    }
+
+    /// The Windows-only component rules, each pinned separately.
+    ///
+    /// Every name here is a perfectly good unix name; the companion test below
+    /// proves xc still accepts all of them there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_streams_trailing_punctuation_and_reserved_characters() {
+        // Alternate data streams: the member would land inside another file.
+        for path in ["notes:secret", "dir/notes:secret", "a:b:c"] {
+            let err = normalize_member(Path::new(path)).unwrap_err().to_string();
+            assert!(err.contains("alternate data stream"), "{path}: {err}");
+        }
+        // A trailing dot or space is not part of a Win32 name.
+        for path in ["report.", "report ", "dir/report.", "dir /file", "x.."] {
+            let err = normalize_member(Path::new(path)).unwrap_err().to_string();
+            assert!(err.contains("dot or space"), "{path}: {err}");
+        }
+        // Characters `CreateFile` refuses outright.
+        for path in ["a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "a\u{1}b"] {
+            let err = normalize_member(Path::new(path)).unwrap_err().to_string();
+            assert!(err.contains("reserved character"), "{path}: {err}");
+        }
+        // `.` and `..` are path syntax, not names ending in a dot: they keep
+        // `sanitize_member`'s own answers.
+        assert_eq!(
+            normalize_member(Path::new("./a.txt")).unwrap(),
+            PathBuf::from("a.txt")
+        );
+        assert!(
+            normalize_member(Path::new("../evil.txt"))
+                .unwrap_err()
+                .to_string()
+                .contains("'..'")
+        );
+        // A drive prefix keeps its own, more specific message.
+        assert!(
+            normalize_member(Path::new("C:/temp/x"))
+                .unwrap_err()
+                .to_string()
+                .contains("drive prefix")
+        );
+        // And an ordinary name is still ordinary.
+        assert_eq!(
+            normalize_member(Path::new("dir/report.txt")).unwrap(),
+            PathBuf::from("dir/report.txt")
+        );
+    }
+
+    /// The other half of the contract: none of the Windows-only rules fire on
+    /// unix, where each of these names is a distinct, legal file.
+    #[cfg(unix)]
+    #[test]
+    fn unix_still_accepts_names_only_windows_refuses() {
+        for path in [
+            "notes:secret",
+            "dir/notes:secret",
+            "report.",
+            "report ",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a?b",
+            "a*b",
+        ] {
+            assert_eq!(
+                normalize_member(Path::new(path)).unwrap(),
+                PathBuf::from(path),
+                "{path} is an ordinary unix member name"
+            );
+        }
+    }
+
+    /// Windows filesystems are case-insensitive, so `a` and `A` are one file
+    /// there and an archive containing both cannot be restored faithfully.
+    ///
+    /// xc refuses the pair when the plan is built, on every platform, rather
+    /// than letting the second member reach the destination and be decided by
+    /// `--overwrite` / `--keep-existing`. That is deliberately stronger than
+    /// routing it through the conflict policy: the collision is a property of
+    /// the *archive*, is knowable before a byte is written, and a policy
+    /// answer would silently drop or clobber real data on Windows while doing
+    /// something else entirely on unix. Trailing separator spellings and
+    /// Unicode normalization fold the same way.
+    #[test]
+    fn case_folded_collisions_are_refused_before_extraction_on_every_platform() {
+        let mut plan = MemberPlan::new();
+        plan.add(Path::new("dir/a.txt")).unwrap();
+        let err = plan.add(Path::new("dir/A.TXT")).unwrap_err().to_string();
+        assert!(err.contains("case-folding"), "{err}");
+
+        // ... and the same name really is accepted once.
+        let mut plan = MemberPlan::new();
+        plan.add(Path::new("dir/a.txt")).unwrap();
+        plan.add(Path::new("dir/b.txt")).unwrap();
     }
 
     #[test]

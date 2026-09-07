@@ -229,6 +229,13 @@ pub struct Cli {
     #[arg(long, value_name = "GLOB", action = ArgAction::Append)]
     pub include: Vec<String>,
 
+    /// Require every --include glob to match at least one member (U11).
+    /// Hidden: it carries `unpack --only`'s promise across the classic argv
+    /// round trip. `--only` is a positive selection, so a pattern that
+    /// matches nothing is a mistake, not an empty result.
+    #[arg(long, hide = true)]
+    pub require_match: bool,
+
     /// Keep OS junk (.DS_Store, ._*, __MACOSX/, Thumbs.db, desktop.ini,
     /// .Spotlight-V100, .Trashes); excluded by default when creating
     #[arg(long)]

@@ -83,6 +83,31 @@ pub fn run(
     json: bool,
     progress: crate::cli::ProgressMode,
 ) -> Result<Outcome, Error> {
+    let report = self::report(path, hint, None, progress)?;
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+        writeln!(io::stdout(), "{text}")?;
+    } else {
+        write_human(&report)?;
+    }
+    Ok(Outcome::Success)
+}
+
+/// The report `run` renders, without rendering it.
+///
+/// Split out for `engine::info`, which needs the numbers rather than a table.
+/// `run` is now this plus one `match` on the output format, so the command line
+/// and an embedder cannot end up counting members differently.
+///
+/// `password` is used only by 7z, the one container whose *header* can be
+/// encrypted; every other format's directory reads without one.
+pub fn report(
+    path: &Path,
+    hint: Option<Format>,
+    password: Option<&crate::password::Secret>,
+    progress: crate::cli::ProgressMode,
+) -> Result<InfoReport, Error> {
     let compressed_size = (path != Path::new("-"))
         .then(|| std::fs::metadata(path).ok().map(|meta| meta.len()))
         .flatten();
@@ -100,7 +125,9 @@ pub fn run(
                 .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
         }
         Opened::Zip(spool) => inspect_zip(spool.as_deref().unwrap_or(path), &mut report)?,
-        Opened::SevenZ(spool) => inspect_sevenz(spool.as_deref().unwrap_or(path), &mut report)?,
+        Opened::SevenZ(spool) => {
+            inspect_sevenz(spool.as_deref().unwrap_or(path), password, &mut report)?
+        }
         #[cfg(feature = "rar")]
         Opened::Rar(spool) => {
             let source = spool.as_deref().unwrap_or(path);
@@ -116,14 +143,7 @@ pub fn run(
             .warnings
             .push("compressed size is unavailable for stdin input".to_string());
     }
-    if json {
-        let text = serde_json::to_string_pretty(&report)
-            .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
-        writeln!(io::stdout(), "{text}")?;
-    } else {
-        write_human(&report)?;
-    }
-    Ok(Outcome::Success)
+    Ok(report)
 }
 
 pub fn list_format(
@@ -223,13 +243,13 @@ pub fn list_format(
             crate::stats::fmt_count(members.len() as u64),
             crate::stats::fmt_bytes(logical),
         );
-        if path != Path::new("-") {
-            if let Ok(meta) = std::fs::metadata(path) {
-                summary.push_str(&format!(
-                    ", {} in the archive",
-                    crate::stats::fmt_bytes(meta.len())
-                ));
-            }
+        if path != Path::new("-")
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            summary.push_str(&format!(
+                ", {} in the archive",
+                crate::stats::fmt_bytes(meta.len())
+            ));
         }
         Some(summary)
     } else {
@@ -561,7 +581,10 @@ struct PreviewMember {
     mtime: Option<std::time::SystemTime>,
 }
 
-fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> {
+fn collect_preview_members(
+    archive: &Path,
+    password: Option<&crate::password::Secret>,
+) -> Result<Vec<PreviewMember>, Error> {
     let (_, opened) = open::open(archive, None)?;
     let mut members = Vec::new();
     match opened {
@@ -573,6 +596,9 @@ fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> 
                 .map_err(|e| Error::corrupt(e.to_string()))?
             {
                 let mut entry = entry.map_err(|e| Error::corrupt(e.to_string()))?;
+                if super::extract::is_tar_metadata(entry.header().entry_type()) {
+                    continue;
+                }
                 let raw = path_from_bytes(&entry.path_bytes());
                 if sanitize::is_archive_root_name(&raw) {
                     if !entry.header().entry_type().is_dir() {
@@ -609,8 +635,14 @@ fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> 
             let mut reader = ::zip::ZipArchive::new(input)
                 .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
             for index in 0..reader.len() {
+                // A8: the preview needs names, sizes and kinds, all of which
+                // live in the central directory. `by_index` would decrypt,
+                // so an encrypted archive that extracts fine failed here —
+                // on every TTY and every dry run. Raw metadata needs no
+                // password, and a genuinely missing one is still reported
+                // by the validation pass that follows.
                 let entry = reader
-                    .by_index(index)
+                    .by_index_raw(index)
                     .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
                 let stored = PathBuf::from(entry.name().replace('\\', "/"));
                 if sanitize::is_archive_root_name(&stored) {
@@ -635,7 +667,12 @@ fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> 
         }
         Opened::SevenZ(spool) => {
             let path = spool.as_deref().unwrap_or(archive);
-            let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+            // A8: 7z can encrypt the header itself, so the preview cannot
+            // read names without the password the run was given.
+            let secret = password
+                .map(|secret| sevenz_rust2::Password::new(secret.as_str()))
+                .unwrap_or_else(sevenz_rust2::Password::empty);
+            let reader = sevenz_rust2::ArchiveReader::open(path, secret)
                 .map_err(|e| Error::corrupt(format!("{}: {e}", archive.display())))?;
             for entry in &reader.archive().files {
                 if entry.is_anti_item {
@@ -681,7 +718,7 @@ fn collect_preview_members(archive: &Path) -> Result<Vec<PreviewMember>, Error> 
 /// What this unpack would do, computed without writing anything (U14).
 /// Names are validated like the read paths validate them, so an unsafe
 /// archive fails here exactly as it would fail there.
-pub(crate) fn preview_extract(job: &crate::plan::Job) -> Result<ExtractPreview, Error> {
+pub fn preview_extract(job: &crate::plan::Job) -> Result<ExtractPreview, Error> {
     use crate::plan::Kind;
     let (archive, dest_dir) = match &job.kind {
         Kind::Extract { archive, dest_dir } => (archive.clone(), dest_dir.clone()),
@@ -691,10 +728,15 @@ pub(crate) fn preview_extract(job: &crate::plan::Job) -> Result<ExtractPreview, 
             ));
         }
     };
-    if let Some(dir) = &job.directory {
-        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
-    }
-    let members = collect_preview_members(&archive)?;
+    // U14/A7: the preview must resolve the archive and the destination the
+    // way extraction will — which means honoring `-C` — but it must not
+    // leave the process there. `extract::chdir` runs afterwards on the same
+    // `job`, and a *relative* `-C` applied twice resolves to a directory
+    // that does not exist: `xc -x -C sub archive` failed with
+    // "sub: No such file or directory" on every TTY and dry run.
+    job.enter_directory()?;
+    let password = job.password()?;
+    let members = collect_preview_members(&archive, password.as_ref())?;
     let mut tops: std::collections::HashMap<String, TopEntry> = Default::default();
     let mut order: Vec<String> = Vec::new();
     let mut preview = ExtractPreview::default();
@@ -741,10 +783,7 @@ pub(crate) fn preview_extract(job: &crate::plan::Job) -> Result<ExtractPreview, 
         }
         // Conflict fold: the final path under the current policy, with
         // the strip applied exactly as extraction applies it.
-        let rel = match super::smart::apply_strip(&m.raw, &m.name, job.strip_components) {
-            Ok(rel) => rel,
-            Err(e) => return Err(e),
-        };
+        let rel = super::smart::apply_strip(&m.raw, &m.name, job.strip_components)?;
         let Some(rel) = rel else { continue };
         let incoming = if m.dir {
             super::extract::IncomingKind::Directory
@@ -796,7 +835,7 @@ fn is_bookkeeping(name: &Path) -> bool {
 
 /// Render the TTY block: tops in U13's `--depth 1` shape, the junk
 /// summary, and the conflicts under the current policy.
-pub(crate) fn render_preview_block(preview: &ExtractPreview, job: &crate::plan::Job) -> String {
+pub fn render_preview_block(preview: &ExtractPreview, job: &crate::plan::Job) -> String {
     let mut out = String::from("xc: top-level entries:\n");
     for top in &preview.tops {
         let mut label = crate::error::safe_message(&top.name);
@@ -1025,6 +1064,9 @@ fn collect_tar<R: Read>(reader: R, members: &mut Vec<ListMember>) -> Result<(), 
     {
         let entry = item.map_err(|e| Error::corrupt(e.to_string()))?;
         let ty = entry.header().entry_type();
+        if super::extract::is_tar_metadata(ty) {
+            continue;
+        }
         let (member_type, link_target) = if ty.is_dir() {
             ("directory", None)
         } else if ty.is_symlink() {
@@ -1155,9 +1197,21 @@ fn collect_zip(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Error> 
     Ok(())
 }
 
-fn inspect_sevenz(path: &Path, report: &mut InfoReport) -> Result<(), Error> {
-    let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
-        .map_err(|e| Error::corrupt(format!("{}: {e}", path.display())))?;
+fn inspect_sevenz(
+    path: &Path,
+    password: Option<&crate::password::Secret>,
+    report: &mut InfoReport,
+) -> Result<(), Error> {
+    // A 7z whose header is encrypted cannot be opened at all without the
+    // password, so an embedder gets to supply one. `xc info` still passes
+    // `None`, which keeps its message for an encrypted archive exactly what it
+    // was.
+    let key = password
+        .map(|secret| sevenz_rust2::Password::new(secret.as_str()))
+        .unwrap_or_else(sevenz_rust2::Password::empty);
+    report.encrypted = password.is_some();
+    let reader =
+        sevenz_rust2::ArchiveReader::open(path, key).map_err(|e| super::sz_password(path, e))?;
     super::sevenzip::validate_archive(&reader)?;
     for entry in &reader.archive().files {
         if entry.is_anti_item {
@@ -1235,6 +1289,9 @@ fn collect_sevenz(path: &Path, members: &mut Vec<ListMember>) -> Result<(), Erro
 }
 
 fn normalize_tar_name<R: Read>(entry: &::tar::Entry<'_, R>) -> Result<Option<String>, Error> {
+    if super::extract::is_tar_metadata(entry.header().entry_type()) {
+        return Ok(None);
+    }
     let raw = path_from_bytes(&entry.path_bytes());
     // U8: the archive's own root is bookkeeping, not a member to report.
     match sanitize::normalize_member_or_root(&raw)? {

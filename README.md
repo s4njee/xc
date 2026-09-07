@@ -723,6 +723,24 @@ crash reporting and no analytics of any kind — nothing is sent anywhere. This
 is a no-telemetry release gate, not a default: a build that collected anything
 would not ship.
 
+**Windows is supported**, and is built and tested on `windows-latest` (MSVC)
+in CI alongside Linux and macOS. Four things behave differently there, by
+design rather than by omission: sparse files are not detected, so a file with
+holes is stored dense (its holes become zero bytes, and the archive is larger
+but correct); extended attributes and ACLs are neither read nor written;
+hard links are not folded, so a file with several names is archived once per
+name instead of once with link headers; and the transactional staging that
+makes a restore all-or-nothing is **best effort** rather than guaranteed —
+Windows has no `openat`/`linkat` family, so xc checks each path component and
+then acts on it, which holds against ordinary interference but not against
+another process deliberately racing the same destination. Member names that
+Windows cannot represent — reserved device names, a trailing dot or space, a
+`:` alternate-data-stream name, reserved characters — are refused on Windows
+rather than silently mangled; names that differ only by case are refused
+before extraction on every platform, because a case-insensitive volume cannot
+hold both. Ownership restoration (`--preserve ownership`) reports that it is
+unavailable instead of pretending to succeed.
+
 Version 0.1.0, and not yet published as binaries — `cargo install --path .` is
 currently the only install route. Archive formats are stable; the CLI surface
 is not yet frozen, though `--profile`'s defaults are a versioned contract

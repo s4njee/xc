@@ -54,3 +54,46 @@ jobs:
       # from a clone is what proves the checked-in copies are current.
       - name: Generated docs are current
         run: git diff --exit-code -- docs/generated
+
+  # Windows is a first-class target: xebra links xc as its engine and ships
+  # Windows first. This lane is the gate for that, and it is MSVC rather than
+  # the gnu target the local `scripts/win-smoke.sh` cross-builds -- MSVC is
+  # what a release actually ships, and it is the only host on which
+  # `unrar-ng-sys`'s vendored RARLAB C++ builds completely (its `build.rs`
+  # decides which Windows-only translation units to compile from `cfg!(windows)`
+  # on the *host*, so a cross-build from macOS or Linux drops `motw.cpp` and
+  # `isnt.cpp` and fails to link).
+  #
+  # Deliberately not in the matrix above: the generated-docs check compares a
+  # git working tree, which CRLF checkout would make meaningless, and the
+  # release build there exists to catch S13's vendored-patch hazard once, not
+  # once per OS.
+  windows:
+    name: windows-latest (msvc)
+    runs-on: windows-latest
+
+    steps:
+      # Before the checkout, not after: Git for Windows rewrites line endings
+      # as it writes the files. Several tests compare exact bytes against
+      # checked-in fixtures, and `cargo fmt --check` would object to every
+      # file, so the working tree has to be what was committed.
+      - name: Check out verbatim
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustc --version && cargo clippy --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # `--no-fail-fast` so one platform-specific failure reports every other
+      # one in the same run rather than hiding them behind it.
+      - name: Tests
+        run: cargo test --release --no-fail-fast

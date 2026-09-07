@@ -23,7 +23,7 @@ pub struct WalkOptions<'a> {
     pub junk: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SourceSnapshot {
     file_type: fs::FileType,
     len: u64,
@@ -32,7 +32,34 @@ pub struct SourceSnapshot {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    /// How many directory entries point at this inode, captured with the rest
+    /// of the metadata rather than by a second `stat`. Read only through
+    /// [`SourceSnapshot::hard_link_id`], to tell a file that *might* be shared
+    /// from one that cannot be.
+    #[cfg(unix)]
+    nlink: u64,
 }
+
+/// Identity for the A7 "source changed while it was being archived" check.
+///
+/// Written out rather than derived so that `nlink` stays out of it: giving the
+/// file a second name elsewhere in the filesystem changes the link count
+/// without changing a byte of what is being archived, and that must not abort
+/// the pack. Every other field is part of the comparison — a new one belongs
+/// here deliberately.
+impl PartialEq for SourceSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.dev != other.dev || self.ino != other.ino {
+            return false;
+        }
+        self.file_type == other.file_type
+            && self.len == other.len
+            && self.modified == other.modified
+    }
+}
+
+impl Eq for SourceSnapshot {}
 
 impl SourceSnapshot {
     pub fn capture(path: &Path) -> Result<Self, Error> {
@@ -47,6 +74,8 @@ impl SourceSnapshot {
             dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
+            #[cfg(unix)]
+            nlink: meta.nlink(),
         })
     }
 
@@ -66,6 +95,8 @@ impl SourceSnapshot {
             dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
+            #[cfg(unix)]
+            nlink: meta.nlink(),
         }
     }
 
@@ -120,7 +151,28 @@ impl SourceSnapshot {
             dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
+            #[cfg(unix)]
+            nlink: meta.nlink(),
         })
+    }
+
+    /// Inode identity, but only for a file that could have more than one name.
+    ///
+    /// `None` for a file with a single link, because the only reason to ask is
+    /// to charge shared data once and a file with one name is never shared.
+    /// Keeping those out of the caller's table is what stops it growing to one
+    /// entry per file on a large tree. `None` off unix too: the tar writer
+    /// emits link headers only there, so everywhere else each name really does
+    /// carry its own copy of the data.
+    pub fn hard_link_id(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            (self.file_type.is_file() && self.nlink > 1).then_some((self.dev, self.ino))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 }
 
@@ -287,6 +339,20 @@ fn read_file_list_from<R: BufRead>(
     Ok(paths)
 }
 
+/// Whether a walk error is the kernel refusing to follow a symlink cycle.
+///
+/// `walkdir`'s own `loop_ancestor` catches the cycles it can see; this catches
+/// the ones the kernel refuses first. `ELOOP` has no Windows equivalent, so
+/// there the message check and `loop_ancestor` are the whole answer -- the
+/// same two conditions unix has always had, minus the errno.
+fn is_symlink_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    error.to_string().contains("symbolic link")
+}
+
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
@@ -372,11 +438,7 @@ pub fn walk(sources: &[PathBuf], opts: &WalkOptions<'_>) -> Result<Walked, Error
                         .path()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| source.clone());
-                    if err.loop_ancestor().is_some()
-                        || err.io_error().is_some_and(|e| {
-                            e.raw_os_error() == Some(libc::ELOOP)
-                                || e.to_string().contains("symbolic link")
-                        })
+                    if err.loop_ancestor().is_some() || err.io_error().is_some_and(is_symlink_loop)
                     {
                         return Err(Error::usage(format!(
                             "{}: symlink cycle detected (pass without --dereference to store the links)",
@@ -523,10 +585,7 @@ where
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| source.clone());
                     if error.loop_ancestor().is_some()
-                        || error.io_error().is_some_and(|io_error| {
-                            io_error.raw_os_error() == Some(libc::ELOOP)
-                                || io_error.to_string().contains("symbolic link")
-                        })
+                        || error.io_error().is_some_and(is_symlink_loop)
                     {
                         return Err(Error::usage(format!(
                             "{}: symlink cycle detected (pass without --dereference to store the links)",
@@ -553,7 +612,7 @@ where
 }
 
 fn archive_name(source: &Path, path: &Path) -> PathBuf {
-    if source.is_absolute() {
+    let name = if source.is_absolute() {
         let root = source
             .file_name()
             .map(PathBuf::from)
@@ -565,7 +624,8 @@ fn archive_name(source: &Path, path: &Path) -> PathBuf {
         }
     } else {
         path.to_path_buf()
-    }
+    };
+    crate::archive::sanitize::archive_separators(name)
 }
 
 pub(crate) fn exclude_set(exclude: &[String], exclude_from: &[PathBuf]) -> Result<GlobSet, Error> {
@@ -623,10 +683,8 @@ fn filter_name(exclude: &GlobSet, junk: bool, name: &Path) -> Filter {
     if path_excluded(exclude, name) {
         return Filter::UserExcluded;
     }
-    if junk {
-        if let Some((_, sample)) = crate::junk::classify(name) {
-            return Filter::Junk(sample);
-        }
+    if junk && let Some((_, sample)) = crate::junk::classify(name) {
+        return Filter::Junk(sample);
     }
     Filter::Keep
 }
@@ -649,8 +707,20 @@ fn only_junk_error(junk: &JunkReport) -> Error {
 /// symlink itself is counted as a link, not its target, unless `dereference`
 /// is true (then the target is counted).
 pub fn summarize_walked(walked: &Walked) -> PackSummary {
+    summarize_walked_linked(walked, false)
+}
+
+/// `hard_links_stored_once` says the container writes the shared data of a
+/// multiply-linked inode for the first name only and gives the rest a link
+/// header with no payload — tar, when `--dereference` is off. The logical
+/// input then holds that data once, or the receipt reports an input the
+/// archive never contained and claims a compression that never happened (U4).
+/// ZIP and 7z cannot store a hard link and write every name in full, so this
+/// is the writer's answer to give rather than a property of the walk.
+pub fn summarize_walked_linked(walked: &Walked, hard_links_stored_once: bool) -> PackSummary {
     let mut logical_bytes = 0u64;
     let mut counts = EntryCounts::default();
+    let mut charged = std::collections::HashSet::new();
     for e in &walked.entries {
         // The walk captured all of this already, with the same
         // `symlink_metadata` semantics. Re-`stat`ing every entry to count it
@@ -664,7 +734,13 @@ pub fn summarize_walked(walked: &Walked) -> PackSummary {
             counts.dirs += 1;
         } else if ft.is_file() {
             counts.files += 1;
-            logical_bytes += meta.len();
+            let shared = hard_links_stored_once
+                && meta
+                    .hard_link_id()
+                    .is_some_and(|inode| !charged.insert(inode));
+            if !shared {
+                logical_bytes += meta.len();
+            }
         } else {
             // other (fifo, etc.) count as file for total but no bytes
             counts.files += 1;
@@ -673,7 +749,7 @@ pub fn summarize_walked(walked: &Walked) -> PackSummary {
     PackSummary {
         logical_bytes,
         counts,
-        junk: walked.junk.clone(),
+        junk: walked.junk,
     }
 }
 
@@ -682,6 +758,84 @@ mod tests {
     use super::*;
     use std::fs::File;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn logical_input_counts_shared_data_once_only_when_it_is_stored_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("folder");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), vec![3u8; 2048]).unwrap();
+        fs::hard_link(root.join("a.bin"), root.join("b.bin")).unwrap();
+
+        let walked = walk(
+            std::slice::from_ref(&root),
+            &WalkOptions {
+                dereference: false,
+                exclude: &[],
+                exclude_from: &[],
+                allow_partial: false,
+                junk: false,
+            },
+        )
+        .unwrap();
+
+        // tar gives the second name a link header with no payload, so the
+        // input it was handed is 2048 bytes and its ratio is honest.
+        assert_eq!(
+            summarize_walked_linked(&walked, true).logical_bytes,
+            2048,
+            "hard-linked data counted more than once"
+        );
+        // ZIP and 7z cannot store a hard link and write both names in full;
+        // there the input really is 4096 bytes.
+        assert_eq!(summarize_walked(&walked).logical_bytes, 4096);
+        // Either way both names are members.
+        assert_eq!(summarize_walked(&walked).counts.files, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_name_for_a_file_is_not_a_changed_source() {
+        // A7's check is about the bytes being archived. `ln` elsewhere in the
+        // filesystem changes the link count and nothing else, so it must not
+        // read as "source changed while it was being archived".
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        fs::write(&file, b"payload").unwrap();
+        let before = SourceSnapshot::capture(&file).unwrap();
+        fs::hard_link(&file, dir.path().join("b.bin")).unwrap();
+        before.verify(&file).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_id_answers_only_for_shared_files() {
+        // `hard_link_id` answers only for a file that has more than one name,
+        // so a counter's table stays empty on an ordinary tree.
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        fs::write(&plain, b"x").unwrap();
+        assert_eq!(
+            SourceSnapshot::capture(&plain).unwrap().hard_link_id(),
+            None
+        );
+
+        let shared = dir.path().join("shared");
+        let second = dir.path().join("shared-2");
+        fs::write(&shared, b"x").unwrap();
+        fs::hard_link(&shared, &second).unwrap();
+        let one = SourceSnapshot::capture(&shared).unwrap();
+        let two = SourceSnapshot::capture(&second).unwrap();
+        assert!(one.hard_link_id().is_some());
+        assert_eq!(one.hard_link_id(), two.hard_link_id());
+
+        // A directory is not file data, whatever its link count.
+        assert_eq!(
+            SourceSnapshot::capture(dir.path()).unwrap().hard_link_id(),
+            None
+        );
+    }
 
     #[test]
     fn walk_is_sorted_and_includes_dirs() {

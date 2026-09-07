@@ -8,6 +8,32 @@ fn xc() -> Command {
     Command::cargo_bin("xc").unwrap()
 }
 
+/// Whether a system tool this case compares against is installed.
+///
+/// The point of these cases is that xc's output agrees with the platform's own
+/// tools, not that the tools are present: a Windows runner has `tar.exe` but
+/// no `zstd`, `gzip` or `xz`. Where the tool is missing the case reports that
+/// and returns, rather than failing for a reason that has nothing to do with
+/// xc. On unix, where all of them are installed, nothing changes.
+fn have_tool(tool: &str) -> bool {
+    StdCommand::new(tool)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn skip_without(tools: &[&str]) -> bool {
+    for tool in tools {
+        if !have_tool(tool) {
+            eprintln!("skipping: `{tool}` is not installed on this system");
+            return true;
+        }
+    }
+    false
+}
+
 fn list_tar_zst(dir: &std::path::Path, archive: &str) -> String {
     let mut zstd = StdCommand::new("zstd")
         .args(["-d", "-c", archive])
@@ -40,6 +66,9 @@ fn seed_folder(dir: &std::path::Path) {
 
 #[test]
 fn reference_command_readable_by_system_zstd_and_tar() {
+    if skip_without(&["zstd", "tar"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     seed_folder(dir.path());
 
@@ -71,6 +100,9 @@ fn reference_command_readable_by_system_zstd_and_tar() {
 
 #[test]
 fn infer_tar_zst_from_extension() {
+    if skip_without(&["zstd", "tar"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     seed_folder(dir.path());
     xc().current_dir(dir.path())
@@ -99,6 +131,9 @@ fn refuses_to_clobber_without_force() {
 
 #[test]
 fn force_overwrites() {
+    if skip_without(&["zstd", "tar"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     seed_folder(dir.path());
     fs::write(dir.path().join("file.tar.zst"), b"existing").unwrap();
@@ -206,6 +241,9 @@ fn byte_identical_when_run_twice() {
 
 #[test]
 fn raw_zst_single_file() {
+    if skip_without(&["zstd"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("bigfile.bin"), b"not a tar, just bytes").unwrap();
     xc().current_dir(dir.path())

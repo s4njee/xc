@@ -367,6 +367,40 @@ fn tar_is_unaffected_by_link_policy() {
     }
 }
 
+/// A hard link's data is written once, so the bar's total and the receipt's
+/// input both count it once. Counting it per name stalls the bar near `1/N`
+/// and hands a plain tar a compression ratio it did not earn (U1/U3/U4).
+#[test]
+fn hard_linked_data_is_counted_once_by_the_display_and_the_receipt() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    // A round megabyte, so both the honest total and the inflated one have
+    // exact spellings to look for.
+    fs::write(src.join("a.bin"), vec![0xA5u8; 1024 * 1024]).unwrap();
+    fs::hard_link(src.join("a.bin"), src.join("b.bin")).unwrap();
+    fs::hard_link(src.join("a.bin"), src.join("c.bin")).unwrap();
+
+    let out = xc()
+        .current_dir(dir.path())
+        .args(["--tar", "src", "hl.tar", "--progress", "bar"])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8_lossy(&out).to_string();
+
+    // Three names, one copy of the data: nothing on stderr may claim 3 MiB.
+    assert!(!text.contains("3.00 MiB"), "inflated total: {text}");
+    // The receipt reports the input the archive actually holds, and says so
+    // as a ratio a plain tar can honestly claim.
+    assert!(text.contains("1.00 MiB → "), "{text}");
+    assert!(text.contains("1.00×"), "{text}");
+    // Every name is still a member: `src`, plus three files.
+    assert!(text.contains("4 entries"), "{text}");
+}
+
 #[test]
 fn link_policy_flags_are_validated() {
     let dir = tempdir().unwrap();

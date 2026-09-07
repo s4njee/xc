@@ -12,27 +12,33 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision {
+pub enum Decision {
     Include,
     Excluded,
     NotSelected,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Selection {
+pub struct Selection {
     includes: GlobSet,
     excludes: GlobSet,
     exact: Vec<PathBuf>,
+    /// The include patterns as written, kept only so an unmatched one can be
+    /// named.  Each entry is compiled into `includes` as its own `GlobSet`
+    /// so a pattern can be tested on its own.
+    include_patterns: Vec<(String, GlobSet)>,
+    require_match: bool,
 }
 
 impl Selection {
-    pub(crate) fn from_cli(
+    pub fn from_cli(
         includes: &[String],
         members: &[String],
         members_from: &[PathBuf],
         null_delimited: bool,
         excludes: &[String],
         exclude_from: &[PathBuf],
+        require_match: bool,
     ) -> Result<Self, Error> {
         let mut exact = Vec::new();
         for member in members {
@@ -44,18 +50,33 @@ impl Selection {
             }
         }
 
+        // Only built when it will be used: the per-pattern sets exist to
+        // report *which* selector matched nothing, which is a question only
+        // `--require-match` asks.
+        let mut include_patterns = Vec::new();
+        if require_match {
+            for pattern in includes {
+                include_patterns.push((
+                    pattern.clone(),
+                    build_globs(std::slice::from_ref(pattern), "--include")?,
+                ));
+            }
+        }
+
         Ok(Self {
             includes: build_globs(includes, "--include")?,
             excludes: source::exclude_set(excludes, exclude_from)?,
             exact,
+            include_patterns,
+            require_match,
         })
     }
 
-    pub(crate) fn has_positive_selection(&self) -> bool {
+    pub fn has_positive_selection(&self) -> bool {
         !self.includes.is_empty() || !self.exact.is_empty()
     }
 
-    pub(crate) fn decision(&self, path: &Path) -> Decision {
+    pub fn decision(&self, path: &Path) -> Decision {
         // Exclusion always wins.  Otherwise, if any positive selector exists,
         // an entry must match either an include glob or an exact member.
         if self.excludes.is_match(path) {
@@ -74,7 +95,12 @@ impl Selection {
     /// Confirm every exact request named a real archive member.  The caller
     /// supplies names from the complete structural validation pass, so an
     /// unsafe archive member is reported before this check.
-    pub(crate) fn validate_exact_requests(&self, members: &HashSet<PathBuf>) -> Result<(), Error> {
+    ///
+    /// Under `--require-match` (U11's `--only`) an include glob that matched
+    /// no member is reported the same way.  Without it, a glob that matches
+    /// nothing restored nothing and exited 0 — which is how an exact name
+    /// containing `[`, `*`, `?` or `{` used to vanish silently.
+    pub fn validate_exact_requests(&self, members: &HashSet<PathBuf>) -> Result<(), Error> {
         for member in &self.exact {
             if !members.contains(member) {
                 return Err(Error::usage(format!(
@@ -89,8 +115,30 @@ impl Selection {
                 );
             }
         }
+        if self.require_match {
+            for (pattern, set) in &self.include_patterns {
+                if !members.iter().any(|member| set.is_match(member)) {
+                    return Err(Error::usage(unmatched_pattern_message(pattern)));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// U11: name the pattern that matched nothing, and — when it looks like an
+/// exact name that merely happens to contain glob syntax — point at the
+/// spelling that takes it literally.
+fn unmatched_pattern_message(pattern: &str) -> String {
+    let literal = pattern.contains(['[', '{']);
+    let mut message = format!("no archive member matched '{pattern}'");
+    if literal {
+        message.push_str(&format!(
+            "; --only reads it as a glob, so a member named exactly that needs the classic spelling `--member {}`",
+            crate::shell::quote(Path::new(pattern)),
+        ));
+    }
+    message
 }
 
 fn normalize_selector(path: &Path) -> Result<PathBuf, Error> {
@@ -138,6 +186,7 @@ mod tests {
                 .map(|s| (*s).to_string())
                 .collect::<Vec<_>>(),
             &[],
+            false,
         )
         .unwrap()
     }
@@ -161,9 +210,16 @@ mod tests {
 
     #[test]
     fn exact_requests_are_checked_against_normalized_names() {
-        let selection =
-            Selection::from_cli(&[], &["./dir\\file.txt".to_string()], &[], false, &[], &[])
-                .unwrap();
+        let selection = Selection::from_cli(
+            &[],
+            &["./dir\\file.txt".to_string()],
+            &[],
+            false,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         let mut members = HashSet::new();
         members.insert(PathBuf::from("dir/file.txt"));
         selection.validate_exact_requests(&members).unwrap();

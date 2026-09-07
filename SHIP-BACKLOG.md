@@ -443,6 +443,60 @@ What remains, and why:
 | `read` | 2.0 | 1.0 | the tar crate's `io::copy` runs to EOF; tar reads exactly `st_size` |
 | `llistxattr` | 1.0 | 0 | a feature tar was told to skip — see S23 |
 
+### The streaming pack path never got S3's first fix (2026-09-05)
+
+S3's first row — "`stat` in `write_tar` purely to report a size … the walk
+snapshot already has it" — was applied to `write_tar` and nowhere else.
+`write_tar_streaming` kept a `fs::symlink_metadata` of its own per entry, to
+sort the entry into the `dirs`/`symlinks`/`files` tally and to charge its size
+to `logical_bytes`. That is the **default** `pack` path: `create` branches to
+`create_streaming` whenever `--manifest` is off, and `--manifest` is opt-in. So
+every ordinary `xc pack` has been paying this since S3 landed, including under
+`-q`, where nothing reads the tally.
+
+Everything the call answered was already in `entry.snapshot`, captured by the
+walk moments earlier from the same `lstat`: `file_type()` for the tally,
+`len()` for the size, and `hard_link_id()` — `nlink` and `(dev, ino)`, kept by
+the snapshot since S3 — for the check that stops a second name for one inode
+being charged twice. `repeats_a_hard_link` now takes the snapshot rather than a
+`Metadata`, which also collapses its two `#[cfg]` bodies into one: off unix
+`hard_link_id` is already `None`.
+
+Measured on macOS/APFS by interposing on the stat family with
+`DYLD_INSERT_LIBRARIES` — there is no `strace` on this host and `dtruss` wants
+SIP off. Counts are exact and repeated identically across runs.
+
+| path stat calls | before | after | delta |
+| --- | ---:| ---:| ---:|
+| 529-entry fixture | 1,149 | **620** | −529 |
+| 200,401 empty files | 402,011 | **201,610** | −200,401 |
+| `corpora/split`, 486,899 entries | 1,258,966 | **772,067** | −486,899 |
+
+**Exactly one `lstat` per entry, on every corpus** — the delta equals the entry
+count to the unit in all three. On the metadata-only corpus that is 2.006 →
+**1.006** path stats per entry; on `split`, counting `fstat` too, the whole
+stat family goes 4.20 → **3.20** per entry.
+
+**It buys no measurable time on this host**, and the entry would be dishonest
+without saying so. `split` here is I/O-bound — 57.0s wall of which 25.9s is
+`sys`, on a laptop SSD — and the delta disappears into that. On the 200,401-
+entry metadata-only corpus, the shape that should show it, twelve ABBA-ordered
+runs per arm gave **6.45 vs 6.52 CPU-s**: a paired median of −0.26s against a
+±0.5s block spread, which is noise, and the first naive A/B ordering was worse
+than useless because the sequence drifted from 5.8s to 11.1s over fourteen runs
+regardless of arm. A warm APFS `lstat` is simply too cheap for 200k of them to
+clear this machine's run-to-run variance. S3's and S22's numbers came from
+`freya` under `strace`, where `statx` is both costlier and countable; this
+wants re-measuring there before any time claim is attached to it. The syscall
+removal stands on its own either way — it is work the process was doing for an
+answer it already held.
+
+**Verified unchanged:** archive byte-identical before and after (same
+SHA-256), the 529-line member listing identical, and the receipt reporting the
+same 994.6 KiB logical input — which is the hard-link accounting, since the
+fixture stores one inode under two names. `cargo test --release
+--no-fail-fast`: **596 passed, 0 failed, 2 ignored** across 48 suites.
+
 ### S23 — Extended attributes: opt-in for `pack`, automatic for `backup` · P1 · S · Done (2026-09-02)
 
 **As a** user packing an ordinary tree

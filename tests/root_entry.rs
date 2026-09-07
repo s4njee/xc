@@ -39,7 +39,7 @@ fn tar_member(out: &mut Vec<u8>, name: &str, dir: bool, data: &[u8], mtime: u64)
     field(&mut header, 148..156, &format!("{sum:06o}\0 "));
     out.extend_from_slice(&header);
     out.extend_from_slice(data);
-    while out.len() % 512 != 0 {
+    while !out.len().is_multiple_of(512) {
         out.push(0);
     }
 }

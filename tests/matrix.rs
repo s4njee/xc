@@ -551,8 +551,37 @@ fn gzip_threads_note_under_verbose() {
         .stderr(contains("gzip is single-threaded"));
 }
 
+/// Whether a system tool this case compares against is installed.
+///
+/// The point of these cases is that xc's output agrees with the platform's own
+/// tools, not that the tools are present: a Windows runner has `tar.exe` but
+/// no `zstd`, `gzip` or `xz`. Where the tool is missing the case reports that
+/// and returns, rather than failing for a reason that has nothing to do with
+/// xc. On unix, where all of them are installed, nothing changes.
+fn have_tool(tool: &str) -> bool {
+    StdCommand::new(tool)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn skip_without(tools: &[&str]) -> bool {
+    for tool in tools {
+        if !have_tool(tool) {
+            eprintln!("skipping: `{tool}` is not installed on this system");
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn gzip_interop_system_tools() {
+    if skip_without(&["gzip", "tar"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     seed_folder(dir.path());
     xc().current_dir(dir.path())
@@ -582,6 +611,9 @@ fn gzip_interop_system_tools() {
 
 #[test]
 fn xz_interop_system_tools() {
+    if skip_without(&["xz", "tar"]) {
+        return;
+    }
     let dir = tempdir().unwrap();
     seed_folder(dir.path());
     xc().current_dir(dir.path())
@@ -609,6 +641,9 @@ fn xz_interop_system_tools() {
     assert!(listing.contains("hello.txt"), "{listing}");
 }
 
+/// Drives a POSIX shell pipeline, so unix only. `gzip_interop_system_tools`
+/// covers the same agreement in the other direction without a shell.
+#[cfg(unix)]
 #[test]
 fn system_gzip_tar_opens_with_xc() {
     let dir = tempdir().unwrap();

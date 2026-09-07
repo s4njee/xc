@@ -229,6 +229,10 @@ pub struct Job {
     pub entry_count: Option<u64>,
     pub normalized_argv: Vec<OsString>,
     pub buf_size: usize,
+    /// Uncompressed bytes per `.xz` block. `None` uses the level's default,
+    /// which is what the command line does; the engine lets a host override it
+    /// per job rather than through `XC_XZ_BLOCK_SIZE`, which is process-wide.
+    pub xz_block_size: Option<u64>,
     pub volume_size: Option<u64>,
     pub manifest: bool,
     pub manifest_signing_key: Option<PathBuf>,
@@ -238,6 +242,14 @@ pub struct Job {
     pub source_mode: SourceMode,
     pub memory_cache: Option<Arc<HashMap<PathBuf, Vec<u8>>>>,
     pub password_source: Option<crate::password::Source>,
+    /// This job's stop signal. Default is a token nobody holds, which is never
+    /// tripped, so a `Job` built by `from_cli` behaves exactly as before: the
+    /// command line stops on the process-global interrupt flag alone.
+    pub cancel: crate::interrupt::CancelToken,
+    /// Where structured progress goes, if anywhere. Empty for the CLI, which
+    /// renders to stderr instead; set by `engine` so the same counters and the
+    /// same background walk feed a program rather than a terminal.
+    pub progress_sink: crate::progress::SinkHandle,
 }
 
 impl Job {
@@ -248,6 +260,30 @@ impl Job {
             .as_ref()
             .map(crate::password::read)
             .transpose()
+    }
+
+    /// Apply `-C` for this job, at most once per directory.
+    ///
+    /// Several passes run before the work itself — validation, the U14
+    /// preview, the restore — and each needs the same working directory.
+    /// Each used to call `set_current_dir` on its own, which is correct only
+    /// for an absolute path: a *relative* `-C` applied a second time
+    /// resolves against the directory just entered, so `xc -x -C sub a.tar`
+    /// died with "sub: No such file or directory" on every terminal and
+    /// every dry run. Entering a directory is idempotent by nature; making
+    /// the call idempotent too keeps every pass free to ask for it.
+    pub fn enter_directory(&self) -> Result<(), Error> {
+        let Some(dir) = &self.directory else {
+            return Ok(());
+        };
+        static APPLIED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        let mut applied = APPLIED.lock().unwrap_or_else(|poison| poison.into_inner());
+        if applied.as_deref() == Some(dir.as_path()) {
+            return Ok(());
+        }
+        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
+        *applied = Some(dir.clone());
+        Ok(())
     }
 }
 
@@ -522,6 +558,7 @@ impl Job {
             cli.null,
             &cli.exclude,
             &cli.exclude_from,
+            cli.require_match,
         )?;
         let conflict_policy = resolve_conflict_policy(conflict_flags, mode, container)?;
         if cli.in_place {
@@ -698,6 +735,7 @@ impl Job {
             entry_count,
             normalized_argv,
             buf_size,
+            xz_block_size: None,
             volume_size,
             manifest: cli.manifest,
             manifest_signing_key: cli.manifest_signing_key,
@@ -707,6 +745,8 @@ impl Job {
             source_mode: SourceMode::Warm,
             memory_cache: None,
             password_source,
+            cancel: crate::interrupt::CancelToken::new(),
+            progress_sink: crate::progress::SinkHandle::default(),
         })
     }
 
@@ -990,6 +1030,7 @@ impl Job {
             threads: self.threads,
             long: self.long,
             extreme: self.extreme,
+            block_size: self.xz_block_size,
         }
     }
 
@@ -1164,7 +1205,7 @@ impl Job {
             progress: crate::cli::ProgressMode::Off,
             exclude: bench.exclude,
             exclude_from: bench.exclude_from,
-            selection: Selection::from_cli(&[], &[], &[], false, &[], &[])?,
+            selection: Selection::from_cli(&[], &[], &[], false, &[], &[], false)?,
             directory: None,
             dereference: bench.dereference,
             links: crate::cli::LinksPolicy::Fail,
@@ -1180,6 +1221,7 @@ impl Job {
             entry_count,
             normalized_argv,
             buf_size,
+            xz_block_size: None,
             sink,
             source_mode,
             memory_cache,
@@ -1189,7 +1231,202 @@ impl Job {
             manifest_signing_key: None,
             manifest_public_key: None,
             require_signature: false,
+            cancel: crate::interrupt::CancelToken::new(),
+            progress_sink: crate::progress::SinkHandle::default(),
         })
+    }
+}
+
+/// Constructors that do not go through argv.
+///
+/// [`Job::from_cli`] is a clap consumer: it validates flag *combinations*,
+/// reports usage errors in the command line's words, and depends on `Cli`
+/// existing. An embedder has none of those things — it has values. These build
+/// the same `Job` from the values directly, reusing the very resolvers
+/// `from_cli` uses (`resolve_format`, `resolve_level`, `resolve_threads`,
+/// `resolve_buf_size`, `resolve_conflict_policy`) so the two paths cannot drift
+/// on what a format, a level, or a thread count means.
+///
+/// The defaults are the ones `from_cli` produces when no flag is given, which
+/// `tests/engine.rs` pins by diffing a constructed job's [`Job::write_plan`]
+/// against the binary's own `--dry-run`.
+impl Job {
+    /// Shared field defaults. Only `mode`, `kind`, `container`, `codec`,
+    /// `level`, `threads`, `conflict_policy` and `warnings` are decided by the
+    /// caller-facing constructors; everything else is the no-flag value.
+    fn with_defaults(
+        mode: Mode,
+        kind: Kind,
+        container: Container,
+        codec: Codec,
+        level: i32,
+        warnings: Vec<String>,
+    ) -> Result<Self, Error> {
+        let conflict_policy =
+            resolve_conflict_policy((false, false, false, false, false), mode, container)?;
+        Ok(Self {
+            mode,
+            kind,
+            container,
+            codec,
+            level,
+            threads: resolve_threads(0),
+            threads_requested: 0,
+            long: None,
+            ultra: false,
+            extreme: false,
+            force: false,
+            conflict_policy,
+            in_place: false,
+            raw_output_file: false,
+            destination_rule: crate::cli::DestinationRule::Explicit,
+            pack_profile: None,
+            pack_derived: false,
+            metadata: MetadataPolicy::default(),
+            strict_metadata: false,
+            store_xattrs: false,
+            verbose: 0,
+            quiet: false,
+            progress: crate::cli::ProgressMode::Auto,
+            exclude: Vec::new(),
+            exclude_from: Vec::new(),
+            selection: Selection::from_cli(&[], &[], &[], false, &[], &[], false)?,
+            directory: None,
+            dereference: false,
+            links: LinksPolicy::Fail,
+            strip_components: 0,
+            dry_run: false,
+            dry_run_json: false,
+            include_junk: false,
+            no_junk: false,
+            remove: false,
+            allow_partial: false,
+            stats: None,
+            warnings,
+            entry_count: None,
+            normalized_argv: Vec::new(),
+            buf_size: resolve_buf_size(None)?,
+            xz_block_size: None,
+            volume_size: None,
+            manifest: false,
+            manifest_signing_key: None,
+            manifest_public_key: None,
+            require_signature: false,
+            sink: Sink::File,
+            source_mode: SourceMode::Warm,
+            memory_cache: None,
+            password_source: None,
+            cancel: crate::interrupt::CancelToken::new(),
+            progress_sink: crate::progress::SinkHandle::default(),
+        })
+    }
+
+    /// A create job. `format` overrides what `dest`'s suffix implies; `None`
+    /// infers from the suffix exactly as the command line does, and fails the
+    /// same way when the suffix says nothing.
+    ///
+    /// The two refusals `from_cli` makes here are kept: a destination that is
+    /// also a source, and a destination inside a source directory (which would
+    /// archive the archive). Both are about what the filesystem would do, not
+    /// about argv, so an embedder wants them too.
+    pub fn create(
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        format: Option<crate::cli::ArchiveFormat>,
+    ) -> Result<Self, Error> {
+        if sources.is_empty() {
+            return Err(Error::usage("create requires at least one source"));
+        }
+        if sources.iter().any(|source| source == &dest) {
+            return Err(Error::usage(format!(
+                "destination {} is also listed as a source",
+                crate::shell::quote(&dest)
+            )));
+        }
+        if sources
+            .iter()
+            .any(|source| dest_lives_inside_source(dest.as_path(), source))
+        {
+            return Err(Error::usage(format!(
+                "destination {} lives inside a source directory; \
+                 that would include the archive in itself (pass force to override)",
+                crate::shell::quote(&dest)
+            )));
+        }
+        let kind = Kind::Create { sources, dest };
+        let mut warnings = Vec::new();
+        let (container, codec) = resolve_format(format, None, false, &kind, &mut warnings)?;
+        if codec == Codec::Lz4 {
+            return Err(Error::usage(
+                "tar.lz4/lz4 compatibility support is read-only; creation is not supported",
+            ));
+        }
+        let (level, mut level_warnings) = resolve_level(codec, None, None, false)?;
+        warnings.append(&mut level_warnings);
+        Self::with_defaults(Mode::Create, kind, container, codec, level, warnings)
+    }
+
+    /// An extract job. The container is sniffed from the archive at open time;
+    /// what is resolved here is only the hint that `open` starts from.
+    pub fn extract(archive: PathBuf, dest_dir: PathBuf) -> Result<Self, Error> {
+        Self::read_job(Mode::Extract, Kind::Extract { archive, dest_dir })
+    }
+
+    pub fn list(archive: PathBuf) -> Result<Self, Error> {
+        Self::read_job(Mode::List, Kind::List { archive })
+    }
+
+    pub fn test(archive: PathBuf) -> Result<Self, Error> {
+        Self::read_job(Mode::Test, Kind::Test { archive })
+    }
+
+    fn read_job(mode: Mode, kind: Kind) -> Result<Self, Error> {
+        let mut warnings = Vec::new();
+        let (container, codec) = resolve_format(None, None, false, &kind, &mut warnings)?;
+        let (level, mut level_warnings) = resolve_level(codec, None, None, false)?;
+        warnings.append(&mut level_warnings);
+        Self::with_defaults(mode, kind, container, codec, level, warnings)
+    }
+
+    /// Attach a per-job stop signal. Chainable so a caller can build and
+    /// configure in one expression.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: crate::interrupt::CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Send structured progress to `sink` instead of drawing on stderr.
+    #[must_use]
+    pub fn with_progress_sink(
+        mut self,
+        sink: std::sync::Arc<dyn crate::progress::ProgressSink>,
+    ) -> Self {
+        self.progress_sink = crate::progress::SinkHandle::new(sink);
+        self
+    }
+
+    /// Set the password source, refusing the combinations `from_cli` refuses:
+    /// xc reads passwords only for 7z and ZIP, and writes them only to 7z.
+    pub fn set_password(&mut self, source: crate::password::Source) -> Result<(), Error> {
+        if !matches!(self.container, Container::SevenZ | Container::Zip) {
+            return Err(Error::usage(
+                "password input is only valid for 7z or ZIP archives",
+            ));
+        }
+        if self.container == Container::Zip && self.mode == Mode::Create {
+            return Err(Error::usage(
+                "ZIP creation with a password is unsupported; xc writes modern encrypted 7z instead",
+            ));
+        }
+        self.password_source = Some(source);
+        Ok(())
+    }
+
+    /// True when this job has been asked to stop, by its own token or by a
+    /// process-wide interrupt.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || crate::archive::was_interrupted()
     }
 }
 
@@ -1384,7 +1621,7 @@ pub(crate) fn infer_container(
 /// `--noprogress` is `--progress off` by another name, so pairing it with an
 /// explicit mode that is not `off` is a contradiction rather than a precedence
 /// question, and is refused.
-pub(crate) fn resolve_progress(
+pub fn resolve_progress(
     mode: Option<crate::cli::ProgressMode>,
     noprogress: bool,
     quiet: bool,
@@ -1401,7 +1638,7 @@ pub(crate) fn resolve_progress(
     Ok(mode.unwrap_or(ProgressMode::Auto))
 }
 
-pub(crate) fn resolve_level(
+pub fn resolve_level(
     codec: Codec,
     level: Option<u32>,
     fast: Option<u32>,
@@ -1451,7 +1688,7 @@ pub(crate) fn resolve_level(
     Ok((resolved as i32, warnings))
 }
 
-pub(crate) fn resolve_threads(requested: u32) -> u32 {
+pub fn resolve_threads(requested: u32) -> u32 {
     if requested == 0 {
         std::thread::available_parallelism()
             .map(|n| n.get() as u32)

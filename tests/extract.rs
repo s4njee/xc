@@ -1,8 +1,11 @@
 use assert_cmd::Command;
 use predicates::str::contains;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+// Used only by the shell-pipeline interop case, which is unix-only.
+#[cfg(unix)]
 use std::process::Command as StdCommand;
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
@@ -18,10 +21,42 @@ fn seed_tree(root: &Path) {
     fs::write(root.join("zero"), b"").unwrap();
     fs::write(root.join("café.txt"), "naïve\n").unwrap();
     fs::write(root.join("exec.sh"), b"#!/bin/sh\n").unwrap();
-    let mut perms = fs::metadata(root.join("exec.sh")).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(root.join("exec.sh"), perms).unwrap();
-    symlink("hello.txt", root.join("link_to_hello")).unwrap();
+    // An executable bit and a symlink are what make this tree interesting, and
+    // Windows has neither to seed: no mode bits to set, and creating a symlink
+    // needs Developer Mode or an elevated process. The tree is otherwise
+    // identical, so the round-trip cases still run there.
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(root.join("exec.sh")).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(root.join("exec.sh"), perms).unwrap();
+        symlink("hello.txt", root.join("link_to_hello")).unwrap();
+    }
+}
+
+/// Open a *directory* with enough access to stamp its times.
+///
+/// `File::open` is the whole answer on unix. Windows refuses a plain open on a
+/// directory -- that needs `FILE_FLAG_BACKUP_SEMANTICS` -- and refuses
+/// `SetFileTime` on a handle that did not ask for `FILE_WRITE_ATTRIBUTES`.
+/// This is the same pair `archive::extract::open_for_metadata` uses; the test
+/// needs it to *seed* the fixture, before xc is involved at all.
+fn open_dir_for_times(path: &Path) -> fs::File {
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
 }
 
 fn tree_paths(root: &Path) -> Vec<PathBuf> {
@@ -57,6 +92,7 @@ fn assert_trees_equal(a: &Path, b: &Path) {
             "type mismatch for {}",
             rel.display()
         );
+        #[cfg(unix)]
         assert_eq!(
             ma.mode() & 0o7777,
             mb.mode() & 0o7777,
@@ -134,8 +170,7 @@ fn tar_restores_directory_mtime_after_children() {
     fs::create_dir_all(source.join("nested")).unwrap();
     fs::write(source.join("nested/file.txt"), b"data").unwrap();
     let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    fs::File::open(&source)
-        .unwrap()
+    open_dir_for_times(&source)
         .set_times(fs::FileTimes::new().set_modified(expected))
         .unwrap();
 
@@ -602,6 +637,9 @@ fn fail_on_conflict_stops_extraction_with_exit_2() {
     assert_eq!(fs::read(&existing).unwrap(), b"keep me\n");
 }
 
+/// Needs a host symlink both to seed the conflict and to read the outcome
+/// back, so unix only.
+#[cfg(unix)]
 #[test]
 fn link_conflicts_are_kept_or_replaced_by_the_selected_policy() {
     let dir = tempdir().unwrap();
@@ -674,6 +712,8 @@ fn corrupt_raw_stream_never_materializes_a_partial_output_by_default() {
     assert!(!dir.path().join("out/broken").exists());
 }
 
+/// Drives a POSIX shell pipeline (`tar cf - | zstd`), so unix only.
+#[cfg(unix)]
 #[test]
 fn system_tar_zstd_opens_with_xc() {
     let dir = tempdir().unwrap();

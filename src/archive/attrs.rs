@@ -20,7 +20,7 @@ use crate::plan::MetadataPolicy;
 use std::io;
 use std::path::Path;
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use std::ffi::{CStr, CString};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
@@ -337,6 +337,7 @@ fn is_dir_hint(path: &Path, is_dir: Option<bool>) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn collect_unix(path: &Path, follow: bool, is_dir: Option<bool>) -> Result<ExtendedAttrs, Error> {
     let mut attrs = ExtendedAttrs::default();
     let listed = if follow {
@@ -597,51 +598,70 @@ fn lookup_id(qualifier: &str, id_field: Option<&str>, user: bool) -> Result<u32,
     if let Ok(id) = qualifier.parse() {
         return Ok(id);
     }
-    #[cfg(unix)]
-    {
-        if let Some(id) = lookup_named_id(qualifier, user) {
-            return Ok(id);
-        }
+    // `lookup_named_id` consults the passwd/group database on unix and
+    // answers `None` where there is none, so the call is unconditional and
+    // the platform difference lives in one place.
+    if let Some(id) = lookup_named_id(qualifier, user) {
+        return Ok(id);
     }
     Err(format!("cannot resolve ACL qualifier '{qualifier}'"))
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn lookup_name(id: u32, user: bool) -> Option<String> {
-    if user {
-        let pwd = unsafe { libc::getpwuid(id as libc::uid_t) };
-        if pwd.is_null() {
-            return None;
+    #[cfg(unix)]
+    {
+        if user {
+            let pwd = unsafe { libc::getpwuid(id as libc::uid_t) };
+            if pwd.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr((*pwd).pw_name) };
+            name.to_str().ok().map(str::to_string)
+        } else {
+            let grp = unsafe { libc::getgrgid(id as libc::gid_t) };
+            if grp.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr((*grp).gr_name) };
+            name.to_str().ok().map(str::to_string)
         }
-        let name = unsafe { CStr::from_ptr((*pwd).pw_name) };
-        name.to_str().ok().map(str::to_string)
-    } else {
-        let grp = unsafe { libc::getgrgid(id as libc::gid_t) };
-        if grp.is_null() {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr((*grp).gr_name) };
-        name.to_str().ok().map(str::to_string)
+    }
+    #[cfg(not(unix))]
+    {
+        // No passwd/group database to consult, so the ACL entry keeps its
+        // numeric form -- which is exactly what a name that does not resolve
+        // has always produced on unix too.
+        let _ = (id, user);
+        None
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn lookup_named_id(name: &str, user: bool) -> Option<u32> {
-    let c = CString::new(name).ok()?;
-    if user {
-        let pwd = unsafe { libc::getpwnam(c.as_ptr()) };
-        if pwd.is_null() {
-            None
+    #[cfg(unix)]
+    {
+        let c = CString::new(name).ok()?;
+        if user {
+            let pwd = unsafe { libc::getpwnam(c.as_ptr()) };
+            if pwd.is_null() {
+                None
+            } else {
+                Some(unsafe { (*pwd).pw_uid } as u32)
+            }
         } else {
-            Some(unsafe { (*pwd).pw_uid } as u32)
+            let grp = unsafe { libc::getgrnam(c.as_ptr()) };
+            if grp.is_null() {
+                None
+            } else {
+                Some(unsafe { (*grp).gr_gid } as u32)
+            }
         }
-    } else {
-        let grp = unsafe { libc::getgrnam(c.as_ptr()) };
-        if grp.is_null() {
-            None
-        } else {
-            Some(unsafe { (*grp).gr_gid } as u32)
-        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, user);
+        None
     }
 }
 

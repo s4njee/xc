@@ -16,12 +16,18 @@ fn seed(dir: &std::path::Path) {
 }
 
 fn set_mtime_old(path: &std::path::Path) {
-    // No filetime crate: shell out to `touch -t` where available, else leave
-    // the mtime alone (the keep-path still asserts the exit code).
-    let _ = std::process::Command::new("touch")
-        .args(["-t", "202001010000"])
-        .arg(path)
-        .status();
+    // `File::set_times` rather than shelling out to `touch -t`: there is no
+    // `touch` on a Windows runner, and the previous form silently left the
+    // mtime alone there, so `--overwrite-if-newer` saw a destination that was
+    // not actually older and the assertion that follows failed for a reason
+    // that had nothing to do with the flag.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
 }
 
 /// U18: `pack --files-from` reads the same list format as the classic
@@ -84,20 +90,25 @@ fn pack_files_from_matches_classic() {
     }
 
     // NUL-delimited records: a name with a newline survives only under --null.
-    fs::write(dir.path().join("weird\nname.txt"), b"x\n").unwrap();
-    fs::write(dir.path().join("nul-list"), b"weird\nname.txt\0").unwrap();
-    xc().current_dir(dir.path())
-        .args([
-            "pack",
-            "--files-from",
-            "nul-list",
-            "--null",
-            "--output",
-            "nul.tar.zst",
-            "-q",
-        ])
-        .assert()
-        .success();
+    // Unix only -- Windows refuses a newline in a file name outright
+    // (`ERROR_INVALID_NAME`), so the fixture cannot be created there at all.
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("weird\nname.txt"), b"x\n").unwrap();
+        fs::write(dir.path().join("nul-list"), b"weird\nname.txt\0").unwrap();
+        xc().current_dir(dir.path())
+            .args([
+                "pack",
+                "--files-from",
+                "nul-list",
+                "--null",
+                "--output",
+                "nul.tar.zst",
+                "-q",
+            ])
+            .assert()
+            .success();
+    }
 
     // No source at all is a usage error, not an empty archive.
     xc().current_dir(dir.path())

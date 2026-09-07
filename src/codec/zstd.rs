@@ -41,6 +41,7 @@ mod tests {
                 threads: 1,
                 long: None,
                 extreme: false,
+                block_size: None,
             },
         )
         .unwrap();
@@ -58,6 +59,7 @@ mod tests {
                 threads: 2,
                 long: Some(27),
                 extreme: false,
+                block_size: None,
             },
         )
         .unwrap();

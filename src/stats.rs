@@ -1,8 +1,10 @@
 //! Wall and CPU timing for `--stats` (B1).
 //!
-//! Uses `getrusage(RUSAGE_SELF)` so in-process zstd worker threads are
-//! included (they are threads, not children). Does NOT include child
-//! processes — that is B14 / RUSAGE_CHILDREN.
+//! Uses `getrusage(RUSAGE_SELF)` on unix and `GetProcessTimes` on Windows, so
+//! in-process zstd worker threads are included (they are threads, not
+//! children). Does NOT include child processes — that is B14 /
+//! RUSAGE_CHILDREN. Peak RSS comes from `ru_maxrss` on unix and
+//! `PeakWorkingSetSize` on Windows.
 //! Wall time is monotonic `Instant`.
 //! When `--stats` is absent, nothing is measured (zero-cost).
 
@@ -34,7 +36,49 @@ fn cpu_times() -> CpuTimes {
     cpu_times_for(libc::RUSAGE_SELF)
 }
 
-#[cfg(not(unix))]
+/// `GetProcessTimes` is the Windows counterpart of `getrusage(RUSAGE_SELF)`:
+/// it accounts for every thread of this process, so the in-process zstd and
+/// LZMA2 worker threads are included exactly as they are on unix.
+#[cfg(windows)]
+fn cpu_times() -> CpuTimes {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid
+    // and needs no close; all four out-parameters point at live, initialised
+    // `FILETIME`s that outlive the call.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return CpuTimes::default();
+    }
+    CpuTimes {
+        user: filetime_to_duration(&user),
+        // Windows calls it kernel time; it is the same quantity as ru_stime.
+        sys: filetime_to_duration(&kernel),
+    }
+}
+
+/// A `FILETIME` used as a duration counts 100-nanosecond intervals.
+#[cfg(windows)]
+fn filetime_to_duration(ft: &windows_sys::Win32::Foundation::FILETIME) -> Duration {
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    Duration::from_nanos(ticks.saturating_mul(100))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn cpu_times() -> CpuTimes {
     CpuTimes::default()
 }
@@ -76,7 +120,30 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows has no `ru_maxrss`. `PROCESS_MEMORY_COUNTERS::PeakWorkingSetSize`
+/// is the same idea -- the high-water mark of resident memory for the whole
+/// process -- and is already in bytes, so there is no unit trap to fall into.
+#[cfg(windows)]
+fn peak_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: the struct is zeroed and its `cb` set to its own size, which is
+    // the contract `GetProcessMemoryInfo` documents; the pseudo-handle from
+    // `GetCurrentProcess` is always valid.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) == 0 {
+            return 0;
+        }
+        counters.PeakWorkingSetSize as u64
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn peak_rss_bytes() -> u64 {
     0
 }
@@ -288,7 +355,7 @@ pub fn job_preflight(job: &crate::plan::Job) -> String {
                     .map(|s| {
                         let name = s.display().to_string();
                         let name = name.strip_suffix('/').unwrap_or(&name);
-                        name.rsplit('/').next().unwrap_or(&name).to_string()
+                        name.rsplit('/').next().unwrap_or(name).to_string()
                     })
                     .collect();
                 format!(

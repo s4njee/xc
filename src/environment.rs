@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::path::Path;
+// Only the macOS and Linux probes shell out; see `command_output`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,6 +68,9 @@ impl Environment {
     }
 }
 
+/// Only the macOS and Linux probes shell out; elsewhere every field they feed
+/// is reported as unknown, so the helper itself is not compiled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
@@ -160,7 +165,27 @@ fn ram_bytes() -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// `GlobalMemoryStatusEx` reports the memory the OS is managing. That is a
+/// little under the RAM physically installed (the firmware reserves some), and
+/// it is the number every other tool on the platform shows, so it is the one
+/// the receipt should carry.
+#[cfg(windows)]
+fn ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: the struct is zeroed and its `dwLength` set to its own size,
+    // which is what `GlobalMemoryStatusEx` requires before it will fill it in.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut status) == 0 {
+            return None;
+        }
+        Some(status.ullTotalPhys)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn ram_bytes() -> Option<u64> {
     None
 }
@@ -192,30 +217,39 @@ fn os_version() -> String {
 }
 
 fn filesystem_type(path: &Path) -> String {
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("stat");
-        command.args(["-f", "%T"]);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = Command::new("stat");
+            command.args(["-f", "%T"]);
+            command
+        };
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            let mut command = Command::new("stat");
+            command.args(["-f", "-c", "%T"]);
+            command
+        };
         command
-    };
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = Command::new("stat");
-        command.args(["-f", "-c", "%T"]);
-        command
-    };
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    return "unknown".to_string();
-
-    command
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    {
+        // No portable `stat -f`. Windows has `GetVolumeInformation`, which
+        // would answer NTFS/ReFS/FAT32; until a benchmark needs to tell those
+        // apart the receipt says so rather than shelling out to something that
+        // is not there.
+        let _ = path;
+        "unknown".to_string()
+    }
 }
 
 #[cfg(target_os = "macos")]

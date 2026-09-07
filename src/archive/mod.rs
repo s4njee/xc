@@ -21,7 +21,7 @@ mod sevenz_pool;
 mod sevenzip;
 mod smart;
 mod tar;
-mod volume;
+pub(crate) mod volume;
 mod zip;
 
 /// What `xc` says about a RAR it will not read.
@@ -71,9 +71,15 @@ pub(crate) fn rar_creation_refused() -> Error {
 }
 
 pub use cat::cat;
+/// Used by `engine::entry` to skip the pax headers a listing must not show.
+pub(crate) use extract::is_tar_metadata;
 pub use extract::{extract, extract_measured, list, test_archive, test_archive_measured};
-pub(crate) use info::{ExtractPreview, preview_extract, render_preview_block};
+pub use info::{ExtractPreview, preview_extract, render_preview_block};
+pub use info::{InfoReport, report as info_report};
 pub use info::{list_format, member_names, run as info};
+/// Used by `engine::entry`, which opens a 7z for itself so it can read the
+/// fields the CLI listing does not carry.
+pub(crate) use sevenzip::sz_password;
 pub use smart::single_top_dir;
 
 /// Seekable discard sink used by benchmarks. `bytes` is the final logical
@@ -213,8 +219,95 @@ pub fn bench_set_active(active: bool) {
     BENCH_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Every cancel token belonging to a job that is currently running, so the
+/// signal handler can trip them without knowing which threads they are on.
+/// Ctrl-C means "stop everything in this process", so it trips all of them.
+static LIVE_CANCELS: Mutex<Vec<crate::interrupt::CancelToken>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The token of the job running *on this thread*, which is what makes
+    /// cancellation per job rather than per process. Every `was_interrupted`
+    /// call site in the writers and readers already runs on the job's own
+    /// thread, so consulting a thread-local there needs no new plumbing
+    /// through the archive code.
+    static JOB_CANCEL: std::cell::RefCell<Option<crate::interrupt::CancelToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// True when the process is embedded in a host that owns its own lifetime.
+///
+/// The command line's interrupt handler ends with `exit(130)`, which is right
+/// for a process whose only purpose was this job and wrong for an application
+/// that happens to be packing something. In embedded mode the handler cancels
+/// the running jobs and returns; the jobs then stop themselves, unwind, and
+/// clean up their own temporaries, and the host decides what to do next.
+static EMBEDDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declare that this process is a library host rather than the `xc` binary.
+/// Idempotent, and never unset: a process does not stop being a host.
+pub fn set_embedded() {
+    EMBEDDED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Register `token` as this thread's job for as long as the returned guard
+/// lives, and expose it to the interrupt handler for the same window.
+///
+/// Nested scopes on one thread are supported (the previous token is restored
+/// on drop), which is what lets an engine operation call another one.
+pub struct CancelScope {
+    previous: Option<crate::interrupt::CancelToken>,
+    token: crate::interrupt::CancelToken,
+}
+
+impl CancelScope {
+    pub fn enter(token: &crate::interrupt::CancelToken) -> Self {
+        let previous = JOB_CANCEL
+            .try_with(|slot| slot.replace(Some(token.clone())))
+            .unwrap_or(None);
+        if let Ok(mut live) = LIVE_CANCELS.lock() {
+            live.push(token.clone());
+        }
+        Self {
+            previous,
+            token: token.clone(),
+        }
+    }
+}
+
+impl Drop for CancelScope {
+    fn drop(&mut self) {
+        let _ = JOB_CANCEL.try_with(|slot| slot.replace(self.previous.take()));
+        if let Ok(mut live) = LIVE_CANCELS.lock()
+            && let Some(index) = live.iter().position(|other| other.same_signal(&self.token))
+        {
+            live.swap_remove(index);
+        }
+    }
+}
+
+/// Whether this thread's job has been asked to stop.
+///
+/// `try_with` rather than `with`: this is called from `Drop` paths that can run
+/// during thread teardown, where the thread-local is already destroyed. A
+/// destroyed slot means the job is over, which is not a cancellation.
+fn this_job_cancelled() -> bool {
+    JOB_CANCEL
+        .try_with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        })
+        .unwrap_or(false)
+}
+
+/// True when the work in progress should stop: a Ctrl-C anywhere in the
+/// process, or this particular job's own token.
+///
+/// Every existing call site asked the first question; adding the second here
+/// rather than at each site is what gives per-job cancellation to the writers
+/// and readers without threading a token through them.
 pub fn was_interrupted() -> bool {
-    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) || this_job_cancelled()
 }
 
 pub fn clear_interrupted() {
@@ -238,9 +331,7 @@ pub type CreateResult = (
 pub fn dry_run(job: &Job) -> Result<(), Error> {
     match &job.kind {
         Kind::Create { sources, .. } => {
-            if let Some(dir) = &job.directory {
-                std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
-            }
+            job.enter_directory()?;
             let walked = crate::source::walk(
                 sources,
                 &crate::source::WalkOptions {
@@ -282,9 +373,7 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
         ));
     };
 
-    if let Some(dir) = &job.directory {
-        std::env::set_current_dir(dir).map_err(|e| Error::io_path(dir, e))?;
-    }
+    job.enter_directory()?;
 
     // B7: for null sink, skip preflight dest exists check (we discard)
     let streaming_stdout = dest == Path::new("-");
@@ -364,7 +453,12 @@ pub fn create(job: &Job) -> Result<CreateResult, Error> {
     if let Some(size) = job.volume_size
         && matches!(outcome, Outcome::Success)
     {
+        // Both windows are worth naming separately: mid-split leaves the whole
+        // archive *and* a partial run of parts, while a finished split has
+        // deliberately deleted the archive the user asked for by name.
+        crate::interrupt::mark_splitting_volumes();
         volume::split(dest, size)?;
+        crate::interrupt::mark_split();
     }
     if let Outcome::Partial { skipped } = &outcome
         && job.allow_partial
@@ -453,6 +547,10 @@ fn remove_sources(sources: &[PathBuf], job: &Job) -> Result<(), Error> {
             return Ok(());
         }
     }
+    // Only now — the prompt above can still end with the sources untouched, and
+    // an interrupt while it is waiting should say they were kept, not that some
+    // may be gone.
+    crate::interrupt::mark_removing_sources();
     for s in sources {
         let meta = fs::symlink_metadata(s).map_err(|e| Error::io_path(s, e))?;
         if meta.is_dir() {
@@ -482,13 +580,13 @@ fn create_raw(
     let src = &sources[0];
     // U12: a lone junk source is refused with the filter's name, not
     // compressed into a one-file archive of junk.
-    if !job.include_junk {
-        if let Some((_, sample)) = crate::junk::classify(src) {
-            return Err(Error::usage(format!(
-                "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
-                src = src.display(),
-            )));
-        }
+    if !job.include_junk
+        && let Some((_, sample)) = crate::junk::classify(src)
+    {
+        return Err(Error::usage(format!(
+            "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
+            src = src.display(),
+        )));
     }
     let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
     let source_snapshot = crate::source::SourceSnapshot::capture(src)?;
@@ -728,13 +826,13 @@ fn create_raw_stdout(
     }
     let src = &sources[0];
     // U12: same lone-junk refusal as `create_raw`.
-    if !job.include_junk {
-        if let Some((_, sample)) = crate::junk::classify(src) {
-            return Err(Error::usage(format!(
-                "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
-                src = src.display(),
-            )));
-        }
+    if !job.include_junk
+        && let Some((_, sample)) = crate::junk::classify(src)
+    {
+        return Err(Error::usage(format!(
+            "nothing to pack: '{src}' matched the OS-junk filter ({sample}); pass --include-junk to keep such files",
+            src = src.display(),
+        )));
     }
     let meta = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
     if meta.is_dir() {
@@ -837,6 +935,11 @@ pub(crate) fn commit_temp(temp: &Path, dest: &Path, guard: &TempGuard) -> Result
     }
     fs::rename(temp, dest).map_err(|e| Error::io_path(dest, e))?;
     guard.commit();
+    // The rename is the moment the archive becomes real. `guard.commit` clears
+    // `CURRENT_TEMP`, so from here the handler finds nothing to delete and used
+    // to fall through to "was not written (partial file removed)" while the
+    // file it named sat in the directory listing.
+    crate::interrupt::mark_written();
     Ok(())
 }
 
@@ -885,13 +988,28 @@ impl Drop for TempGuard {
 /// created staging. `--in-place` creates none — so the one mode that really
 /// does leave a half-written directory behind was also the one where Ctrl-C
 /// took the default disposition and killed the process without a word.
-pub(crate) fn install_interrupt_handler() {
+pub fn install_interrupt_handler() {
     HANDLER.call_once(|| {
         let _ = ctrlc::set_handler(|| {
             use std::sync::atomic::Ordering::SeqCst;
             // Before anything slow: removing a large staging tree is seconds
             // of work, and it is not time the user spent waiting for the job.
             crate::interrupt::stamp();
+            // Per-job tokens first: whatever the process decides to do next,
+            // every running job has now been told to stop, and each unwinds
+            // through its own temp-file cleanup.
+            if let Ok(live) = LIVE_CANCELS.lock() {
+                for token in live.iter() {
+                    token.cancel();
+                }
+            }
+            // A library host owns the process. Cancelling the jobs is the whole
+            // of what this handler may do; setting the global flag would poison
+            // every later job in a process that is going to keep running, and
+            // `exit` would take the host's window down with it.
+            if EMBEDDED.load(SeqCst) {
+                return;
+            }
             // `bench` runs many jobs in one process and reports what it
             // collected, so it only records the key and returns.
             if BENCH_ACTIVE.load(SeqCst) {
@@ -908,19 +1026,29 @@ pub(crate) fn install_interrupt_handler() {
                 INTERRUPTED.store(true, SeqCst);
                 return;
             }
+            let left = if committing {
+                // A second press inside the commit leaves partly-moved state
+                // that no journal will now get to undo.
+                crate::interrupt::Left::AbandonedCommit
+            } else {
+                // Otherwise the registered phase knows: nothing on disk yet,
+                // or a destination already committed and one of its tails
+                // (volume split, `--remove`) still running.
+                crate::interrupt::verdict()
+            };
+            // Publish the verdict *before* `INTERRUPTED`, which is the flag the
+            // working thread polls. `exit` below does not stop that thread, so
+            // it may reach `main`'s error branch and report first; this is what
+            // makes the two threads agree on the sentence instead of racing to
+            // print contradictory ones.
+            crate::interrupt::record(left);
             if let Ok(g) = CURRENT_TEMP.lock()
                 && let Some(path) = g.as_ref()
             {
                 remove_temp_path(path);
             }
             INTERRUPTED.store(true, SeqCst);
-            crate::interrupt::report(if committing {
-                // A second press inside the commit leaves partly-moved state
-                // that no journal will now get to undo.
-                crate::interrupt::Left::AbandonedCommit
-            } else {
-                crate::interrupt::Left::Cleaned
-            });
+            crate::interrupt::report(left);
             std::process::exit(130);
         });
     });

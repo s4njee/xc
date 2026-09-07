@@ -1,28 +1,14 @@
-mod archive;
-mod argv;
-mod backup;
-mod bench;
-mod cli;
-mod codec;
-mod corpus;
-mod environment;
-mod error;
-mod format;
-mod interrupt;
-mod junk;
-mod links;
-mod manifest;
-mod mistake;
-mod password;
-mod plan;
-mod profile;
-mod progress;
-mod prompt;
-mod selection;
-mod shell;
-mod source;
-mod sparse;
-mod stats;
+//! The `xc` command line.
+//!
+//! Everything below is a front end over the `xc` *library* crate: argv is
+//! normalized, a [`xc::plan::Job`] is built, and the work itself happens in
+//! [`xc::archive`]. See `src/lib.rs` for the library/binary split, and
+//! `xc::engine` for the API a GUI links instead of spawning this binary.
+
+use xc::{
+    archive, argv, backup, bench, cli, error, format, interrupt, mistake, plan, profile, prompt,
+    shell, source, stats,
+};
 
 use clap::Parser;
 use error::Error;
@@ -67,14 +53,18 @@ fn main() -> ExitCode {
         // the transaction rolled itself back. "interrupted" alone is exactly
         // the silence U6 was written about, so report the state instead.
         Err(Error::Interrupted) => {
-            interrupt::report(interrupt::Left::Cleaned);
+            // Not always `Cleaned`: the handler may already have decided this
+            // was an abandoned commit, and hard-coding the clean answer here
+            // was half of the pair of contradictory lines. `verdict` is what
+            // the handler published before it let this thread see the flag.
+            interrupt::report(interrupt::verdict());
             ExitCode::from(Error::Interrupted.exit_code() as u8)
         }
         Err(e) => {
             // U6: a member error that races the signal is the signal's
             // aftermath, not a second diagnosis. Keep `-q` to the one line.
             if archive::was_interrupted() {
-                interrupt::report(interrupt::Left::Cleaned);
+                interrupt::report(interrupt::verdict());
                 return ExitCode::from(Error::Interrupted.exit_code() as u8);
             }
             eprintln!("xc: {e}");
@@ -166,10 +156,10 @@ fn run() -> Result<u8, Error> {
         } else {
             None
         };
-        if let Some(preview) = &preview {
-            if std::io::stderr().is_terminal() {
-                eprint!("{}", archive::render_preview_block(preview, &job));
-            }
+        if let Some(preview) = &preview
+            && std::io::stderr().is_terminal()
+        {
+            eprint!("{}", archive::render_preview_block(preview, &job));
         }
         if job.dry_run_json {
             job.write_json_plan(std::io::stderr(), preview.as_ref())?;
@@ -369,7 +359,7 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
         ));
     }
     for file in &pack.files_from {
-        sources.extend(crate::source::read_file_list(
+        sources.extend(source::read_file_list(
             file,
             pack.null,
             pack.verbatim_files_from,
@@ -447,8 +437,8 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
         )));
     }
     if sources.len() == 1
-        && crate::format::Format::looks_like_archive(&sources[0])
-        && !crate::format::Format::looks_like_archive(&output)
+        && format::Format::looks_like_archive(&sources[0])
+        && !format::Format::looks_like_archive(&output)
     {
         let mut forced = output.as_os_str().to_os_string();
         forced.push(".tar.zst");
@@ -477,13 +467,12 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
     if requested_output.is_none()
         && sources.len() > 1
         && prompt::can_prompt(pack.quiet, pack.dry_run)
+        && !prompt::confirm(&format!("write {}? [Y/n]", shell::quote(&output),))
     {
-        if !prompt::confirm(&format!("write {}? [Y/n]", shell::quote(&output),)) {
-            return Err(Error::usage(format!(
-                "not writing {}; pass `--output PATH` to choose the destination",
-                shell::quote(&output),
-            )));
-        }
+        return Err(Error::usage(format!(
+            "not writing {}; pass `--output PATH` to choose the destination",
+            shell::quote(&output),
+        )));
     }
     if pack.explain {
         print_profile_explanation(&resolved);
@@ -500,12 +489,16 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
     }
     if requested_output.is_none() && output.exists() {
         let extra: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        // U15: the suggested command must be a fix, not the same collision
+        // retyped. `--output` names the *free* path, as `unpack`'s collision
+        // has always done; naming the taken one produced a paste that failed
+        // with the identical error.
         let existing = collision_error(
             &output,
             format!(
                 "xc pack {} --output {}",
                 format_sources(&sources),
-                shell::quote(&output)
+                shell::quote(&suggested_collision_path(&output))
             ),
             &extra,
         );
@@ -519,8 +512,21 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
                 "{} exists — write {} instead? [Y/n]",
                 shell::quote(&output),
                 shell::quote(&free)
-            )) && !free.exists()
-            {
+            )) {
+                if free.exists() {
+                    // The offered name was taken between the offer and the
+                    // answer. Report the name the user actually approved,
+                    // not the one they already declined.
+                    return Err(collision_error(
+                        &free,
+                        format!(
+                            "xc pack {} --output {}",
+                            format_sources(&sources),
+                            shell::quote(&suggested_collision_path(&free))
+                        ),
+                        &extra,
+                    ));
+                }
                 output = free;
             } else {
                 return Err(existing);
@@ -595,9 +601,13 @@ fn run_pack(pack: cli::PackCli) -> Result<u8, Error> {
         ]);
     }
     if let Some(stats) = &pack.stats {
-        args.push(OsString::from("--stats"));
-        if !stats.is_empty() {
-            args.push(OsString::from(stats));
+        // U18: classic `--stats` is `require_equals`, so the mode must ride
+        // in the same token. Pushed as two, the mode parsed as a positional
+        // source and `--stats=phases` died with "phases: No such file".
+        if stats.is_empty() {
+            args.push(OsString::from("--stats"));
+        } else {
+            args.push(OsString::from(format!("--stats={stats}")));
         }
     }
     if pack.remove {
@@ -642,7 +652,7 @@ fn run_unpack(unpack: cli::UnpackCli) -> Result<u8, Error> {
             "stdin has no neighboring archive name; use `xc unpack - --here` or `--output DIR`",
         ));
     } else {
-        match crate::archive::single_top_dir(&unpack.archive)? {
+        match archive::single_top_dir(&unpack.archive)? {
             // The aunpack rule: the archive's one top-level folder becomes
             // the destination, and its leading components are stripped on
             // the way in so `photos/` comes back as `photos/`. The scan
@@ -753,12 +763,21 @@ fn run_unpack(unpack: cli::UnpackCli) -> Result<u8, Error> {
     // ride --member, which keeps A13's missing-member error before any
     // write. A literal `*` in a real member name stays reachable through
     // the classic --member spelling.
+    let mut only_globs = false;
     for only in &unpack.only {
         if has_glob_meta(only) {
+            only_globs = true;
             args.extend([OsString::from("--include"), OsString::from(only)]);
         } else {
             args.extend([OsString::from("--member"), OsString::from(only)]);
         }
+    }
+    // U11: `--only` is a positive selection, so a glob that matches nothing
+    // is a mistake. Without this, `--only 'photos/a[1].txt'` restored
+    // nothing and exited 0 — A13's missing-member promise held for exact
+    // names only. Classic `--include` keeps its filter semantics.
+    if only_globs {
+        args.push(OsString::from("--require-match"));
     }
     if unpack.json {
         args.push(OsString::from("--json"));
@@ -840,10 +859,10 @@ fn run_legacy(args: Vec<OsString>) -> Result<u8, Error> {
         } else {
             None
         };
-        if let Some(preview) = &preview {
-            if std::io::stderr().is_terminal() {
-                eprint!("{}", archive::render_preview_block(preview, &job));
-            }
+        if let Some(preview) = &preview
+            && std::io::stderr().is_terminal()
+        {
+            eprint!("{}", archive::render_preview_block(preview, &job));
         }
         if job.dry_run_json {
             job.write_json_plan(std::io::stderr(), preview.as_ref())?;
@@ -885,10 +904,16 @@ fn run_legacy(args: Vec<OsString>) -> Result<u8, Error> {
     }
     let mut read_summary = archive::ReadSummary::default();
     let mut io_summary = None;
+    let mut phases = None;
     let snap = job.stats.is_some().then(stats::Snapshot::capture);
     let outcome = match job.mode {
         plan::Mode::Create => {
-            let (outcome, _, io, _) = archive::create(&job)?;
+            // U18/A10: `--stats=phases` reaches this path too, so the phase
+            // breakdown has to be kept rather than dropped — the job
+            // surface re-enters here, and it printed the summary block
+            // without the phases the mode asked for.
+            let (outcome, measured, io, _) = archive::create(&job)?;
+            phases = measured;
             io_summary = io;
             outcome
         }
@@ -937,6 +962,11 @@ fn run_legacy(args: Vec<OsString>) -> Result<u8, Error> {
                 summary.counts,
             );
             stats::print_io_stats(&io);
+        }
+        if let Some(p) = phases
+            && !p.is_empty()
+        {
+            stats::print_phases(&p, st.wall);
         }
     }
     if let Some(started) = started {
@@ -1213,8 +1243,11 @@ fn match_job_help(args: &[OsString]) -> Option<Vec<OsString>> {
     if !JOBS.contains(&job) {
         return None;
     }
+    // The real argv[0], not a literal: on Windows it is `xc.exe`, and clap
+    // prints it in the usage line, so `xc help pack` and `xc pack --help`
+    // would otherwise disagree.
     Some(vec![
-        OsString::from("xc"),
+        args[0].clone(),
         OsString::from(job),
         OsString::from("--help"),
     ])
@@ -1242,7 +1275,7 @@ fn print_job_page() {
 /// U17: the full page is clap's own long help, which is what `xc --help`
 /// printed before this story.
 fn print_full_help(args: &[OsString]) -> Result<u8, Error> {
-    let mut full: Vec<OsString> = vec![OsString::from("xc"), OsString::from("--help")];
+    let mut full: Vec<OsString> = vec![args[0].clone(), OsString::from("--help")];
     if args.len() > 3 {
         full.extend(args[3..].iter().cloned());
     }

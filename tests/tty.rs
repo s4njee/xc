@@ -227,10 +227,7 @@ fn mask_elapsed_clock(text: &str) -> String {
 fn mask_eta(text: &str) -> String {
     // "about 40 s left" / "about 5 min left" / "almost done".
     let mut out = text.to_string();
-    loop {
-        let Some(start) = out.find("about ") else {
-            break;
-        };
+    while let Some(start) = out.find("about ") {
         let Some(end) = out[start..].find("left").map(|e| start + e + 4) else {
             break;
         };

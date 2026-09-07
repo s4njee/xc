@@ -12,6 +12,19 @@
 //! tokens (clap's error does not carry which flag failed). Nothing here
 //! touches the filesystem except the typo check's existence probe, which is
 //! what keeps a real file named `unpakc` packable.
+//!
+//! Clusters collide, because xc's classic `-f` is `--force`: `-cf`, `-tf`
+//! and `-cvf` are tar pastes *and* xc commands. The tie-breaker is that a
+//! cluster is tar's only when xc cannot spell it — it carries a letter xc
+//! has no short option for (`z`, `j`, `J`, `p`, `O`), or it pairs `x` with
+//! `f`, which xc rejects for archive extraction (so it translates whenever
+//! the operands name an xc command) — and everything else goes to clap
+//! untouched. The rule reads the letters, never the position, so `xc -cf
+//! --zstd photos out.tar.zst` and `xc --zstd -cf photos out.tar.zst` are
+//! the same command. `-tf ARCHIVE` is the one shape in both sets with two
+//! different meanings, and xc's own reading wins: xc's surface cannot be
+//! held hostage by tar's, and the alternative is silently running a
+//! *different* operation (`list`) than the one `-t` asked for.
 
 use crate::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -75,7 +88,18 @@ pub fn check_first_arg(argv: &[OsString]) -> Option<Error> {
     let first = argv.get(1)?;
     let text = first.to_str()?;
     if let Some(cluster) = parse_cluster(text) {
-        return Some(cluster_error(&cluster, &argv[2..]));
+        match owner(text) {
+            // xc's own spelling: clap owns it, wherever it sits in the argv.
+            Owner::Xc => {}
+            Owner::Tar => return Some(cluster_error(&cluster, &argv[2..])),
+            // Only redirect when there is an xc command to name; otherwise
+            // the argv is xc's own to accept or reject.
+            Owner::TarIfTranslatable => {
+                if let Some(argv) = translate(&cluster, &argv[2..]) {
+                    return Some(translation(&argv));
+                }
+            }
+        }
     }
     if text.starts_with('-') || text.is_empty() {
         return None;
@@ -95,10 +119,52 @@ pub fn check_first_arg(argv: &[OsString]) -> Option<Error> {
     )))
 }
 
+/// The classic surface's short options (see `src/cli.rs`): `-c -x -l -t -e
+/// -f -k -v -q -C`, plus clap's own `-h`/`-V`. `-f` is xc's `--force`, not
+/// tar's "the archive follows", which is what makes `-cf`, `-tf`, `-cvf`
+/// and `-tvf` xc commands every bit as much as tar pastes.
+const XC_SHORTS: &[u8] = b"cxltefkvqCVh";
+
+/// Which surface owns a tar-shaped cluster like `-cvzf`. Decided by the
+/// letters alone, so ownership never depends on where the cluster sits in
+/// the argv or on what follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// Every letter is an xc short option, and xc has a reading for the
+    /// combination: clap owns the argv and the translator keeps its hands
+    /// off. `-tf ARCHIVE` is xc's test-with-force, not tar's listing.
+    Xc,
+    /// The cluster carries a letter xc has no short option for (`z`, `j`,
+    /// `J`, `p`, `O`), so it can only have come from tar: it translates,
+    /// and a shape with no xc spelling names the migration page.
+    Tar,
+    /// All-xc letters, but `x` with `f`: xc rejects `--force` for archive
+    /// extraction (`src/plan.rs`), so tar's reading is the only one that
+    /// means anything — when the operands name an xc command. When they do
+    /// not, the argv is still xc's to answer for, because `-xf STREAM OUT
+    /// --raw-output-file` is a real xc command.
+    TarIfTranslatable,
+}
+
+/// Who owns `arg`, given it already parsed as a cluster.
+pub fn owner(arg: &str) -> Owner {
+    let letters = arg.strip_prefix('-').unwrap_or(arg);
+    if !letters.bytes().all(|b| XC_SHORTS.contains(&b)) {
+        return Owner::Tar;
+    }
+    if letters.contains('x') && letters.contains('f') {
+        return Owner::TarIfTranslatable;
+    }
+    Owner::Xc
+}
+
 /// A pasted tar short-option cluster: exactly one operation letter (`c`, `x`,
 /// `t`), a required `f` (the archive operand follows the cluster), and only
 /// otherwise-known tar letters. Anything else — including xc's own single
 /// shorts like `-x` — is not a cluster and falls through to clap.
+///
+/// Shape only: a cluster this recognizes may still be xc's own spelling, and
+/// [`owner`] is what decides that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cluster {
     op: Op,
@@ -264,12 +330,16 @@ fn render_suggestion(argv: &[OsString]) -> String {
     format!("xc {words}{}", crate::shell::unpastable_note(&named))
 }
 
+fn translation(argv: &[OsString]) -> Error {
+    Error::usage(format!(
+        "that is a tar flag cluster; the xc command is: {}",
+        render_suggestion(argv),
+    ))
+}
+
 fn cluster_error(cluster: &Cluster, rest: &[OsString]) -> Error {
     match translate(cluster, rest) {
-        Some(argv) => Error::usage(format!(
-            "that is a tar flag cluster; the xc command is: {}",
-            render_suggestion(&argv),
-        )),
+        Some(argv) => translation(&argv),
         None => Error::usage(
             "that is a tar flag cluster, but xc cannot translate that shape; see docs/tar-migration.md for the xc command",
         ),
@@ -358,6 +428,44 @@ mod tests {
         }
         assert_eq!(parse_cluster("--zstd"), None);
         assert_eq!(parse_cluster("-"), None);
+    }
+
+    /// The collision U16 lost: xc's `-f` is `--force`, so a cluster made of
+    /// xc's own short options is xc's command, not a tar paste.
+    #[test]
+    fn xc_clusters_belong_to_xc() {
+        for cluster in ["-cf", "-tf", "-cvf", "-tvf", "-ckf", "-cvkf", "-tf"] {
+            assert!(parse_cluster(cluster).is_some(), "{cluster} is tar-shaped");
+            assert_eq!(owner(cluster), Owner::Xc, "{cluster}");
+        }
+    }
+
+    /// A letter xc has no short option for can only have come from tar.
+    #[test]
+    fn tar_only_letters_belong_to_tar() {
+        for cluster in ["-czf", "-xzf", "-cvzf", "-xJf", "-cjf", "-xpf", "-tzf"] {
+            assert_eq!(owner(cluster), Owner::Tar, "{cluster}");
+        }
+    }
+
+    /// `x` with `f` is all-xc letters but no xc reading of an archive
+    /// extraction, so it translates when the operands name an xc command.
+    #[test]
+    fn extract_with_force_belongs_to_tar_when_translatable() {
+        for cluster in ["-xf", "-xvf", "-xkf"] {
+            assert_eq!(owner(cluster), Owner::TarIfTranslatable, "{cluster}");
+        }
+        // Translatable: one archive operand.
+        assert_eq!(
+            translated("-xvf", &["x.tgz"]),
+            Some("xc unpack x.tgz".to_string())
+        );
+        // Not translatable, so the argv stays xc's: `-xf STREAM OUT
+        // --raw-output-file` is a real raw-stream extraction.
+        assert_eq!(
+            translated("-xf", &["raw.zst", "out.bin", "--raw-output-file"]),
+            None
+        );
     }
 
     #[test]

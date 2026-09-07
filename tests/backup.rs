@@ -19,6 +19,19 @@ fn record_paths(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     records
 }
 
+/// A hook argv that exists on this platform, succeeds, and does nothing else.
+///
+/// Hooks are executed directly rather than through a shell, so the program has
+/// to be a real one: `/bin/echo` is not on a Windows box, and `echo` there is
+/// a `cmd` builtin rather than an executable.
+fn echo_hook(word: &str) -> String {
+    if cfg!(windows) {
+        format!("[\"cmd\",\"/c\",\"echo\",\"{word}\"]")
+    } else {
+        format!("[\"/bin/echo\",\"{word}\"]")
+    }
+}
+
 #[test]
 fn named_backup_has_descriptor_and_supports_remapping_and_audit() {
     let dir = tempdir().unwrap();
@@ -27,6 +40,8 @@ fn named_backup_has_descriptor_and_supports_remapping_and_audit() {
     fs::create_dir(dir.path().join("remote")).unwrap();
     fs::write(dir.path().join("source/file.txt"), b"backup payload\n").unwrap();
 
+    let pre = echo_hook("before");
+    let post = echo_hook("after");
     let output = xc()
         .current_dir(dir.path())
         .args([
@@ -36,9 +51,9 @@ fn named_backup_has_descriptor_and_supports_remapping_and_audit() {
             "--label",
             "nightly",
             "--pre-hook",
-            "[\"/bin/echo\",\"before\"]",
+            &pre,
             "--post-hook",
-            "[\"/bin/echo\",\"after\"]",
+            &post,
             "--allow-hook-mutation",
             "--json",
         ])
@@ -137,7 +152,18 @@ fn incremental_restore_reconstructs_changes_and_retains_parent() {
         .success();
     let records = record_paths(&dir.path().join("backups"));
     assert_eq!(records.len(), 2);
-    let delta: Value = serde_json::from_slice(&fs::read(&records[1]).unwrap()).unwrap();
+    // The delta is "the record that is not the base", rather than the second
+    // one in sorted order. A record id is `<seconds>-<nanos>-<pid>`, and on a
+    // platform whose clock ticks coarsely -- Windows updates the system time
+    // about every 15 ms -- two back-to-back backups can share both the seconds
+    // and the nanos, leaving the pid to decide the sort. The pid is not
+    // chronological, so indexing picked the base about a third of the time
+    // under wine.
+    let delta_path = records
+        .iter()
+        .find(|path| path.as_path() != base.as_path())
+        .expect("a record that is not the base");
+    let delta: Value = serde_json::from_slice(&fs::read(delta_path).unwrap()).unwrap();
     assert_eq!(delta["incremental"], true);
     assert_eq!(delta["parent_archive_sha256"].as_str().unwrap().len(), 64);
     assert!(
@@ -152,7 +178,7 @@ fn incremental_restore_reconstructs_changes_and_retains_parent() {
     xc().current_dir(dir.path())
         .args([
             "restore",
-            records[1].to_str().unwrap(),
+            delta_path.to_str().unwrap(),
             restore.to_str().unwrap(),
             "--require-verified",
         ])
@@ -172,7 +198,7 @@ fn incremental_restore_reconstructs_changes_and_retains_parent() {
         .args([
             "backup",
             "push",
-            records[1].to_str().unwrap(),
+            delta_path.to_str().unwrap(),
             &format!("file://{}", dir.path().join("remote").display()),
         ])
         .assert()

@@ -1,6 +1,12 @@
 use assert_cmd::Command;
+// Used only by the shell-pipeline interop case, which is unix-only.
+#[cfg(unix)]
 use std::process::Command as StdCommand;
 
+/// `docs/examples.sh` is a POSIX shell script, so this runs on unix only.
+/// What it guards -- that the documented commands still work -- is covered on
+/// every platform by the rest of the suite exercising the same commands.
+#[cfg(unix)]
 #[test]
 fn documented_smoke_examples_run_against_current_binary() {
     let binary = env!("CARGO_BIN_EXE_xc");

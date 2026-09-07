@@ -108,7 +108,7 @@ strip = true
 # copied many more times than it is built. `codegen-units = 1` does most of the
 # work; fat LTO adds 1.2% on top. Kept out of `release` because it takes an
 # incremental rebuild from 12s to 61s, which is the cost developers pay on
-# every edit. See SHIP-BACKLOG.md S11.
+# every edit. See legacy/SHIP-BACKLOG.md S11.
 [profile.dist]
 inherits = "release"
 codegen-units = 1

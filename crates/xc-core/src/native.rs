@@ -622,6 +622,21 @@ pub fn visit(
     mut visit: impl FnMut(&Entry, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
     let _locale = Utf8Locale::select()?;
+    // ZIP names not marked UTF-8 arrive as bytes in an unknown code page:
+    // guess it once for the whole archive (backlog BRW-6).
+    let zip = (format == Format::Zip).then(|| crate::browse::zip_name_encoding(&file));
+    // SAFETY: A null pointer or a NUL-terminated string from libarchive.
+    let named = |utf8: *const c_char, raw: *const c_char| unsafe {
+        match zip {
+            Some(encoding) => (!raw.is_null()).then(|| {
+                PathBuf::from(crate::browse::zip_name(
+                    CStr::from_ptr(raw).to_bytes(),
+                    encoding,
+                ))
+            }),
+            None => path(utf8).or_else(|| path(raw)),
+        }
+    };
     // SAFETY: The handle is checked for null, then uniquely owned by the wrapper.
     let mut reader =
         Reader(NonNull::new(unsafe { archive_read_new() }).context("allocating archive reader")?);
@@ -651,9 +666,11 @@ pub fn visit(
                 break;
             } // ARCHIVE_EOF
             read_status(a, result)?;
-            let name = path(archive_entry_pathname_utf8(raw))
-                .or_else(|| path(archive_entry_pathname(raw)))
-                .ok_or_else(|| Error::corrupt("missing archive member name"))?;
+            let name = named(
+                archive_entry_pathname_utf8(raw),
+                archive_entry_pathname(raw),
+            )
+            .ok_or_else(|| Error::corrupt("missing archive member name"))?;
             if name.as_os_str().is_empty() {
                 return Err(Error::corrupt("empty archive member name"));
             }
@@ -669,17 +686,17 @@ pub fn visit(
                 )
                 .at_member(&name));
             }
-            let kind = if let Some(target) =
-                path(archive_entry_hardlink_utf8(raw)).or_else(|| path(archive_entry_hardlink(raw)))
-            {
+            let kind = if let Some(target) = named(
+                archive_entry_hardlink_utf8(raw),
+                archive_entry_hardlink(raw),
+            ) {
                 Kind::Hardlink(target)
             } else {
                 match archive_entry_filetype(raw) {
                     libc::S_IFREG => Kind::File,
                     libc::S_IFDIR => Kind::Directory,
                     libc::S_IFLNK => Kind::Symlink(
-                        path(archive_entry_symlink_utf8(raw))
-                            .or_else(|| path(archive_entry_symlink(raw)))
+                        named(archive_entry_symlink_utf8(raw), archive_entry_symlink(raw))
                             .ok_or_else(|| Error::corrupt("missing symlink target"))?,
                     ),
                     _ => Kind::Unsupported,

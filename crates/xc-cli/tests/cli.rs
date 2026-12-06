@@ -15159,3 +15159,139 @@ fn info_describes_every_format() {
     let missing = cmd(root, XC, &["info", "missing.zip"], None);
     assert!(!missing.status.success());
 }
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A ZIP of stored files with exactly these name bytes and flags.
+fn raw_zip(members: &[(&[u8], u16, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, flags, data) in members {
+        let offset = out.len() as u32;
+        let fields = |out: &mut Vec<u8>| {
+            out.extend(20u16.to_le_bytes());
+            out.extend(flags.to_le_bytes());
+            out.extend([0; 6]); // stored, time, date
+            out.extend(crc32(data).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+        };
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        fields(&mut out);
+        out.extend(name);
+        out.extend(data);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend(20u16.to_le_bytes()); // made by MS-DOS
+        fields(&mut central);
+        central.extend([0; 6]); // comment length, disk, internal attributes
+        central.extend(0u32.to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(name);
+    }
+    let directory = out.len() as u32;
+    out.extend(&central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0; 4]);
+    out.extend((members.len() as u16).to_le_bytes());
+    out.extend((members.len() as u16).to_le_bytes());
+    out.extend((central.len() as u32).to_le_bytes());
+    out.extend(directory.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn legacy_zip_names_list_and_extract_correctly_in_the_c_locale() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    type Names<'a> = [(&'a [u8], &'a str); 2];
+    let fixtures: [(&str, Names); 5] = [
+        (
+            "cp437",
+            [
+                (b"Caf\x82 Men\x81.txt", "Café Menü.txt"),
+                (b"Gr\x94\xe1e/\x9abersicht.pdf", "Größe/Übersicht.pdf"),
+            ],
+        ),
+        (
+            "cp866",
+            [
+                (
+                    b"\x8e\xe2\xe7\xf1\xe2 \xa7\xa0 \xa3\xae\xa4.txt",
+                    "Отчёт за год.txt",
+                ),
+                (
+                    b"\x84\xae\xaa\xe3\xac\xa5\xad\xe2\xeb/\xaf\xab\xa0\xad.xlsx",
+                    "Документы/план.xlsx",
+                ),
+            ],
+        ),
+        (
+            "shift_jis",
+            [
+                (
+                    b"\x93\xfa\x96{\x8c\xea\x82\xcc\x83t\x83@\x83C\x83\x8b.txt",
+                    "日本語のファイル.txt",
+                ),
+                (b"\x8e\xca\x90^/\x97\xb7\x8ds.jpg", "写真/旅行.jpg"),
+            ],
+        ),
+        (
+            "gbk",
+            [
+                (
+                    b"\xd6\xd0\xce\xc4\xce\xc4\xbc\xfe\xc3\xfb.txt",
+                    "中文文件名.txt",
+                ),
+                (b"\xd5\xd5\xc6\xac/\xc2\xc3\xd0\xd0.jpg", "照片/旅行.jpg"),
+            ],
+        ),
+        (
+            "utf8-flagged",
+            [
+                ("naïve café.txt".as_bytes(), "naïve café.txt"),
+                ("日本/写真.jpg".as_bytes(), "日本/写真.jpg"),
+            ],
+        ),
+    ];
+    for (label, names) in fixtures {
+        let flags = if label == "utf8-flagged" { 0x800 } else { 0 };
+        let archive = format!("{label}.zip");
+        let members: Vec<_> = names
+            .iter()
+            .map(|&(raw, _)| (raw, flags, label.as_bytes()))
+            .collect();
+        fs::write(root.join(&archive), raw_zip(&members)).unwrap();
+
+        let listed = ok(root, XC, &["list", &archive], None).stdout;
+        let listed = String::from_utf8(listed).unwrap_or_else(|error| panic!("{label}: {error}"));
+        for (_, name) in names {
+            assert!(listed.lines().any(|line| line == name), "{label}: {listed}");
+        }
+
+        let into = format!("out-{label}");
+        ok(root, XC, &["extract", &archive, "-C", &into], None);
+        for (_, name) in names {
+            let path = root.join(&into).join(name);
+            assert_eq!(
+                fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+                label.as_bytes()
+            );
+        }
+    }
+}

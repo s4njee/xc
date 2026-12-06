@@ -29,6 +29,7 @@ tar = "0.4.46"
 tempfile = "3"
 xz2 = "0.1"
 lzma-sys = "0.1"
+encoding_rs = "0.8"
 xattr = "1.7"
 zstd = "0.13"
 

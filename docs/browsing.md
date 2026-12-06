@@ -57,6 +57,42 @@ ZIP names have extra handling:
   while its CRC still matches the stored name.
 - A comment that has a Unicode comment field uses that field too.
 
+### Name encodings
+
+A ZIP entry without the UTF-8 flag stores its name in the code page of the
+system that made it, and nothing in the archive says which. Tar names are
+bytes too. xc decodes them like this:
+
+1. A name with the UTF-8 flag or a Unicode path field, and every 7z and
+   RAR name, is UTF-8.
+2. A name the caller chose an encoding for is decoded with it.
+3. A name that is valid UTF-8 is UTF-8. Many tools write UTF-8 without
+   setting the flag. Legacy bytes are rarely valid UTF-8.
+4. Any other name is decoded with the encoding xc guessed for the archive.
+
+`index.name_encoding()` gives the encoding in use and a confidence from 0
+to 1. Confidence is 1 when every name is valid UTF-8 or the caller chose
+the encoding. The guess picks one of these: `cp437` (DOS and Windows,
+Western), `cp866` (Cyrillic DOS), `shift_jis` or `gbk`. To make it, xc
+scores up to 4,000 names that are not valid UTF-8, in each encoding. Names
+that fail to decode count against an encoding. So do characters rarely
+seen in file names, such as box drawing, Greek, half-width katakana and
+rare Han characters, and words that mix Latin and Cyrillic, such as
+`cafв`.
+
+`index.set_name_encoding(Some(encoding))` decodes the names again in
+another encoding: names, link targets, comments and the tree. It works from
+the bytes the index keeps, without reading the archive. `None` goes back to
+the guess. `raw_name` always keeps the exact bytes.
+
+`xc list` and `xc extract` decode ZIP names the same way. They make the
+guess from the central directory before libarchive reads the archive. A
+test in `crates/xc-cli/tests/cli.rs` lists and extracts CP437, CP866,
+Shift-JIS, GBK and UTF-8-flagged ZIPs under `LC_ALL=C`. libarchive still
+converts names through a UTF-8 locale. It selects one for its own thread
+only, so the process locale does not matter. A system with no UTF-8 locale
+installed at all fails with `HelperMissing`.
+
 Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
 
 `EntryInfo` serializes to JSON like every other engine type:

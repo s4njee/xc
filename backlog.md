@@ -799,6 +799,24 @@ per archive. Keep the raw name bytes for exact round trips.
 ZIPs list and extract with correct names under a `C` locale, and an override
 re-renders names without reopening the file.
 
+**Progress (2026-12-06).** `browse::Encoding` covers UTF-8, CP437 (its own
+table), CP866, Shift-JIS and GBK (the last three through `encoding_rs`).
+xc guesses the encoding from the names that are not valid UTF-8, by how
+plausible each decoding looks. Signals are decode errors, rare characters,
+JIS and GB 2312 levels from the bytes, and Latin mixed with Cyrillic in one
+word. It reports a confidence. Every sample, and every single name, is
+guessed right in unit tests.
+`set_name_encoding` re-renders names, link targets, comments and the tree
+from the stored bytes. A test deletes the archive before overriding. The
+job path (`xc list`, `xc extract`) guesses from the central directory and
+decodes ZIP names that libarchive passes on as bytes. CP437, CP866,
+Shift-JIS, GBK and UTF-8-flagged fixtures list and extract correctly under
+`LC_ALL=C`. Instead of libarchive's `hdrcharset`, which needs iconv
+converters, xc decodes in Rust. libarchive still runs with a UTF-8 locale
+on its own thread, so one must be installed. Remaining: job requests have
+no encoding override yet, so extraction always uses the guess. Tar names
+are guessed in the index but not in jobs.
+
 ### BRW-7 — Cheap archive detection · P1 · S
 
 **Why:** a file manager badges archives, adds "Extract here" to context menus,

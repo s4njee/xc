@@ -16,6 +16,7 @@
 //! cancellation, like any job.
 
 mod cache;
+mod encoding;
 mod read;
 mod scan;
 mod sevenzip;
@@ -26,6 +27,7 @@ mod tree;
 mod zip;
 
 pub use cache::IndexCache;
+pub use encoding::{Encoding, NameEncoding};
 pub use read::MemberReader;
 pub(crate) use source::Source;
 pub use temp::{TempArea, TempMember};
@@ -91,6 +93,46 @@ pub struct ArchiveInfo {
     pub ratio: Option<f64>,
     /// The program or system that made the archive, where it says.
     pub creator: Option<String>,
+}
+
+/// The encoding of a ZIP file's names that are not marked UTF-8, guessed
+/// from its central directory, for jobs that list or extract it through
+/// libarchive. Leaves the file at its start. None when the directory
+/// cannot be read.
+#[cfg(feature = "libarchive")]
+pub(crate) fn zip_name_encoding(file: &File) -> Option<Encoding> {
+    use std::io::Seek;
+    let len = file.metadata().ok()?.len();
+    let mut input = file;
+    let mut builder = store::Builder::default();
+    let scanned = zip::scan(&mut input, len, &mut builder, |_| {});
+    input.rewind().ok()?;
+    scanned.ok()?;
+    Some(guess_encoding(&builder.finish()).encoding)
+}
+
+/// A ZIP name or link target from libarchive, which passes on the bytes of
+/// names that are not marked UTF-8: valid UTF-8 stays, anything else is
+/// decoded with `encoding`, or with a guess from the name alone.
+#[cfg(feature = "libarchive")]
+pub(crate) fn zip_name(bytes: &[u8], encoding: Option<Encoding>) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding
+            .unwrap_or_else(|| encoding::guess(std::iter::once(bytes)).encoding)
+            .decode(bytes),
+    }
+}
+
+/// Guess the encoding of the names in `store` that are not marked UTF-8.
+fn guess_encoding(store: &Store) -> NameEncoding {
+    encoding::guess(
+        store
+            .records
+            .iter()
+            .filter(|record| !record.has(flag::UTF8))
+            .map(|record| store.name(record)),
+    )
 }
 
 /// What reading one member costs, from [`ArchiveIndex::access`].
@@ -363,6 +405,10 @@ pub struct ArchiveIndex {
     /// For 7z and RAR, the bytes of file contents before each entry, built
     /// on first use.
     before: OnceLock<Vec<u64>>,
+    /// The guessed encoding of names that are not marked UTF-8.
+    guessed: NameEncoding,
+    /// The caller's choice, which wins over the guess.
+    chosen: Option<Encoding>,
 }
 
 impl ArchiveIndex {
@@ -416,6 +462,7 @@ impl ArchiveIndex {
         };
         progress.external_input(identity.len);
         progress.finish();
+        let guessed = guess_encoding(&store);
         Ok(Self {
             path: path.to_owned(),
             format,
@@ -425,6 +472,8 @@ impl ArchiveIndex {
             cached: was_cached,
             tree: OnceLock::new(),
             before: OnceLock::new(),
+            guessed,
+            chosen: None,
         })
     }
 
@@ -721,9 +770,45 @@ impl ArchiveIndex {
         }
     }
 
+    /// The encoding of the archive's names: xc's guess, or the caller's
+    /// choice.
+    pub fn name_encoding(&self) -> NameEncoding {
+        match self.chosen {
+            Some(encoding) => NameEncoding {
+                encoding,
+                confidence: 1.0,
+                overridden: true,
+            },
+            None => self.guessed,
+        }
+    }
+
+    /// Decode names that are not marked UTF-8 with `encoding`, or with
+    /// xc's guess again when None. Names, link targets and comments are
+    /// decoded again from the bytes the index keeps; the archive is not
+    /// read. A tree from [`tree`](Self::tree) is rebuilt on next use.
+    pub fn set_name_encoding(&mut self, encoding: Option<Encoding>) {
+        if self.chosen != encoding {
+            self.chosen = encoding;
+            self.tree = OnceLock::new();
+        }
+    }
+
+    /// Bytes from the archive as text. A ZIP entry with the UTF-8 flag, and
+    /// any 7z or RAR name, is UTF-8. Otherwise the caller's encoding
+    /// applies, or else UTF-8 when the bytes are valid UTF-8, or else the
+    /// guess.
     fn text(&self, bytes: &[u8], record: Option<&Record>) -> String {
-        let _ = record;
-        String::from_utf8_lossy(bytes).into_owned()
+        if record.is_some_and(|record| record.has(flag::UTF8)) {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        if let Some(chosen) = self.chosen {
+            return chosen.decode(bytes);
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) => self.guessed.encoding.decode(bytes),
+        }
     }
 
     fn entry_info(&self, id: EntryId, record: &Record) -> EntryInfo {
@@ -945,6 +1030,7 @@ mod tests {
             let recording = Recording::new(std::fs::read(&out).unwrap());
             let source: Arc<dyn Source> = recording.clone();
             let (format, store, facts) = scan::build(&source, &Progress::default()).unwrap();
+            let guessed = guess_encoding(&store);
             let index = ArchiveIndex {
                 path: out.clone(),
                 format,
@@ -954,6 +1040,8 @@ mod tests {
                 cached: false,
                 tree: OnceLock::new(),
                 before: OnceLock::new(),
+                guessed,
+                chosen: None,
             };
             let id = index
                 .entries()

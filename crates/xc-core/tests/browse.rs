@@ -1,7 +1,7 @@
 //! Browsing archives (backlog E2): the metadata each format stores
-//! (BRW-1), reading members, the cache and opening as a job (BRW-2), and
-//! the directory tree (BRW-3), and previews, seeking and temporary copies
-//! (BRW-4).
+//! (BRW-1); reading members, the cache and opening as a job (BRW-2); the
+//! directory tree (BRW-3); previews, seeking and temporary copies (BRW-4);
+//! archive information (BRW-5); and name encodings (BRW-6).
 
 #[path = "support/zip.rs"]
 mod zip;
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use xc_core::ErrorKind;
 use xc_core::archive::Format;
 use xc_core::browse::{
-    Access, ArchiveIndex, EntryId, EntryInfo, EntryKind, IndexCache, ListOptions, Method, NodeId,
-    OpenOptions, SortBy, TempArea, UnsafeName,
+    Access, ArchiveIndex, Encoding, EntryId, EntryInfo, EntryKind, IndexCache, ListOptions, Method,
+    NodeId, OpenOptions, SortBy, TempArea, UnsafeName,
 };
 use xc_core::cancel::{self, CancelToken};
 use xc_core::codec::Filter;
@@ -1301,4 +1301,133 @@ fn archive_info_for_every_format() {
     let json = serde_json::to_value(again.info()).unwrap();
     assert_eq!(json["solid"], true);
     assert_eq!(json["format_name"], "7z");
+}
+
+/// Two names: their bytes in an archive, and as text.
+type Names = [(&'static [u8], &'static str); 2];
+
+/// Names as old archivers stored them, without the UTF-8 flag: two per
+/// code page, the second in a directory.
+const LEGACY_NAMES: [(&str, Names); 4] = [
+    (
+        "cp437",
+        [
+            (b"Caf\x82 Men\x81.txt", "Café Menü.txt"),
+            (b"Gr\x94\xe1e/\x9abersicht.pdf", "Größe/Übersicht.pdf"),
+        ],
+    ),
+    (
+        "cp866",
+        [
+            (
+                b"\x8e\xe2\xe7\xf1\xe2 \xa7\xa0 \xa3\xae\xa4.txt",
+                "Отчёт за год.txt",
+            ),
+            (
+                b"\x84\xae\xaa\xe3\xac\xa5\xad\xe2\xeb/\xaf\xab\xa0\xad.xlsx",
+                "Документы/план.xlsx",
+            ),
+        ],
+    ),
+    (
+        "shift_jis",
+        [
+            (
+                b"\x93\xfa\x96{\x8c\xea\x82\xcc\x83t\x83@\x83C\x83\x8b.txt",
+                "日本語のファイル.txt",
+            ),
+            (b"\x8e\xca\x90^/\x97\xb7\x8ds.jpg", "写真/旅行.jpg"),
+        ],
+    ),
+    (
+        "gbk",
+        [
+            (
+                b"\xd6\xd0\xce\xc4\xce\xc4\xbc\xfe\xc3\xfb.txt",
+                "中文文件名.txt",
+            ),
+            (b"\xd5\xd5\xc6\xac/\xc2\xc3\xd0\xd0.jpg", "照片/旅行.jpg"),
+        ],
+    ),
+];
+
+fn legacy_zip(names: &[(&[u8], &str)]) -> Vec<u8> {
+    let members: Vec<_> = names
+        .iter()
+        .map(|(raw, _)| {
+            let mut member = zip::Member::file("x", b"data");
+            member.name = raw.to_vec();
+            member.made_by = 20; // MS-DOS
+            member
+        })
+        .collect();
+    zip::build(&members, b"", b"")
+}
+
+#[test]
+fn legacy_names_are_guessed_and_can_be_overridden() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, names) in LEGACY_NAMES {
+        let path = dir.path().join(format!("{label}.zip"));
+        fs::write(&path, legacy_zip(&names)).unwrap();
+        let mut index = ArchiveIndex::open(&path).unwrap();
+        let guessed = index.name_encoding();
+        assert!(!guessed.overridden);
+        assert!(guessed.confidence > 0.5, "{label}: {guessed:?}");
+        assert_eq!(
+            serde_json::to_value(guessed.encoding).unwrap(),
+            label,
+            "{label}"
+        );
+        let decoded: Vec<_> = index.entries().map(|entry| entry.name).collect();
+        let expected: Vec<_> = names.iter().map(|(_, name)| name.to_string()).collect();
+        assert_eq!(decoded, expected);
+        // Raw bytes stay exact.
+        assert_eq!(index.entry(EntryId(0)).unwrap().raw_name, names[0].0);
+        // The tree uses the decoded names.
+        let tree = index.tree();
+        assert!(tree.lookup(names[1].1).is_some(), "{label}");
+
+        // Choosing another encoding re-renders without reading the file:
+        // even with the archive gone.
+        fs::remove_file(&path).unwrap();
+        index.set_name_encoding(Some(Encoding::Cp437));
+        let choice = index.name_encoding();
+        assert!(choice.overridden);
+        assert_eq!(choice.encoding, Encoding::Cp437);
+        let first = index.entry(EntryId(0)).unwrap().name;
+        assert_eq!(first == names[0].1, label == "cp437", "{label}: {first}");
+        assert!(index.tree().lookup(&first).is_some());
+        index.set_name_encoding(None);
+        assert_eq!(index.entry(EntryId(0)).unwrap().name, names[0].1);
+        assert_eq!(index.name_encoding(), guessed);
+    }
+
+    // A UTF-8-flagged name stays UTF-8 whatever the choice.
+    let path = dir.path().join("flagged.zip");
+    let mut flagged = zip::Member::file("naïve café.txt", b"x");
+    flagged.flags = 0x800;
+    let legacy = zip::Member {
+        name: b"Caf\x82.txt".to_vec(),
+        ..zip::Member::file("x", b"y")
+    };
+    fs::write(&path, zip::build(&[flagged, legacy], b"", b"")).unwrap();
+    let mut index = ArchiveIndex::open(&path).unwrap();
+    assert_eq!(index.name_encoding().encoding, Encoding::Cp437);
+    index.set_name_encoding(Some(Encoding::ShiftJis));
+    assert_eq!(index.entry(EntryId(0)).unwrap().name, "naïve café.txt");
+
+    // UTF-8 names without the flag, as many tools write them, are UTF-8
+    // for sure.
+    let path = dir.path().join("unflagged.zip");
+    fs::write(
+        &path,
+        zip::build(&[zip::Member::file("naïve café.txt", b"x")], b"", b""),
+    )
+    .unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    assert_eq!(index.name_encoding().encoding, Encoding::Utf8);
+    assert_eq!(index.name_encoding().confidence, 1.0);
+    assert_eq!(index.entry(EntryId(0)).unwrap().name, "naïve café.txt");
+    assert_eq!(Encoding::ALL.len(), 5);
 }

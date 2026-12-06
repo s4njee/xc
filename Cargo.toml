@@ -27,3 +27,8 @@ tempfile = "3"
 xz2 = "0.1"
 xattr = "1.7"
 zstd = "0.13"
+
+# Codecs (bzip2 and others in pure Rust) run at release speed in tests, so
+# cancellation latency and progress tests measure realistic block times.
+[profile.dev.package."*"]
+opt-level = 3

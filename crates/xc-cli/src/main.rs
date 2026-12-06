@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use xc_core::archive::{self, Format as ArchiveFormat};
+use xc_core::cancel::CancelToken;
 use xc_core::codec::Filter;
 use xc_core::entry::{Extractor, Kind, Restore, unchanged_file, write_name};
 use xc_core::tarball;
@@ -144,7 +145,10 @@ impl From<Format> for ArchiveFormat {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(error) = stdout::install_interrupt_handler().and_then(|()| run(cli)) {
+    let job = CancelToken::new();
+    let result = stdout::install_interrupt_handler(&job)
+        .and_then(|()| xc_core::cancel::scope(&job, || run(cli)));
+    if let Err(error) = result {
         if stdout::is_stdout_closed(&error) {
             // The reader of stdout went away (`xc list archive | head`).
             // Rust ignores SIGPIPE, so end the way tar and other filters

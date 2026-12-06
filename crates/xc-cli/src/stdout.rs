@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
+use std::sync::OnceLock;
 use xc_core::Sink;
+use xc_core::cancel::CancelToken;
 
 /// Marks an `io::Error` raised because the reader of standard output went
 /// away, as in `xc list archive | head`. Only writes through [`Stdout`] carry
@@ -74,16 +76,23 @@ pub fn with_sink<T>(dest: &Path, f: impl FnOnce(Sink<'_>) -> Result<T>) -> Resul
     }
 }
 
+/// The token of the one job the CLI runs. SIGINT cancels it.
+static JOB: OnceLock<CancelToken> = OnceLock::new();
+
 extern "C" fn interrupt(_signal: libc::c_int) {
     // Record delivery synchronously. An asynchronous worker can observe
     // SIGINT after the main thread has already published its output.
-    xc_core::request_interrupt();
+    if let Some(job) = JOB.get() {
+        job.cancel();
+    }
 }
 
-/// Install the process-wide SIGINT handler.
-pub fn install_interrupt_handler() -> Result<()> {
-    // SAFETY: sigaction copies a live structure. The C ABI handler only
-    // performs a lock-free atomic store and does not touch I/O or locks.
+/// Make SIGINT cancel `job`, the CLI's single job.
+pub fn install_interrupt_handler(job: &CancelToken) -> Result<()> {
+    let _ = JOB.set(job.clone());
+    // SAFETY: sigaction copies a live structure. JOB is set before the
+    // handler is installed, so the handler only loads an initialized
+    // OnceLock and performs a lock-free atomic store; no I/O or locks.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = interrupt as *const () as _;

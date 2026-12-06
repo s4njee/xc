@@ -274,6 +274,26 @@ cancelling its single job.
   cancelled extraction follows EXT-3. The result is `Cancelled`, never an
   error that reads like a failure.
 
+**Progress (2026-12-06).** `xc_core::cancel` replaces the process-wide
+`INTERRUPTED` flag. A `CancelToken` belongs to one job; `cancel::scope`
+makes it current on the thread that runs the job, and every existing
+`check_interrupt()` site (copy loops, progress readers and writers, tar,
+sparse and codec loops, libarchive entry loops and write callbacks, walks,
+the RAR helper poll) checks it. The engine starts no threads of its own, so
+no signatures changed. The CLI's SIGINT handler cancels its one job's token.
+A cancellation fails with `cancel::Cancelled`, which `cancel::is_cancelled`
+recognizes; API-1 turns that into a `Cancelled` result.
+`crates/xc-core/tests/cancel_latency.rs` cancels create at the start, every
+phase (including ZIP and 7z finalization), and the first, middle and last
+file and byte sample for tar, gz, bz2, xz, zst, ZIP and 7z, and extraction
+at timed points. Worst cases were 48 ms and 13 ms on a heavily loaded
+machine; a cancelled create always kept the previous archive and left no
+temporary file, and a concurrent job completed unaffected. The 1 GiB
+single-member xz read is an `#[ignore]`d test to run in release.
+Dependencies build at `opt-level = 3` in the dev profile so the pure-Rust
+bzip2 codec runs at release speed in tests. Remaining: a cancelled
+extraction still leaves what it wrote (EXT-3).
+
 ### API-4 — Structured progress events · P0 · M
 
 **Why:** the GUI draws its own progress, per job and in a queue, and needs

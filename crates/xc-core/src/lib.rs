@@ -3,12 +3,13 @@
 //!
 //! The engine never writes to the terminal, installs no signal handler and
 //! never exits the process. Progress goes to a [`progress::Observer`],
-//! warnings to a [`diagnostics`] handler, and interruption is requested with
-//! [`request_interrupt`]. Every public item is unstable until the API
+//! warnings to a [`diagnostics`] handler, and each job is cancelled through
+//! its own [`cancel::CancelToken`]. Every public item is unstable until the API
 //! stability policy (backlog API-10) says otherwise; see
 //! `docs/adr/0005-versioning.md`.
 
 pub mod archive;
+pub mod cancel;
 pub mod codec;
 pub mod diagnostics;
 pub mod entry;
@@ -24,26 +25,10 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-/// Ask running operations to stop at their next check. This only performs a
-/// lock-free atomic store, so a signal handler may call it.
-///
-/// The flag is process-wide and is never reset. Per-job cancellation
-/// replaces it in backlog story API-3.
-pub fn request_interrupt() {
-    INTERRUPTED.store(true, Ordering::Relaxed);
-}
-
+/// Fail with [`cancel::Cancelled`] if the job running on this thread was
+/// cancelled. See [`cancel`].
 pub fn check_interrupt() -> io::Result<()> {
-    if INTERRUPTED.load(Ordering::Relaxed) {
-        // std::io::copy retries Interrupted errors.
-        Err(io::Error::other("interrupted"))
-    } else {
-        Ok(())
-    }
+    cancel::check()
 }
 
 pub fn parent_of(path: &Path) -> &Path {

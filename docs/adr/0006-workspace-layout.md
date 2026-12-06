@@ -28,8 +28,8 @@ test's own package. The `xct` binary is a thin wrapper around `xct::main`.
 - Progress goes to a caller-supplied `progress::Observer`.
 - Warnings go to a handler installed with `diagnostics::set_handler`, as typed
   `diagnostics::Warning` values that the frontend formats.
-- Interruption is requested with `request_interrupt`; installing a signal
-  handler is the frontend's job.
+- Each job is cancelled through its own `cancel::CancelToken` (API-3);
+  mapping a signal to a cancellation is the frontend's job.
 - Archive output to a stream is a caller-supplied writer, never the process's
   standard output.
 
@@ -38,8 +38,9 @@ A test in `xc-core` fails the build if its source mentions `println!`,
 
 ## Consequences
 
-- The warning handler and the interrupt flag are still process-wide. API-2
-  and API-3 replace them with per-job state.
+- The warning handler is still process-wide. API-4 replaces it with
+  per-job events. (The process-wide interrupt flag became per-job tokens
+  in API-3.)
 - Engine items that `xct` uses are public. ADR 0005 keeps them unstable until
   API-10 says otherwise.
 

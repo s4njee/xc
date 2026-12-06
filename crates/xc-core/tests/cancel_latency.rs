@@ -2,10 +2,9 @@
 //! a cancellation rather than a failure, and publishes no partial archive.
 
 use anyhow::Result;
-use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -92,21 +91,26 @@ enum Point {
 
 /// Records each callback as a `Point` and cancels the job at one of them.
 struct Trigger {
-    seen: RefCell<Vec<Point>>,
-    files: Cell<usize>,
-    reads: Cell<usize>,
+    seen: Mutex<Vec<Point>>,
+    files: AtomicUsize,
+    reads: AtomicUsize,
     at: Option<Point>,
     token: CancelToken,
-    cancelled_at: Cell<Option<Instant>>,
+    cancelled_at: Mutex<Option<Instant>>,
 }
 
 impl Trigger {
     fn hit(&self, point: Point) {
-        if self.at.as_ref() == Some(&point) && self.cancelled_at.get().is_none() {
+        let mut cancelled_at = self.cancelled_at.lock().unwrap();
+        if self.at.as_ref() == Some(&point) && cancelled_at.is_none() {
             self.token.cancel();
-            self.cancelled_at.set(Some(Instant::now()));
+            *cancelled_at = Some(Instant::now());
         }
-        self.seen.borrow_mut().push(point);
+        self.seen.lock().unwrap().push(point);
+    }
+
+    fn cancelled_at(&self) -> Option<Instant> {
+        *self.cancelled_at.lock().unwrap()
     }
 }
 
@@ -115,17 +119,17 @@ impl Observer for Trigger {
         self.hit(Point::Start);
     }
     fn file(&self, _path: &Path, _size: Option<u64>) {
-        self.files.set(self.files.get() + 1);
-        self.hit(Point::File(self.files.get()));
+        let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
+        self.hit(Point::File(files));
     }
     fn file_done(&self) {
-        self.hit(Point::FileDone(self.files.get()));
+        self.hit(Point::FileDone(self.files.load(Ordering::Relaxed)));
     }
     fn input(&self, _bytes: u64) {
-        self.reads.set(self.reads.get() + 1);
+        let reads = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
         // Sample long reads rather than recording every buffer.
-        if self.reads.get() % 64 == 0 {
-            self.hit(Point::Bytes(self.reads.get()));
+        if reads % 64 == 0 {
+            self.hit(Point::Bytes(reads));
         }
     }
     fn external_input(&self, _bytes: u64) {}
@@ -146,15 +150,15 @@ fn create(
     roots: &[(PathBuf, PathBuf)],
     destination: &Path,
     at: Option<Point>,
-) -> (Result<()>, Rc<Trigger>) {
+) -> (Result<()>, Arc<Trigger>) {
     let token = CancelToken::new();
-    let trigger = Rc::new(Trigger {
-        seen: RefCell::default(),
-        files: Cell::new(0),
-        reads: Cell::new(0),
+    let trigger = Arc::new(Trigger {
+        seen: Mutex::default(),
+        files: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
         at,
         token: token.clone(),
-        cancelled_at: Cell::new(None),
+        cancelled_at: Mutex::new(None),
     });
     let progress = Progress::new(trigger.clone());
     let result = cancel::scope(&token, || {
@@ -206,13 +210,13 @@ fn create_stops_within_budget_in_every_phase_and_keeps_the_old_archive() {
         result.unwrap();
         fs::remove_file(&destination).unwrap();
 
-        let points = representative(&uncancelled.seen.borrow());
+        let points = representative(&uncancelled.seen.lock().unwrap());
         assert!(points.len() >= 6, "{format:?}: {points:?}");
         for point in points {
             fs::write(&destination, b"previous archive").unwrap();
             let (result, trigger) = create(format, &roots, &destination, Some(point.clone()));
             let returned = Instant::now();
-            let cancelled_at = trigger.cancelled_at.get().expect("trigger point reached");
+            let cancelled_at = trigger.cancelled_at().expect("trigger point reached");
             let latency = returned - cancelled_at;
             worst = worst.max(latency);
             let error = result.expect_err("a cancelled create must fail");

@@ -100,6 +100,11 @@ unsafe extern "C" {
     fn archive_entry_set_mtime(e: *mut ArchiveEntry, seconds: time_t, nanoseconds: c_long);
 }
 
+// Thread safety: libarchive handles are not thread-safe, so each job owns
+// its own `struct archive` and never shares it. The raw pointers inside
+// these wrappers make them neither `Send` nor `Sync`, so the compiler keeps
+// a handle on the thread that created it. Character conversion uses a
+// per-thread locale (`Utf8Locale`), never the process locale.
 struct Reader(NonNull<Archive>);
 struct Writer(NonNull<Archive>);
 struct OwnedEntry(NonNull<ArchiveEntry>);

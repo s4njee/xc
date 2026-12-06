@@ -255,6 +255,23 @@ libarchive for thread-safety: one `struct archive` per thread, never shared.
 - A stress test runs 32 mixed jobs concurrently in one process and checks
   every output byte for byte.
 
+**Progress (2026-12-06).** The engine has no process-wide state left. The
+diagnostics handler is per thread, like the cancel token: `diagnostics::scope`
+installs it for one job, and `xct` runs inside one. `progress::Observer` is
+`Send + Sync` and `Progress` holds an `Arc`; the CLI's renderer keeps its
+state in a `Mutex`. The tar volume tracker uses `Arc` instead of `Rc`; its
+remaining `Cell`/`RefCell` state is owned by one job, so it is `Send`.
+libarchive handles stay `!Send` (raw pointers), so each job's
+`struct archive` cannot leave its thread, and conversion uses a per-thread
+locale. A `const` block in `xc-core/src/lib.rs` fails the build if
+`CancelToken`, `Progress`, `Warning`, `Format`, `Capabilities`, `Entry` or
+`Filter` loses `Send + Sync`; the job, event, result and error types join
+it as API-1, API-4 and API-5 add them.
+`crates/xc-core/tests/concurrent_jobs.rs` starts 32 jobs at once across tar,
+gz, bz2, xz, zst, ZIP and 7z; each creates, lists and extracts its own tree,
+checks the restored bytes, and checks that its progress observer counted
+exactly its own input. It passed ten runs in a row.
+
 ### API-3 — Per-job cancellation · P0 · M
 
 **Why:** a Cancel button must stop exactly one job, quickly, and leave the disk

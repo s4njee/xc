@@ -25,6 +25,19 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+// A GUI moves these between threads and shares them with its UI thread, so
+// losing `Send` or `Sync` must fail the build (backlog API-2).
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<cancel::CancelToken>();
+    send_sync::<progress::Progress>();
+    send_sync::<diagnostics::Warning>();
+    send_sync::<archive::Format>();
+    send_sync::<archive::Capabilities>();
+    send_sync::<entry::Entry>();
+    send_sync::<codec::Filter>();
+};
+
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was
 /// cancelled. See [`cancel`].
 pub fn check_interrupt() -> io::Result<()> {

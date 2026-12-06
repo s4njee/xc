@@ -1,14 +1,14 @@
 //! Warnings the engine reports without failing the operation.
 //!
-//! The engine never prints. A frontend installs a handler with
-//! [`set_handler`] and formats each [`Warning`] its own way; without a
-//! handler, warnings are dropped.
-//!
-//! The handler is process-wide. Per-job diagnostics replace it in backlog
-//! stories API-2 and API-5.
+//! The engine never prints. A caller runs a job inside [`scope`] with a
+//! handler that receives each [`Warning`] and reports it its own way.
+//! Without a handler, warnings are dropped. Like cancellation, the handler
+//! belongs to the thread that runs the job, so concurrent jobs never see
+//! each other's warnings.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::rc::Rc;
 
 /// A condition worth reporting that does not stop the operation.
 #[derive(Debug)]
@@ -34,19 +34,70 @@ pub enum Warning {
     },
 }
 
-type Handler = Box<dyn Fn(&Warning) + Send + Sync>;
+type Handler = Rc<dyn Fn(&Warning)>;
 
-static HANDLER: OnceLock<Handler> = OnceLock::new();
-
-/// Install the process-wide warning handler. Only the first call has an
-/// effect; it returns `false` if a handler was already installed.
-pub fn set_handler(handler: impl Fn(&Warning) + Send + Sync + 'static) -> bool {
-    HANDLER.set(Box::new(handler)).is_ok()
+thread_local! {
+    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
 }
 
-/// Report `warning` to the installed handler, if any.
+/// Run `f` with `handler` receiving the engine's warnings on this thread.
+/// Scopes nest; the previous handler is restored when `f` returns or
+/// unwinds. Work on other threads, and work outside any scope, is not
+/// affected.
+pub fn scope<T>(handler: impl Fn(&Warning) + 'static, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Handler>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            HANDLER.with(|current| *current.borrow_mut() = previous);
+        }
+    }
+    let handler: Handler = Rc::new(handler);
+    let previous = HANDLER.with(|current| current.borrow_mut().replace(handler));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Report `warning` to this thread's handler, if any.
 pub fn warn(warning: Warning) {
-    if let Some(handler) = HANDLER.get() {
+    // Release the borrow before calling, so a handler may itself do engine work.
+    if let Some(handler) = HANDLER.with(|current| current.borrow().clone()) {
         handler(&warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    #[test]
+    fn warnings_reach_only_the_innermost_scope_on_this_thread() {
+        let outer = Rc::new(Cell::new(0));
+        let inner = Rc::new(Cell::new(0));
+        let warning = || Warning::OtherFilesystem {
+            path: PathBuf::from("mnt"),
+        };
+        warn(warning());
+        scope(
+            {
+                let outer = outer.clone();
+                move |_: &Warning| outer.set(outer.get() + 1)
+            },
+            || {
+                scope(
+                    {
+                        let inner = inner.clone();
+                        move |_: &Warning| inner.set(inner.get() + 1)
+                    },
+                    || warn(warning()),
+                );
+                warn(warning());
+                std::thread::spawn(move || warn(warning())).join().unwrap();
+            },
+        );
+        warn(warning());
+        assert_eq!((outer.get(), inner.get()), (1, 1));
     }
 }

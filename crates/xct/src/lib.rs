@@ -1715,7 +1715,10 @@ fn report_engine_warning(warning: &xc_core::diagnostics::Warning) {
 }
 
 pub fn run(args: Vec<OsString>) -> Result<i32> {
-    xc_core::diagnostics::set_handler(report_engine_warning);
+    xc_core::diagnostics::scope(report_engine_warning, || run_with(args))
+}
+
+fn run_with(args: Vec<OsString>) -> Result<i32> {
     let defaults = std::env::var_os("TAR_OPTIONS");
     let mut options = Options::parse(args, defaults.as_deref())?;
     if let Some(show) = options.show {

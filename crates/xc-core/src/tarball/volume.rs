@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use tar::{EntryType, Header};
 
 pub const BLOCK: u64 = 512;
@@ -15,8 +15,8 @@ pub const BLOCK: u64 = 512;
 // records are inserted/removed by the volume transport and do not count.
 #[derive(Default)]
 pub struct Tracking {
-    body: RefCell<Option<Rc<Body>>>,
-    last_body: RefCell<Option<Rc<Body>>>,
+    body: RefCell<Option<Arc<Body>>>,
+    last_body: RefCell<Option<Arc<Body>>>,
     upcoming: RefCell<Option<(Continuation, Style)>>,
     pending_globals: RefCell<Option<Pax>>,
     current_label: RefCell<Option<Label>>,
@@ -49,7 +49,7 @@ pub struct SparseRange {
 
 // A write can be buffered until several later members have reached the writer.
 // Retain the state that described the bytes when they were generated.
-pub struct WriteState(Option<Rc<Body>>);
+pub struct WriteState(Option<Arc<Body>>);
 
 impl WriteState {
     pub fn is_sparse(&self) -> bool {
@@ -169,7 +169,7 @@ impl Tracking {
                 name.display()
             );
         }
-        *self.body.borrow_mut() = Some(Rc::new(Body {
+        *self.body.borrow_mut() = Some(Arc::new(Body {
             name: name.to_owned(),
             header_from: None,
             start: Some(start),
@@ -181,7 +181,7 @@ impl Tracking {
     }
 
     pub(super) fn start_pax_header(&self, name: &Path, len: u64) {
-        self.body.replace(Some(Rc::new(Body {
+        self.body.replace(Some(Arc::new(Body {
             name: name.to_owned(),
             header_from: None,
             start: None,
@@ -192,7 +192,7 @@ impl Tracking {
     }
 
     pub fn write_body(&self, name: &Path, header_from: u64, start: u64, len: u64) {
-        self.body.replace(Some(Rc::new(Body {
+        self.body.replace(Some(Arc::new(Body {
             name: name.to_owned(),
             header_from: Some(header_from),
             start: Some(start),
@@ -203,7 +203,7 @@ impl Tracking {
     }
 
     pub fn write_sparse_body(&self, name: &Path, sparse: SparseRange) {
-        self.body.replace(Some(Rc::new(Body {
+        self.body.replace(Some(Arc::new(Body {
             name: name.to_owned(),
             header_from: None,
             start: Some(sparse.data_start),

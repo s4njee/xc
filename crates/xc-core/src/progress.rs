@@ -4,11 +4,12 @@
 
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Receives progress reports from an operation. Every method is called on the
-/// thread that runs the operation.
-pub trait Observer {
+/// thread that runs the operation, but an observer may be shared with other
+/// threads, such as a UI thread that reads its counters.
+pub trait Observer: Send + Sync {
     /// Work is starting. `total` is the expected number of input bytes, when known.
     fn start(&self, total: Option<u64>);
     /// A new member or file is being read. `size` is its expected length, when known.
@@ -31,11 +32,11 @@ pub trait Observer {
 
 /// A cheap, clonable handle to an optional [`Observer`].
 #[derive(Clone, Default)]
-pub struct Progress(Option<Rc<dyn Observer>>);
+pub struct Progress(Option<Arc<dyn Observer>>);
 
 impl Progress {
     /// Report to `observer`.
-    pub fn new(observer: Rc<dyn Observer>) -> Self {
+    pub fn new(observer: Arc<dyn Observer>) -> Self {
         Self(Some(observer))
     }
 

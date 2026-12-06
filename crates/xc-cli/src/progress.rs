@@ -3,10 +3,9 @@
 
 use console::{Term, measure_text_width, style, truncate_str};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::cell::RefCell;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use xc_core::progress::{Observer, Progress};
 
@@ -25,7 +24,7 @@ pub enum Mode {
 }
 
 /// Renders progress on standard error. Dropping the last handle clears the bars.
-struct Terminal(RefCell<State>);
+struct Terminal(Mutex<State>);
 
 struct Bars {
     terminal: Term,
@@ -229,12 +228,16 @@ pub fn terminal(mode: Mode) -> Progress {
         external: false,
     };
     state.draw(true);
-    Progress::new(Rc::new(Terminal(RefCell::new(state))))
+    Progress::new(Arc::new(Terminal(Mutex::new(state))))
 }
 
 impl Terminal {
     fn with(&self, f: impl FnOnce(&mut State)) {
-        f(&mut self.0.borrow_mut());
+        // A panic while drawing must not silence later progress.
+        f(&mut self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()));
     }
 }
 

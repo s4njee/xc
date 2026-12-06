@@ -10,6 +10,8 @@
 //! a ZIP member or an uncompressed tar member without reading the members
 //! before it. An [`IndexCache`] keeps indexes on disk, so that opening an
 //! unchanged archive again reads nothing but the cache.
+//! [`ArchiveIndex::tree`] shows the entries as directories, with paths
+//! normalized, implicit directories filled in and unsafe names flagged.
 //! [`Engine::open`] builds an index on its own thread, with events and
 //! cancellation, like any job.
 
@@ -18,11 +20,13 @@ mod read;
 mod scan;
 mod source;
 mod store;
+mod tree;
 mod zip;
 
 pub use cache::IndexCache;
 pub use read::MemberReader;
 pub(crate) use source::Source;
+pub use tree::{ListOptions, NodeId, NodeInfo, Page, SortBy, TreeView, UnsafeName};
 
 use crate::Error;
 use crate::archive::Format;
@@ -35,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use source::{FileSource, Identity};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use store::{Record, Store, Time, flag, kind};
 
@@ -266,6 +270,8 @@ pub struct ArchiveIndex {
     #[allow(dead_code)] // for archive information (BRW-5)
     facts: Facts,
     cached: bool,
+    /// Built on first use.
+    tree: OnceLock<tree::Tree>,
 }
 
 impl ArchiveIndex {
@@ -326,6 +332,7 @@ impl ArchiveIndex {
             store,
             facts,
             cached: was_cached,
+            tree: OnceLock::new(),
         })
     }
 
@@ -370,9 +377,30 @@ impl ArchiveIndex {
             .map(|(at, record)| self.info(EntryId(at as u32), record))
     }
 
-    /// The heap memory the index holds, in bytes.
+    /// The heap memory the index holds, in bytes, its tree included once
+    /// built.
     pub fn memory_bytes(&self) -> usize {
-        self.store.memory()
+        self.store.memory() + self.tree.get().map_or(0, tree::Tree::memory)
+    }
+
+    /// The archive as a directory tree: implicit directories filled in,
+    /// paths normalized, repeated names kept as versions and unsafe names
+    /// flagged. The first call builds it, walking every entry once; after
+    /// that, listing a directory costs time in that directory's size.
+    pub fn tree(&self) -> TreeView<'_> {
+        let tree = self.tree.get_or_init(|| {
+            let names: Vec<String> = self
+                .store
+                .records
+                .iter()
+                .map(|record| self.text(self.store.name(record), Some(record)))
+                .collect();
+            tree::Tree::build(&self.store, &names)
+        });
+        TreeView {
+            tree,
+            store: &self.store,
+        }
     }
 
     /// Read the contents of entry `id`.

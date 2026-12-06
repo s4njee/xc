@@ -704,6 +704,23 @@ control characters) flagged rather than hidden.
   index.
 - The GUI never has to resolve paths itself.
 
+**Progress (2026-12-06).** `index.tree()` builds a `TreeView` on first use,
+walking the index once. Components are normalized: `./`, repeated and
+trailing slashes. Directories no entry names are made up and marked
+`implicit`. A path stored more than once keeps every entry as `versions`,
+and the last one is in effect. Absolute names sit below a node named `/`,
+and `..` components are nodes of their own, so neither lands on a safe
+path. They are flagged `unsafe_name`, as are control characters, and so is
+everything below them. Every node carries child and entry counts, and
+size and packed totals. `list(dir, options)` sorts by natural name, size,
+time, kind or archive order, filters by substring, and pages with an offset
+and a limit. Its cost depends only on that directory's size. `lookup(path)`
+does a binary search per component. A unit test builds a 1,000,000-entry
+tree and lists a three-entry directory in under a thousandth of the build
+time. `tests/browse.rs` checks the tree's invariants on a ZIP and a tar of
+malformed names. Remaining: the tree is rebuilt from scratch if names are
+re-decoded (BRW-6).
+
 ### BRW-4 — Read and preview a single member · P0 · M
 
 **Why:** preview, "open with", copy to clipboard and drag-out of one file all

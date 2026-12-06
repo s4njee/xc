@@ -79,6 +79,8 @@ const _: () = {
     send_sync::<questions::Answer>();
     send_sync::<browse::ArchiveIndex>();
     send_sync::<browse::EntryInfo>();
+    send_sync::<browse::TreeView<'static>>();
+    send_sync::<browse::NodeInfo>();
 };
 
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was

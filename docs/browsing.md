@@ -70,6 +70,54 @@ Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
  "sparse": false, "comment": null}
 ```
 
+## The tree
+
+`index.tree()` shows the archive as directories, the way a file pane needs
+it. The first call builds it, which reads every entry once. After that,
+listing a directory takes time in proportion to that directory's size, not
+the archive's. The tree settles the paths, so a GUI never resolves them
+itself:
+
+- `./a`, `a//b` and a trailing `/` are the same as `a` and `a/b`.
+- A directory that no entry names is made up and marked `implicit`.
+- A path stored more than once, which tar does when files are appended,
+  keeps every entry in `versions`, oldest first. The last one is `entry`,
+  the one extraction would leave on disk.
+- Unsafe names stay visible, flagged with `unsafe_name`. Everything below
+  them is flagged too:
+
+  | `unsafe_name` | Name |
+  |---|---|
+  | `absolute` | It starts with `/`. Such entries sit below a node named `/`, apart from the relative names they would otherwise land on. |
+  | `parent_directory` | It has a `..` component, which is a node of its own. |
+  | `control_character` | A component holds a control character, such as a newline. |
+
+A `NodeInfo` has these fields:
+
+- the node's name and full path
+- its kind
+- the entries at it
+- its number of children
+- the number of entries in effect at or below it
+- its size, and its packed size where every packed size is known; for a
+  directory, the totals of everything below it
+- its modification time
+
+`tree.list(directory, &options)` returns one `Page` of that directory's
+children. `ListOptions` has these settings:
+
+- Sort by name, size, modification time, kind or archive order. Name order
+  ignores case and compares numbers by value, so `file2` comes before
+  `file10`.
+- Reverse the order.
+- Put directories first. This is on by default.
+- Filter to names containing a substring, ignoring case.
+- Page with `offset` and `limit`. `total` gives the number of matches
+  before paging.
+
+`tree.lookup(path)` finds a node with one binary search per component.
+`tree.node_of(entry)` gives the node an entry is at.
+
 ## Opening
 
 `ArchiveIndex::open` runs on the calling thread. Run it inside

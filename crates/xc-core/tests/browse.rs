@@ -1,15 +1,19 @@
 //! Browsing archives (backlog E2): the metadata each format stores
-//! (BRW-1), and reading members, the cache and opening as a job (BRW-2).
+//! (BRW-1), reading members, the cache and opening as a job (BRW-2), and
+//! the directory tree (BRW-3).
 
 #[path = "support/zip.rs"]
 mod zip;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use xc_core::ErrorKind;
 use xc_core::archive::Format;
-use xc_core::browse::{ArchiveIndex, EntryInfo, EntryKind, IndexCache, Method, OpenOptions};
+use xc_core::browse::{
+    ArchiveIndex, EntryId, EntryInfo, EntryKind, IndexCache, ListOptions, Method, NodeId,
+    OpenOptions, SortBy, UnsafeName,
+};
 use xc_core::codec::Filter;
 use xc_core::job::{Create, Engine, Request};
 use xc_core::progress::{Event, Phase};
@@ -665,4 +669,207 @@ fn opening_as_a_job_reports_scanning_and_can_be_cancelled() {
     let error = opening.wait().unwrap_err();
     assert!(error.is_cancelled(), "{error:#}");
     assert!(cancelled.elapsed() < std::time::Duration::from_millis(250));
+}
+
+/// Names that archives really contain: spelled several ways, stored twice,
+/// without their directories, or unsafe to extract as they are.
+const MALFORMED: &[(&str, &[u8])] = &[
+    ("a/b.txt", b"old"),
+    ("./a/c.txt", b"cc"),
+    ("a//d.txt", b"ddd"),
+    ("deep/er/still/file.txt", b"four"),
+    ("/etc/passwd", b"root"),
+    ("../escape.txt", b"up"),
+    ("x/../../y.txt", b"up2"),
+    ("line\nbreak.txt", b"nl"),
+    ("./a/b.txt", b"new"),
+    ("empty/", b""),
+    ("./", b""),
+];
+
+fn malformed_zip() -> Vec<u8> {
+    let members: Vec<_> = MALFORMED
+        .iter()
+        .map(|(name, data)| {
+            let mut member = zip::Member::file(name, data);
+            if name.ends_with('/') {
+                member.external = 0o40755 << 16;
+            }
+            member
+        })
+        .collect();
+    zip::build(&members, b"", b"")
+}
+
+fn malformed_tar() -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in MALFORMED {
+        let mut header = tar::Header::new_gnu();
+        // Raw bytes: the tar crate refuses to write such names itself.
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(if name.ends_with('/') {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        header.set_cksum();
+        builder.append(&header, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+/// Every entry is in exactly one node, every node is where its path says,
+/// and every directory's totals add up.
+fn assert_consistent(index: &ArchiveIndex) {
+    let tree = index.tree();
+    let mut seen = vec![0; index.len()];
+    let mut stack = vec![tree.root()];
+    let mut nodes = 0;
+    while let Some(id) = stack.pop() {
+        nodes += 1;
+        let node = tree.node(id).unwrap();
+        assert_eq!(tree.lookup(&node.path), Some(id), "{node:?}");
+        assert_eq!(node.path, tree.path(id));
+        assert_eq!(node.entry, node.versions.last().copied());
+        assert_eq!(node.implicit, node.versions.is_empty());
+        for version in &node.versions {
+            seen[version.0 as usize] += 1;
+            assert_eq!(tree.node_of(*version), Some(id));
+        }
+        let page = tree.list(id, &ListOptions::new());
+        assert_eq!(page.total, node.children as usize);
+        let own = node
+            .entry
+            .and_then(|entry| index.entry(entry))
+            .filter(|entry| entry.kind == EntryKind::File)
+            .map_or(0, |entry| entry.size);
+        let below: u64 = page.nodes.iter().map(|child| child.size).sum();
+        assert_eq!(node.size, own + below, "{node:?}");
+        let counted: u64 = page.nodes.iter().map(|child| child.entries).sum();
+        assert_eq!(node.entries, counted + u64::from(node.entry.is_some()));
+        for child in page.nodes {
+            assert_eq!(tree.parent(child.id), Some(id));
+            if node.unsafe_name.is_some() {
+                assert!(child.unsafe_name.is_some(), "{child:?}");
+            }
+            stack.push(child.id);
+        }
+    }
+    assert_eq!(nodes, tree.len());
+    assert!(seen.iter().all(|&count| count == 1), "{seen:?}");
+}
+
+#[test]
+fn the_tree_is_consistent_for_malformed_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("bad.zip", malformed_zip()), ("bad.tar", malformed_tar())] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let index = ArchiveIndex::open(&path).unwrap();
+        assert_consistent(&index);
+        let tree = index.tree();
+
+        // `./a`, `a//` and `a` are one directory, made up since no entry
+        // names it.
+        let a = tree.node(tree.lookup("a").unwrap()).unwrap();
+        assert!(a.implicit, "{name}");
+        assert_eq!(a.kind, EntryKind::Directory);
+        // Entries in effect: `b.txt` once, though stored twice.
+        assert_eq!((a.children, a.entries, a.size), (3, 3, 3 + 2 + 3), "{name}");
+
+        // Stored twice: both kept, the later one in effect.
+        let b = tree.node(tree.lookup("./a/b.txt").unwrap()).unwrap();
+        assert_eq!(b.versions, [EntryId(0), EntryId(8)], "{name}");
+        assert_eq!(b.entry, Some(EntryId(8)));
+        let mut contents = String::new();
+        index
+            .read(b.entry.unwrap())
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "new", "{name}");
+
+        let deep = tree.lookup("deep/er/still").unwrap();
+        assert!(tree.node(deep).unwrap().implicit);
+        assert_eq!(tree.node(tree.lookup("deep").unwrap()).unwrap().size, 4);
+
+        // Unsafe names are listed and flagged, apart from safe ones.
+        let flagged = |path: &str| tree.node(tree.lookup(path).unwrap()).unwrap().unsafe_name;
+        assert_eq!(flagged("/etc/passwd"), Some(UnsafeName::Absolute));
+        assert_eq!(flagged("/"), Some(UnsafeName::Absolute));
+        assert_eq!(tree.lookup("etc"), None);
+        assert_eq!(flagged("../escape.txt"), Some(UnsafeName::ParentDirectory));
+        assert_eq!(flagged("x"), None);
+        assert_eq!(flagged("x/../../y.txt"), Some(UnsafeName::ParentDirectory));
+        assert_eq!(
+            flagged("line\nbreak.txt"),
+            Some(UnsafeName::ControlCharacter)
+        );
+        assert_eq!(flagged("a/b.txt"), None);
+
+        // `./` names the root itself.
+        let root = tree.node(tree.root()).unwrap();
+        assert!(!root.implicit);
+        assert_eq!(root.entries, MALFORMED.len() as u64 - 1);
+        assert!(tree.node(tree.lookup("empty").unwrap()).unwrap().children == 0);
+    }
+}
+
+#[test]
+fn directories_list_sorted_filtered_and_paged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list.zip");
+    let mut members = vec![
+        zip::Member::file("file10.txt", b"1234567890"),
+        zip::Member::file("File2.txt", b"12"),
+        zip::Member::file("file1.txt", b"1"),
+        zip::Member::file("zdir/inner.txt", b"123"),
+        zip::Member::file("adir/", b""),
+    ];
+    members[4].external = 0o40755 << 16;
+    fs::write(&path, zip::build(&members, b"", b"")).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    let tree = index.tree();
+    let names = |options: ListOptions| -> Vec<String> {
+        tree.list(tree.root(), &options)
+            .nodes
+            .into_iter()
+            .map(|node| node.name)
+            .collect()
+    };
+    assert_eq!(
+        names(ListOptions::new()),
+        ["adir", "zdir", "file1.txt", "File2.txt", "file10.txt"]
+    );
+    assert_eq!(
+        names(ListOptions::new().sort(SortBy::Size, true)),
+        ["zdir", "adir", "file10.txt", "File2.txt", "file1.txt"]
+    );
+    let mut flat = ListOptions::new().sort(SortBy::Archive, false);
+    flat.directories_first = false;
+    assert_eq!(
+        names(flat),
+        ["file10.txt", "File2.txt", "file1.txt", "zdir", "adir"]
+    );
+    assert_eq!(
+        names(ListOptions::new().filter("FILE1")),
+        ["file1.txt", "file10.txt"]
+    );
+    let page = tree.list(tree.root(), &ListOptions::new().page(1, 2));
+    assert_eq!(page.total, 5);
+    let paged: Vec<_> = page.nodes.iter().map(|node| node.name.as_str()).collect();
+    assert_eq!(paged, ["zdir", "file1.txt"]);
+    assert_eq!(tree.list(NodeId(999), &ListOptions::new()).total, 0);
+
+    // A node serializes for a GUI that talks JSON.
+    let zdir = tree.node(tree.lookup("zdir").unwrap()).unwrap();
+    let json = serde_json::to_value(&zdir).unwrap();
+    assert_eq!(json["path"], "zdir");
+    assert_eq!(json["kind"], "directory");
+    assert_eq!(json["implicit"], true);
+    assert_eq!(json["size"], 3);
+    assert_eq!(json["packed_size"], 3);
+    assert_eq!(json["unsafe_name"], serde_json::Value::Null);
 }

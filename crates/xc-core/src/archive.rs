@@ -16,7 +16,8 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Format {
     Tar(Filter),
     Zip,
@@ -97,11 +98,9 @@ impl Container {
     }
 }
 
-#[cfg(not(feature = "libarchive"))]
 const NO_LIBARCHIVE: &str =
     "ZIP, 7z and RAR need libarchive, and this build has the libarchive feature turned off";
 
-#[cfg(not(feature = "rar-create"))]
 const NO_RAR_CREATE: &str =
     "creating RAR archives needs the rar-create feature, which this build has turned off";
 
@@ -140,6 +139,39 @@ impl Format {
         }
     }
 
+    /// Whether this build can create the format at `level`. Does no I/O, so
+    /// a request can be refused before it starts.
+    pub fn check_create(self, level: Option<u32>) -> Result<()> {
+        match self {
+            Self::Tar(filter) => {
+                filter.check_available()?;
+                filter.check_level(level)
+            }
+            Self::Zip | Self::SevenZip => {
+                if !cfg!(feature = "libarchive") {
+                    crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_LIBARCHIVE}");
+                }
+                require!(
+                    level.is_none_or(|level| level <= 9),
+                    ErrorKind::InvalidRequest,
+                    "compression level must be between 0 and 9"
+                );
+                Ok(())
+            }
+            Self::Rar => {
+                if !cfg!(feature = "rar-create") {
+                    crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_RAR_CREATE}");
+                }
+                require!(
+                    level.is_none_or(|level| level <= 5),
+                    ErrorKind::InvalidRequest,
+                    "RAR compression level must be between 0 and 5"
+                );
+                Ok(())
+            }
+        }
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.as_os_str().to_string_lossy().to_ascii_lowercase();
         let suffix = |extensions: &[&str]| extensions.iter().any(|ext| name.ends_with(ext));
@@ -166,7 +198,8 @@ impl Format {
         })
     }
 
-    fn detect(prefix: &[u8]) -> Self {
+    /// The format whose signature `prefix` starts with; plain tar when none matches.
+    pub fn detect(prefix: &[u8]) -> Self {
         match Container::detect(prefix) {
             Some(Container::Zip) => Self::Zip,
             Some(Container::SevenZip) => Self::SevenZip,

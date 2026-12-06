@@ -238,6 +238,25 @@ convenience wrappers keep simple callers simple and back the CLI.
 - Invalid option combinations fail at request validation with a typed error,
   before any I/O.
 
+**Progress (2026-12-06).** `xc_core::job` has a `Request` per operation
+(`Open`, `List`, `Extract`, `Create`, `Test`, `Edit`, `Convert`, `Compress`,
+`Decompress`), each plain data with `serde` support, tagged by `op` in JSON.
+`Request::validate` checks format, level and availability without touching
+the filesystem. `Engine::start` validates, then runs the job on its own
+thread with its own cancel token and event channel, and returns a
+`JobHandle` with `id()`, `events()`, `cancel()` and `wait()`; a cancelled
+job's result is an error of kind `Cancelled`. `job::run` runs a request on
+the caller's thread, and `Engine::run` blocks on a started job. The `xc` CLI
+builds a request from its arguments and calls `job::run`; `tests/cli.rs`
+passes unchanged. List, test and extract jobs report one entry per member,
+and decompression reports bytes. `crates/xc-core/tests/jobs.rs` round-trips
+every request through `serde_json`, checks that invalid requests fail before
+any I/O, runs each operation as a job, and cancels one. [docs/jobs.md](docs/jobs.md)
+documents the API. Remaining: `Edit` is refused until CRT-4; `Convert`
+stages through a temporary directory until CRT-5; read jobs do not count
+bytes until the readers expose their input (BRW-2); the outcome becomes a
+full result with API-7, which also carries per-entry diagnostics.
+
 ### API-2 — Thread safety and no global state · P0 · M
 
 **Why:** a GUI runs several jobs at once (browse one archive while extracting

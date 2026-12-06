@@ -2,11 +2,11 @@
 
 use std::io::{self, Write};
 use std::os::fd::AsFd;
-use std::path::Path;
 use std::sync::OnceLock;
 use xc_core::cancel::CancelToken;
 use xc_core::error::Context;
-use xc_core::{Error, Result, Sink};
+use xc_core::job;
+use xc_core::{Error, Result};
 
 /// Marks an `io::Error` raised because the reader of standard output went
 /// away, as in `xc list archive | head`. Only writes through [`Stdout`] carry
@@ -55,19 +55,14 @@ pub fn is_stdout_closed(error: &Error) -> bool {
     error.is::<StdoutClosed>()
 }
 
-/// Run `f` with the sink for `dest`: standard output for `-`, otherwise the
-/// named file.
-pub fn with_sink<T>(dest: &Path, f: impl FnOnce(Sink<'_>) -> Result<T>) -> Result<T> {
-    if dest == Path::new("-") {
-        let file = xc_core::file_identity(io::stdout().as_fd());
-        let mut writer = stdout();
-        f(Sink::Stream {
-            writer: &mut writer,
-            file,
-        })
-    } else {
-        f(Sink::File(dest))
-    }
+/// Run `f` with standard output as a job sees it.
+pub fn with_stdout<T>(f: impl FnOnce(&mut job::Stdout<'_>) -> T) -> T {
+    let file = xc_core::file_identity(io::stdout().as_fd());
+    let mut writer = stdout();
+    f(&mut job::Stdout {
+        writer: &mut writer,
+        file,
+    })
 }
 
 /// The token of the one job the CLI runs. SIGINT cancels it.

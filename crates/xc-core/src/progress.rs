@@ -101,6 +101,12 @@ pub enum Phase {
     CompressingWithRar,
     /// RARLAB's `rar` is testing the archive it wrote.
     VerifyingRar,
+    /// Reading an archive's members, to list or test them.
+    Reading,
+    /// Extracting an archive's members.
+    Extracting,
+    /// Decompressing a stream.
+    Decompressing,
 }
 
 impl Phase {
@@ -115,6 +121,9 @@ impl Phase {
             Self::StagingForRar => "Staging inputs for rar",
             Self::CompressingWithRar => "Compressing with rar",
             Self::VerifyingRar => "Verifying RAR archive",
+            Self::Reading => "Reading",
+            Self::Extracting => "Extracting",
+            Self::Decompressing => "Decompressing",
         }
     }
 
@@ -183,14 +192,21 @@ impl Progress {
         }
     }
 
-    /// Inputs are known; reading starts. `total` is the expected payload.
+    /// Inputs are known; compression starts. `total` is the expected
+    /// payload.
     pub fn start(&self, total: Option<u64>) {
+        self.begin(total, Phase::Compressing);
+    }
+
+    /// Inputs are known; the job's main `phase` starts. `total` is the
+    /// expected input, when it can be known.
+    pub fn begin(&self, total: Option<u64>, phase: Phase) {
         self.with(|s| {
             s.observer.event(Event::Totals {
                 entries: None,
                 bytes: total,
             });
-            s.observer.event(Event::Phase(Phase::Compressing));
+            s.observer.event(Event::Phase(phase));
         });
     }
 

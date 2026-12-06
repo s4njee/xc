@@ -14,6 +14,7 @@ pub mod codec;
 pub mod diagnostics;
 pub mod entry;
 pub mod error;
+pub mod job;
 pub mod mutation;
 #[cfg(feature = "libarchive")]
 mod native;
@@ -39,6 +40,11 @@ const _: () = {
     send_sync::<archive::Capabilities>();
     send_sync::<entry::Entry>();
     send_sync::<codec::Filter>();
+    send_sync::<Error>();
+    send_sync::<job::Request>();
+    send_sync::<job::Outcome>();
+    send_sync::<job::Engine>();
+    send_sync::<job::JobHandle>();
 };
 
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was

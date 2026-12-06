@@ -12,7 +12,8 @@ const BZIP3_MAX_BLOCK_MIB: u32 = 32;
 #[cfg(not(feature = "experimental-bzip3"))]
 const BZIP3_DISABLED: &str = "bzip3 is experimental. Rebuild with --features experimental-bzip3";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Filter {
     None,
     Gzip,
@@ -159,7 +160,8 @@ impl Filter {
         Ok(())
     }
 
-    pub fn encoder<W: Write>(self, output: W, level: Option<u32>) -> Result<Encoder<W>> {
+    /// Whether `level` is valid for this codec. Does no I/O.
+    pub fn check_level(self, level: Option<u32>) -> Result<()> {
         let max = match self {
             Self::None => 0,
             Self::Gzip | Self::Bzip2 | Self::Xz => 9,
@@ -175,6 +177,19 @@ impl Filter {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Whether this build includes the codec.
+    pub fn check_available(self) -> Result<()> {
+        if self == Self::Bzip3 && !cfg!(feature = "experimental-bzip3") {
+            fail!(ErrorKind::UnsupportedFormat, "{BZIP3_DISABLED}");
+        }
+        Ok(())
+    }
+
+    pub fn encoder<W: Write>(self, output: W, level: Option<u32>) -> Result<Encoder<W>> {
+        self.check_level(level)?;
         Ok(match self {
             Self::None => Encoder::Plain(output),
             Self::Gzip => Encoder::Gzip(flate2::write::GzEncoder::new(

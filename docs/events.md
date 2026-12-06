@@ -33,7 +33,9 @@ thousands of events. The job spends under 1% of its time handing out events.
 | `Warning(warning)` | A condition worth reporting that does not stop the job. |
 | `Finished(Summary { input, output, entries })` | The job's work is complete. It is the last event of a successful job, and `output` is the final archive or stream size. |
 
-A failed or cancelled job ends without `Finished`. API-1 adds its typed result.
+A failed or cancelled job ends without `Finished`; its result, from
+`JobHandle::wait`, is the error (see [errors.md](errors.md) and
+[jobs.md](jobs.md)).
 
 ### Phases
 
@@ -47,6 +49,9 @@ A failed or cancelled job ends without `Finished`. API-1 adds its typed result.
 | `StagingForRar` | Staging inputs for rar | none (external) |
 | `CompressingWithRar` | Compressing with rar | none (external) |
 | `VerifyingRar` | Verifying RAR archive | none (external) |
+| `Reading` | Reading | entry counts (list and test) |
+| `Extracting` | Extracting | entry counts |
+| `Decompressing` | Decompressing | byte counts |
 
 After an external phase, the job no longer has live input counts, rates or
 ratios. `Phase::is_external` says which phases these are.
@@ -159,9 +164,30 @@ Bytes(size, …)
 Finished(Summary { … })
 ```
 
-### List, extract and decompress
+### List, test and extract
 
-These do not report progress yet. API-1 makes them jobs that emit the same
-events: `Totals` from the archive's index where one exists, one
-`EntryStarted`/`EntryFinished` pair per member, and `Bytes` counting member
-payload read and bytes written.
+```text
+Totals { entries: None, bytes: None }
+Phase(Reading)                        // Phase(Extracting) for an extraction
+EntryStarted { id: 1, path: "tree/", size: Some(0) }
+EntryFinished { id: 1, entries_done: 1 }
+EntryStarted { id: 2, path: "tree/a", size: Some(200000) }
+EntryFinished { id: 2, entries_done: 2 }
+…
+Finished(Summary { input: 0, output: 0, entries: 3 })
+```
+
+One `EntryStarted`/`EntryFinished` pair per member. These jobs do not count
+bytes yet: the archive readers do not expose their input (BRW-2), so a
+display shows entries, not a percentage.
+
+### Decompress a stream
+
+```text
+Totals { entries: None, bytes: Some(compressed size) }   // None for stdin
+Phase(Decompressing)
+EntryStarted { id: 1, path: "input.zst", size: Some(compressed size) }
+Bytes(compressed bytes read, decompressed bytes written) …
+EntryFinished { id: 1, entries_done: 1 }
+Finished(Summary { … })
+```

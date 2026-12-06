@@ -1,14 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use std::fs::{self, File};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use xc_core::archive::{self, Format as ArchiveFormat};
+use std::path::PathBuf;
+use xc_core::Result;
+use xc_core::archive::Format as ArchiveFormat;
 use xc_core::cancel::CancelToken;
 use xc_core::codec::Filter;
-use xc_core::entry::{Extractor, Kind, Restore, unchanged_file, write_name};
-use xc_core::error::Context;
-use xc_core::tarball;
-use xc_core::{Error, ErrorKind, Result};
+use xc_core::job::{self, Request};
+use xc_core::progress::Progress;
 
 mod progress;
 mod stdout;
@@ -167,142 +164,77 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    // Only creating and compressing draw progress, as before the job API.
+    let (request, progress) = match cli.command {
         Action::Create {
             archive,
             paths,
             format,
             level,
             overwrite,
-        } => {
-            let format = format
-                .map(ArchiveFormat::from)
-                .or_else(|| ArchiveFormat::from_path(&archive))
-                .ok_or_else(|| {
-                    Error::invalid_request(
-                        "unknown archive suffix; specify --format or use xc compress for a raw stream",
-                    )
-                })?;
-            let progress = progress::terminal(cli.progress);
-            let roots = tarball::source_roots(paths)?;
-            stdout::with_sink(&archive, |sink| {
-                format.create(sink, level, roots, overwrite, &progress)
-            })?;
-        }
-        Action::List { archive } => {
-            let mut out = stdout::stdout();
-            archive::visit(&archive, |entry, _| {
-                write_name(&mut out, &entry.path, matches!(entry.kind, Kind::Directory))?;
-                Ok(())
-            })?;
-        }
+        } => (
+            Request::Create(job::Create {
+                archive,
+                sources: paths,
+                format: format.map(ArchiveFormat::from),
+                level,
+                overwrite,
+            }),
+            Some(cli.progress),
+        ),
+        Action::List { archive } => (
+            Request::List(job::List {
+                archive,
+                print_names: true,
+            }),
+            None,
+        ),
         Action::Extract {
             archive,
             directory,
             overwrite,
             strip_components,
-        } => {
-            fs::create_dir_all(&directory)?;
-            let mut extractor = Extractor::new(&directory, overwrite, false, strip_components)?;
-            archive::visit(&archive, |entry, data| {
-                extractor.entry_with(entry, data, Restore::default())
-            })?;
-            extractor.finish()?;
-        }
+        } => (
+            Request::Extract(job::Extract {
+                archive,
+                destination: directory,
+                overwrite,
+                strip_components,
+            }),
+            None,
+        ),
         Action::Compress {
             input,
             output,
             format,
             level,
             overwrite,
-        } => {
-            let filter = format
-                .map(Filter::from)
-                .or_else(|| Filter::from_suffix(&output))
-                .ok_or_else(|| {
-                    Error::invalid_request("unknown compression suffix; specify --format")
-                })?;
-            let progress = progress::terminal(cli.progress);
-            let mut file = if input == Path::new("-") {
-                None
-            } else {
-                Some(File::open(&input).with_context(|| format!("opening {}", input.display()))?)
-            };
-            let original = file
-                .as_ref()
-                .map(File::metadata)
-                .transpose()?
-                .filter(fs::Metadata::is_file);
-            let total = original.as_ref().map(fs::Metadata::len);
-            progress.start(total);
-            progress.file(
-                if input == Path::new("-") {
-                    Path::new("stdin")
-                } else {
-                    &input
-                },
-                total,
-            );
-            stdout::with_sink(&output, |sink| {
-                xc_core::write_output(sink, overwrite, |writer| {
-                    filter.encode(
-                        progress.writer(writer),
-                        level,
-                        |writer| {
-                            match (file.as_mut(), original.as_ref()) {
-                                (Some(file), Some(meta)) => {
-                                    let size = meta.len();
-                                    let copied = xc_core::copy(
-                                        &mut progress.reader((&mut *file).take(size)),
-                                        writer,
-                                    )?;
-                                    if copied != size || !unchanged_file(meta, &file.metadata()?) {
-                                        return Err(Error::source_changed(
-                                            "input changed while compressing",
-                                        ));
-                                    }
-                                }
-                                (Some(file), None) => {
-                                    xc_core::copy(&mut progress.reader(file), writer)?;
-                                }
-                                (None, _) => {
-                                    xc_core::copy(
-                                        &mut progress.reader(io::stdin().lock()),
-                                        writer,
-                                    )?;
-                                }
-                            }
-                            progress.file_done();
-                            Ok(())
-                        },
-                        || progress.phase(xc_core::progress::Phase::FinishingCompression),
-                    )
-                })
-            })?;
-            progress.finish();
-        }
+        } => (
+            Request::Compress(job::Compress {
+                input,
+                output,
+                format: format.map(Filter::from),
+                level,
+                overwrite,
+            }),
+            Some(cli.progress),
+        ),
         Action::Decompress {
             input,
             output,
             overwrite,
-        } => {
-            let (prefix, reader) = xc_core::probe(xc_core::open_input(&input)?)?;
-            let filter = Filter::detect(&prefix);
-            if filter == Filter::None {
-                return Err(Error::new(
-                    ErrorKind::NotAnArchive,
-                    "unrecognized compression stream",
-                ));
-            }
-            let mut reader = filter.reader(reader)?;
-            stdout::with_sink(&output, |sink| {
-                xc_core::write_output(sink, overwrite, |writer| {
-                    xc_core::copy(&mut reader, writer)?;
-                    Ok(())
-                })
-            })?;
-        }
-    }
+        } => (
+            Request::Decompress(job::Decompress {
+                input,
+                output,
+                overwrite,
+            }),
+            None,
+        ),
+    };
+    request.validate()?;
+    let progress = progress.map_or_else(Progress::default, progress::terminal);
+    stdout::with_stdout(|stdout| job::run(&request, Some(stdout), &progress))?;
     Ok(())
 }
 
@@ -311,7 +243,10 @@ fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod error_kinds {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use xc_core::tarball;
 
     struct Case {
         name: &'static str,

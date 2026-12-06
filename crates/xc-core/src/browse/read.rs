@@ -223,6 +223,22 @@ fn pump(input: &mut dyn Read, out: &mut dyn io::Write) -> Result<()> {
     }
 }
 
+/// Where the contents of a member stored as it is ([`flag::DIRECT`])
+/// start in the archive.
+pub(crate) fn direct_start(
+    source: &Arc<dyn Source>,
+    format: Format,
+    record: &Record,
+) -> Result<u64> {
+    Ok(match format {
+        Format::Zip => {
+            let mut local = Cursor::new(source.clone(), record.header, u64::MAX);
+            record.header + zip::skip_local_header(&mut local)?
+        }
+        _ => record.data,
+    })
+}
+
 /// A reader of the member `record`, entry number `id`, of an archive in
 /// `format` read from `source`.
 pub(crate) fn open(
@@ -233,13 +249,7 @@ pub(crate) fn open(
 ) -> Result<MemberReader> {
     let source = source.clone();
     if record.has(flag::DIRECT) {
-        let data = match format {
-            Format::Zip => {
-                let mut local = Cursor::new(source.clone(), record.header, u64::MAX);
-                record.header + zip::skip_local_header(&mut local)?
-            }
-            _ => record.data,
-        };
+        let data = direct_start(&source, format, record)?;
         let cursor = Cursor::new(source, data, record.size);
         return Ok(MemberReader {
             inner: Inner::Direct(zip::Checked::new(cursor, record)),

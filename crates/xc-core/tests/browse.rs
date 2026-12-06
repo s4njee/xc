@@ -1,8 +1,8 @@
 //! Browsing archives (backlog E2): the metadata each format stores
 //! (BRW-1); reading members, the cache and opening as a job (BRW-2); the
 //! directory tree (BRW-3); previews, seeking and temporary copies (BRW-4);
-//! archive information (BRW-5); name encodings (BRW-6); and probing
-//! (BRW-7).
+//! archive information (BRW-5); name encodings (BRW-6); probing (BRW-7);
+//! and archives inside archives (BRW-8).
 
 #[path = "support/zip.rs"]
 mod zip;
@@ -1615,4 +1615,179 @@ fn probing_tells_archives_compressed_files_and_disk_images_apart() {
         elapsed < std::time::Duration::from_secs(1),
         "probing 10,000 files took {elapsed:?}"
     );
+}
+
+/// Every file left in `root`, a temp area, other than session locks.
+fn spooled_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name() != Some("lock".as_ref()) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// outer.zip holds middle.tar twice, stored and deflated; middle.tar holds
+/// inner.tar.gz; inner.tar.gz holds innermost.zip, which holds a secret.
+fn nested_fixture(root: &Path) -> PathBuf {
+    let engine = Engine::new();
+    let make = |archive: &Path, sources: Vec<PathBuf>| {
+        engine
+            .run(Request::Create(Create {
+                archive: archive.to_owned(),
+                sources,
+                format: None,
+                level: None,
+                overwrite: false,
+            }))
+            .into_outcome()
+            .unwrap();
+    };
+    let level3 = root.join("l3");
+    fs::create_dir_all(&level3).unwrap();
+    fs::write(
+        level3.join("innermost.zip"),
+        zip::build(
+            &[zip::Member::file("deep/secret.txt", b"found me")],
+            b"",
+            b"",
+        ),
+    )
+    .unwrap();
+    fs::write(level3.join("padding.bin"), vec![9; 200_000]).unwrap();
+    let level2 = root.join("l2");
+    fs::create_dir_all(&level2).unwrap();
+    make(
+        &level2.join("inner.tar.gz"),
+        vec![level3.join("padding.bin"), level3.join("innermost.zip")],
+    );
+    let middle = root.join("middle.tar");
+    make(&middle, vec![level2.join("inner.tar.gz")]);
+    let middle = fs::read(middle).unwrap();
+    let stored = zip::Member::file("middle.tar", &middle);
+    let mut deflated = zip::Member::file("packed/middle.tar", &middle);
+    deflated.method = 8;
+    let outer = root.join("outer.zip");
+    fs::write(&outer, zip::build(&[stored, deflated], b"", b"")).unwrap();
+    outer
+}
+
+fn find(index: &ArchiveIndex, suffix: &str) -> EntryId {
+    index
+        .entries()
+        .find(|entry| entry.name.ends_with(suffix))
+        .unwrap_or_else(|| panic!("no {suffix} in {}", index.path().display()))
+        .id
+}
+
+#[test]
+fn archives_open_three_levels_deep_and_their_spools_go_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = nested_fixture(dir.path());
+    let temp = dir.path().join("temp");
+    let area = TempArea::new(&temp);
+    let options = OpenOptions::new();
+
+    let level0 = ArchiveIndex::open(&outer).unwrap();
+    // Stored in the ZIP: read in place, nothing spooled.
+    let level1 = level0
+        .open_member(find(&level0, "middle.tar"), &area, &options)
+        .unwrap();
+    assert_eq!(level1.depth(), 1);
+    assert_eq!(level1.format(), Format::Tar(Filter::None));
+    assert!(spooled_files(&temp).is_empty());
+    assert_eq!(level1.path(), outer.join("middle.tar"));
+    // A plain tar member: in place again.
+    let level2 = level1
+        .open_member(find(&level1, "inner.tar.gz"), &area, &options)
+        .unwrap();
+    assert_eq!(level2.format(), Format::Tar(Filter::Gzip));
+    assert!(spooled_files(&temp).is_empty());
+    // Inside a compressed tar: spooled.
+    let level3 = level2
+        .open_member(find(&level2, "innermost.zip"), &area, &options)
+        .unwrap();
+    assert_eq!(level3.depth(), 3);
+    assert_eq!(spooled_files(&temp).len(), 1);
+    let mut secret = String::new();
+    level3
+        .read(find(&level3, "secret.txt"))
+        .unwrap()
+        .read_to_string(&mut secret)
+        .unwrap();
+    assert_eq!(secret, "found me");
+
+    // A deflated member is spooled too.
+    let packed = level0
+        .open_member(find(&level0, "packed/middle.tar"), &area, &options)
+        .unwrap();
+    assert_eq!(spooled_files(&temp).len(), 2);
+    assert_eq!(packed.len(), level1.len());
+
+    drop(level3);
+    assert_eq!(spooled_files(&temp).len(), 1);
+    drop(packed);
+    assert!(spooled_files(&temp).is_empty());
+
+    // Opening something that is not an archive fails, and leaves nothing.
+    let error = level2
+        .open_member(find(&level2, "padding.bin"), &area, &options)
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::NotAnArchive);
+    assert!(spooled_files(&temp).is_empty());
+}
+
+#[test]
+fn nesting_limits_and_cancelling_leave_no_spools() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = nested_fixture(dir.path());
+    let temp = dir.path().join("temp");
+    let area = TempArea::new(&temp);
+    let any = OpenOptions::new();
+
+    // Depth: one level below the outermost only.
+    let shallow = ArchiveIndex::open_with(&outer, &OpenOptions::new().nesting(1, 1 << 30)).unwrap();
+    let level1 = shallow
+        .open_member(find(&shallow, "middle.tar"), &area, &any)
+        .unwrap();
+    let error = level1
+        .open_member(find(&level1, "inner.tar.gz"), &area, &any)
+        .unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::LimitExceeded { limit } if limit == "nesting depth"),
+        "{error:?}"
+    );
+
+    // Spool space: the deflated middle.tar is bigger than 1,000 bytes.
+    let tight = ArchiveIndex::open_with(&outer, &OpenOptions::new().nesting(8, 1_000)).unwrap();
+    let error = tight
+        .open_member(find(&tight, "packed/middle.tar"), &area, &any)
+        .unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::LimitExceeded { limit } if limit == "temporary space"),
+        "{error:?}"
+    );
+    assert!(spooled_files(&temp).is_empty());
+    // The failed copy gave its space back: a stored member still opens.
+    tight
+        .open_member(find(&tight, "middle.tar"), &area, &any)
+        .unwrap();
+
+    // Cancelled while spooling: nothing is left.
+    let index = ArchiveIndex::open(&outer).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, || {
+        index.open_member(find(&index, "packed/middle.tar"), &area, &any)
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Cancelled);
+    assert!(spooled_files(&temp).is_empty());
 }

@@ -855,6 +855,19 @@ depth and total-spool limits from EXT-4.
 **Done when:** the reference client can browse three levels deep and
 cancelling the outer job cleans up all spools.
 
+**Progress (2026-12-06).** `index.open_member(id, area, options)` opens a
+member as an `ArchiveIndex`. A stored member (`Access::Direct`) is read in
+place through a `Window` onto the outer source. Any other member is
+decoded into a spool in the engine's `TempArea`, owned by the inner index:
+removed when it drops, and at once on failure or cancellation. The
+outermost `OpenOptions::nesting(max_depth, max_spool)` sets the limits
+(defaults 8 levels, 8 GiB), shared by the whole chain. Spool bytes are
+counted as written, and exceeding a limit fails with `LimitExceeded`
+naming it. Tested four levels deep (ZIP, stored tar, tar.gz, spooled ZIP),
+with spools checked on drop, on failure, at both limits and on cancel.
+Remaining: the limits move into EXT-4. The reference client (INT-1) does
+not exist yet, so browsing three levels deep is shown by the engine tests.
+
 ---
 
 ## E3 — Selective and safe extraction

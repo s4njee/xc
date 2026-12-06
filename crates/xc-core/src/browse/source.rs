@@ -86,7 +86,6 @@ impl Source for FileSource {
 
 /// A part of another source, such as a member stored inside an archive.
 #[derive(Debug)]
-#[allow(dead_code)] // for nested archives (BRW-8)
 pub(crate) struct Window {
     pub inner: Arc<dyn Source>,
     pub start: u64,

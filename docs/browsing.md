@@ -319,3 +319,34 @@ directory. `Engine::with_temp_area` sets another. Each process works in its
 own session directory and holds a `flock` on a file in it. The session goes
 when the engine and every copy from it are dropped. A process that crashes
 loses its lock, so the next process to make a copy removes its session.
+
+## Archives inside archives
+
+`index.open_member(id, engine.temp_area(), &options)` opens a member that
+is itself an archive, as an `ArchiveIndex` of its own, such as a `.tar.gz`
+inside a ZIP. It works at any depth: `depth()` says how many archives an
+index is inside, and `path()` is the outer path with the member name
+appended.
+
+- **Stored as it is** (`Access::Direct`): a stored ZIP member or a member
+  of a plain tar is read in place, through a window onto the outer
+  archive. Nothing is copied. The member's CRC is not checked this way. The
+  inner archive's own checks still apply.
+- **Anything else** is decoded into a temporary file in the temp area: a
+  spool. The spool belongs to the inner index and is removed when the
+  index is dropped. It is removed at once if opening fails, for example
+  because the member is not an archive, or is cancelled.
+
+Limits come from the `OpenOptions` the outermost archive was opened with,
+`nesting(max_depth, max_spool)`, and every level below shares them. The
+defaults are 8 levels, and 8 GiB of spools alive at once. Spool space is
+counted as bytes are written, so a member whose header understates its
+size still stops at the limit. Exceeding either limit fails with
+`LimitExceeded`, naming `nesting depth` or `temporary space`. These limits
+move to EXT-4's limits once those exist.
+
+Tests in `crates/xc-core/tests/browse.rs` open four archives deep. The
+chain is a ZIP, a stored tar, a gzip tar, then a ZIP spooled out of it.
+The tests check which levels spool, read the innermost file, and check
+that spools go when their indexes drop, and on failure, limit and cancel.
+

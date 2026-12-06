@@ -12,11 +12,17 @@
 //! unchanged archive again reads nothing but the cache.
 //! [`ArchiveIndex::tree`] shows the entries as directories, with paths
 //! normalized, implicit directories filled in and unsafe names flagged.
+//! [`ArchiveIndex::info`] sums up the whole archive, names in legacy
+//! encodings are guessed and can be re-decoded
+//! ([`ArchiveIndex::set_name_encoding`]), and
+//! [`ArchiveIndex::open_member`] opens an archive inside another.
+//! [`probe`] tells whether any file is an archive, reading 8 KiB at most.
 //! [`Engine::open`] builds an index on its own thread, with events and
 //! cancellation, like any job.
 
 mod cache;
 mod encoding;
+mod nested;
 mod probe;
 mod read;
 mod scan;
@@ -322,16 +328,31 @@ impl Facts {
 }
 
 /// How to open an index.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct OpenOptions {
     progress: Progress,
     cache: Option<IndexCache>,
+    max_depth: u32,
+    max_spool: u64,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            progress: Progress::default(),
+            cache: None,
+            max_depth: 8,
+            max_spool: 8 << 30,
+        }
+    }
 }
 
 impl std::fmt::Debug for OpenOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenOptions")
             .field("cache", &self.cache)
+            .field("max_depth", &self.max_depth)
+            .field("max_spool", &self.max_spool)
             .finish_non_exhaustive()
     }
 }
@@ -352,6 +373,17 @@ impl OpenOptions {
     /// is now, and save it there otherwise.
     pub fn cache(mut self, cache: IndexCache) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Limits for archives opened inside this one
+    /// ([`ArchiveIndex::open_member`]): at most `max_depth` levels below
+    /// it, and at most `max_spool` bytes of members copied to temporary
+    /// files at once, across every level. The defaults are 8 levels and
+    /// 8 GiB. Archives opened inside keep the limits of the outermost.
+    pub fn nesting(mut self, max_depth: u32, max_spool: u64) -> Self {
+        self.max_depth = max_depth;
+        self.max_spool = max_spool;
         self
     }
 }
@@ -411,6 +443,11 @@ pub struct ArchiveIndex {
     guessed: NameEncoding,
     /// The caller's choice, which wins over the guess.
     chosen: Option<Encoding>,
+    /// How deep inside other archives this one is, and the limits.
+    nesting: nested::Nesting,
+    /// The temporary copy this index reads, for an archive that was a
+    /// compressed member of another. Removed when the index is dropped.
+    _spool: Option<nested::Spool>,
 }
 
 impl ArchiveIndex {
@@ -464,19 +501,45 @@ impl ArchiveIndex {
         };
         progress.external_input(identity.len);
         progress.finish();
+        let mut index = Self::assemble(path.to_owned(), format, source, store, facts);
+        index.cached = was_cached;
+        index.nesting = nested::Nesting::outermost(options);
+        Ok(index)
+    }
+
+    /// An index of what `source` holds, read now.
+    fn scan(path: PathBuf, source: Arc<dyn Source>, progress: &Progress) -> Result<Self> {
+        let len = source.len();
+        progress.begin(Some(len), Phase::Scanning);
+        let (format, store, facts) =
+            scan::build(&source, progress).map_err(|error| error.in_archive(&path))?;
+        progress.external_input(len);
+        progress.finish();
+        Ok(Self::assemble(path, format, source, store, facts))
+    }
+
+    fn assemble(
+        path: PathBuf,
+        format: Format,
+        source: Arc<dyn Source>,
+        store: Store,
+        facts: Facts,
+    ) -> Self {
         let guessed = guess_encoding(&store);
-        Ok(Self {
-            path: path.to_owned(),
+        Self {
+            path,
             format,
             source,
             store,
             facts,
-            cached: was_cached,
+            cached: false,
             tree: OnceLock::new(),
             before: OnceLock::new(),
             guessed,
             chosen: None,
-        })
+            nesting: nested::Nesting::outermost(&OpenOptions::default()),
+            _spool: None,
+        }
     }
 
     /// The archive's path.
@@ -702,6 +765,17 @@ impl ArchiveIndex {
     /// fails or is cancelled. Copies left by a process that crashed are
     /// removed when the next process starts using the same area.
     pub fn extract_to_temp(&self, id: EntryId, area: &TempArea) -> Result<TempMember> {
+        self.copy_to_temp(id, area, None).map(|(member, _)| member)
+    }
+
+    /// Copy entry `id` into `area`, counting what it writes against
+    /// `budget` when given. Returns the copy and its size.
+    fn copy_to_temp(
+        &self,
+        id: EntryId,
+        area: &TempArea,
+        budget: Option<&nested::Budget>,
+    ) -> Result<(TempMember, u64)> {
         use std::os::unix::fs::OpenOptionsExt;
         let record = self
             .store
@@ -712,19 +786,21 @@ impl ArchiveIndex {
         let mut reader = self.read(id)?;
         let session = area.session()?;
         let dir = session.slot()?;
-        let copied = (|| -> Result<PathBuf> {
+        let copied = (|| -> Result<(PathBuf, u64)> {
             let path = dir.join(&name);
-            let mut file = File::options()
+            let file = File::options()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)
                 .with_context(|| format!("creating {}", path.display()))?;
-            crate::copy(&mut reader, &mut file).map_err(|error| {
+            let mut out = nested::Counted::new(&file, budget);
+            let size = crate::copy(&mut reader, &mut out).map_err(|error| {
                 Error::from(error)
                     .in_archive(&self.path)
                     .at_member(Path::new(&name))
             })?;
+            out.keep();
             if let Some((seconds, nanos)) = record.time(Time::Modified) {
                 let when = if seconds >= 0 {
                     std::time::UNIX_EPOCH + std::time::Duration::new(seconds as u64, nanos)
@@ -734,10 +810,10 @@ impl ArchiveIndex {
                 };
                 let _ = file.set_modified(when);
             }
-            Ok(path)
+            Ok((path, size))
         })();
         match copied {
-            Ok(path) => Ok(TempMember::new(path, dir, session)),
+            Ok((path, size)) => Ok((TempMember::new(path, dir, session), size)),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 Err(error)
@@ -1044,6 +1120,8 @@ mod tests {
                 before: OnceLock::new(),
                 guessed,
                 chosen: None,
+                nesting: nested::Nesting::outermost(&OpenOptions::default()),
+                _spool: None,
             };
             let id = index
                 .entries()

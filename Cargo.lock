@@ -819,26 +819,59 @@ dependencies = [
 ]
 
 [[package]]
-name = "xc"
+name = "xc-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bzip2",
- "cap-std",
- "cc",
  "clap",
  "console",
  "filetime",
  "flate2",
  "indicatif",
  "libc",
- "parse_datetime",
- "pkg-config",
- "rustix",
- "shlex",
  "tar",
  "tempfile",
  "xattr",
+ "xc-core",
+ "xct",
+ "zstd",
+]
+
+[[package]]
+name = "xc-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bzip2",
+ "cap-std",
+ "filetime",
+ "flate2",
+ "libc",
+ "pkg-config",
+ "rustix",
+ "tar",
+ "tempfile",
+ "xattr",
+ "xz2",
+ "zstd",
+]
+
+[[package]]
+name = "xct"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bzip2",
+ "cap-std",
+ "cc",
+ "filetime",
+ "flate2",
+ "libc",
+ "parse_datetime",
+ "shlex",
+ "tar",
+ "tempfile",
+ "xc-core",
  "xz2",
  "zstd",
 ]

@@ -58,7 +58,7 @@ development files. On Debian or Ubuntu, the build packages include
 
 ```sh
 cargo build --release --locked
-cargo install --path . --locked
+cargo install --path crates/xc-cli --locked
 ```
 
 `cargo install` installs the binaries only. To install the man pages
@@ -73,7 +73,7 @@ If it is installed under a custom prefix, make its `.pc` file visible via
 `PKG_CONFIG_PATH` and its shared library visible to the runtime linker.
 
 ```sh
-cargo install --path . --locked --features experimental-bzip3
+cargo install --path crates/xc-cli --locked --features experimental-bzip3
 ```
 
 The build is opt-in and links libbzip3 dynamically. It does not need the

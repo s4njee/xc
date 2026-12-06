@@ -1,0 +1,195 @@
+//! The xc archive engine: formats, codecs, the entry model, walking and
+//! extraction.
+//!
+//! The engine never writes to the terminal, installs no signal handler and
+//! never exits the process. Progress goes to a [`progress::Observer`],
+//! warnings to a [`diagnostics`] handler, and interruption is requested with
+//! [`request_interrupt`]. Every public item is unstable until the API
+//! stability policy (backlog API-10) says otherwise; see
+//! `docs/adr/0005-versioning.md`.
+
+pub mod archive;
+pub mod codec;
+pub mod diagnostics;
+pub mod entry;
+pub mod mutation;
+#[cfg(feature = "libarchive")]
+mod native;
+pub mod progress;
+pub mod tarball;
+
+use anyhow::{Context, Result, bail};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask running operations to stop at their next check. This only performs a
+/// lock-free atomic store, so a signal handler may call it.
+///
+/// The flag is process-wide and is never reset. Per-job cancellation
+/// replaces it in backlog story API-3.
+pub fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+pub fn check_interrupt() -> io::Result<()> {
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        // std::io::copy retries Interrupted errors.
+        Err(io::Error::other("interrupted"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub fn open_input(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
+    let reader: Box<dyn Read> = if path == Path::new("-") {
+        Box::new(io::stdin())
+    } else {
+        Box::new(File::open(path).with_context(|| format!("opening {}", path.display()))?)
+    };
+    Ok(BufReader::new(reader))
+}
+
+pub fn probe<R: Read>(mut input: R) -> Result<(Vec<u8>, impl Read)> {
+    let mut prefix = Vec::with_capacity(8);
+    (&mut input).take(8).read_to_end(&mut prefix)?;
+    Ok((prefix.clone(), io::Cursor::new(prefix).chain(input)))
+}
+
+/// Where [`write_output`] sends an archive or stream.
+pub enum Sink<'a> {
+    /// A named file, published atomically through a temporary file in the
+    /// same directory. A failure or interruption leaves any old file alone.
+    File(&'a Path),
+    /// A stream the caller owns, such as standard output. Bytes already
+    /// written cannot be taken back.
+    Stream {
+        writer: &'a mut dyn Write,
+        /// The device and inode of the regular file the stream writes to,
+        /// if any, so that a walk can leave the archive out of itself.
+        /// See [`file_identity`].
+        file: Option<(u64, u64)>,
+    },
+}
+
+impl Sink<'_> {
+    /// The regular file this sink writes to, as a (device, inode) pair.
+    pub fn stream_file(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::File(_) => None,
+            Self::Stream { file, .. } => *file,
+        }
+    }
+
+    /// The named destination, if any.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Stream { .. } => None,
+        }
+    }
+}
+
+pub fn write_output(
+    sink: Sink<'_>,
+    overwrite: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let dest = match sink {
+        Sink::Stream { writer, .. } => {
+            write(&mut *writer)?;
+            writer.flush()?;
+            check_interrupt()?;
+            return Ok(());
+        }
+        Sink::File(dest) => dest,
+    };
+    if !overwrite && fs::symlink_metadata(dest).is_ok() {
+        bail!(
+            "{} already exists (use --overwrite to replace it)",
+            dest.display()
+        );
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent_of(dest))
+        .with_context(|| format!("creating temporary output for {}", dest.display()))?;
+    write(tmp.as_file_mut())?;
+    tmp.as_file_mut().flush()?;
+    check_interrupt()?;
+    let persisted = if overwrite {
+        tmp.persist(dest)
+    } else {
+        tmp.persist_noclobber(dest)
+    };
+    // PersistError owns the temporary file. Drop it here, even if a CLI
+    // reports the error and exits without running its remaining destructors.
+    persisted
+        .map_err(|error| error.error)
+        .with_context(|| format!("publishing {}", dest.display()))?;
+    Ok(())
+}
+
+/// The (device, inode) pair of `fd` when it is open on a regular file, such
+/// as a standard output redirected to the archive being written.
+pub fn file_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    let fd = fd.try_clone_to_owned().ok()?;
+    let metadata = File::from(fd).metadata().ok()?;
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
+pub fn canonical_output(dest: &Path) -> Result<Option<PathBuf>> {
+    if dest == Path::new("-") {
+        Ok(None)
+    } else {
+        let name = dest.file_name().context("archive must be a file")?;
+        Ok(Some(fs::canonicalize(parent_of(dest))?.join(name)))
+    }
+}
+
+pub fn copy(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u64> {
+    let mut count = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_interrupt()?;
+        let n = match input.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(count);
+        }
+        output.write_all(&buf[..n])?;
+        count += n as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_archive_publication_does_not_clobber_a_late_destination() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join("archive");
+        let result = write_output(Sink::File(&destination), false, |output| {
+            output.write_all(b"unpublished archive")?;
+            assert!(!destination.exists());
+            fs::write(&destination, b"late file")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(destination)?, b"late file");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+}

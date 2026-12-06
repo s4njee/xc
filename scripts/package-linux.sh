@@ -25,7 +25,7 @@ case "$epoch" in
         ;;
 esac
 version=$(cargo metadata --locked --no-deps --format-version 1 |
-    python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "xc"))')
+    python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "xc-cli"))')
 name="xc-$version-$rust_host"
 target_dir=${CARGO_TARGET_DIR:-"$root/target"}
 
@@ -41,7 +41,7 @@ install -m 644 man/xc.1 man/xct.1 "$bundle/share/man/man1/"
 install -m 644 README.md plan.md "$docs/"
 install -m 644 docs/*.md docs/*.tsv "$docs/docs/"
 install -m 644 bench/streaming.py bench/xc_progress.py bench/waitrss.c "$docs/bench/"
-install -m 644 tests/fixtures/README.md tests/fixtures/libarchive-COPYING "$docs/tests/fixtures/"
+install -m 644 crates/xc-cli/tests/fixtures/README.md crates/xc-cli/tests/fixtures/libarchive-COPYING "$docs/tests/fixtures/"
 
 {
     printf 'Package: %s\nTarget: %s\n' "$name" "$rust_host"

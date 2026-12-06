@@ -49,7 +49,7 @@ while RARLAB runs and reports the payload-to-archive sizes after validation.
   directory without needing large source files.
 - The 7-Zip tests verify solid and non-solid reference archives with multiple
   files, as well as independent verification and extraction of `xc` output.
-- Checked-in [legacy and modern RAR fixtures](../tests/fixtures/README.md)
+- Checked-in [legacy and modern RAR fixtures](../crates/xc-cli/tests/fixtures/README.md)
   exercise both readers with no `rar` on PATH. If RARLAB is installed, the
   suite also exchanges RAR5 archives in both directions. A fake helper
   exercises cancellation and output preservation independently of RARLAB.

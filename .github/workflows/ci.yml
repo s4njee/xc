@@ -27,9 +27,21 @@ jobs:
       - name: Format
         run: cargo +${{ matrix.rust }} fmt --all -- --check
       - name: Lint
-        run: cargo +${{ matrix.rust }} clippy --locked --all-targets -- -D warnings
+        run: cargo +${{ matrix.rust }} clippy --locked --workspace --all-targets -- -D warnings
+      - name: Lint trimmed feature sets
+        run: |
+          cargo +${{ matrix.rust }} clippy --locked -p xc-core --no-default-features --all-targets -- -D warnings
+          cargo +${{ matrix.rust }} clippy --locked -p xc-core --no-default-features --features libarchive --all-targets -- -D warnings
+          cargo +${{ matrix.rust }} clippy --locked -p xc-cli --no-default-features --all-targets -- -D warnings
+      - name: Keep CLI and terminal crates out of the engine
+        run: |
+          if cargo +${{ matrix.rust }} tree --locked -p xc-core -e normal --prefix none |
+              grep -E '^(clap|indicatif|console|shlex) '; then
+            echo '::error::xc-core depends on a CLI or terminal crate'
+            exit 1
+          fi
       - name: Test
-        run: cargo +${{ matrix.rust }} test --locked --all-targets -- --nocapture
+        run: cargo +${{ matrix.rust }} test --locked --workspace --all-targets -- --nocapture
       - name: Test the experimental bzip3 codec against upstream
         if: matrix.rust == 'stable'
         run: |
@@ -47,8 +59,8 @@ jobs:
           export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
           export PATH="$prefix/bin:$PATH"
-          cargo +stable clippy --locked --all-targets --features experimental-bzip3 -- -D warnings
-          cargo +stable test --locked --all-targets --features experimental-bzip3 bzip3 -- --nocapture
+          cargo +stable clippy --locked --workspace --all-targets --features experimental-bzip3 -- -D warnings
+          cargo +stable test --locked --workspace --all-targets --features experimental-bzip3 bzip3 -- --nocapture
       - name: Package and smoke-test the installed commands
         if: matrix.rust == 'stable'
         env:

@@ -156,6 +156,11 @@ once, written down, and not relitigated per story.
 
 **Done when:** each ADR is merged and linked from the README.
 
+**Progress (2026-12-06).** The five decisions above are recorded as accepted
+ADRs 0001–0005 in [`docs/adr/`](docs/adr/README.md), with the recommended
+choice in each, plus ADR 0006 for the workspace layout of FND-3. The README
+links the index. Remaining: merge.
+
 ### FND-3 — Split the workspace: engine, `xc`, `xct` · P0 · L
 
 **Why:** the library crate today contains the `xct` frontend, terminal
@@ -178,6 +183,37 @@ command lines.
 - A lint test fails the build if `xc-core` contains `println!`, `eprintln!`,
   `io::stdout()`, `io::stderr()`, `process::exit` or `sigaction`.
 - All existing tests still pass, unchanged in what they assert.
+
+**Progress (2026-12-06).** Done in the working tree, not yet merged. The
+repository is a virtual workspace of `crates/xc-core`, `crates/xct` and
+`crates/xc-cli` ([ADR 0006](docs/adr/0006-workspace-layout.md)).
+
+- `cargo tree -p xc-core -e normal` has no `clap`, `indicatif`, `console`
+  or `shlex`; CI fails if one appears. (`shlex` still reaches the engine's
+  *build* graph through `cc`, a build dependency of the C codec crates.)
+- `crates/xc-core/tests/no_terminal_output.rs` fails the build on
+  `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `io::stdout()`,
+  `io::stderr()`, `process::exit`, `process::abort`, `sigaction` or
+  `libc::signal` in engine source outside unit tests.
+- The same 203 tests pass, plus the lint test, on 1.85.1 and stable; the
+  Linux bundle builds and its smoke test passes.
+- Progress goes to a `progress::Observer`; the `indicatif` renderer moved to
+  `xc-cli`. Engine warnings are typed `diagnostics::Warning`s that `xct`
+  prints with the old wording. Stream output is a caller-supplied
+  `Sink::Stream`, and SIGINT handling moved to `xc-cli`, which calls
+  `xc_core::request_interrupt`.
+- Features: `libarchive` and `rar-create` (`xc-core`, default on), `tape`
+  (`xct`, default on, which compiles the tape ioctls out when off). The
+  bzip3 feature keeps its `experimental-bzip3` name, because a test, the man
+  page and the docs use it.
+- Both programs are built by `xc-cli`, so its integration tests can run `xc`
+  and `xct` together; `crates/xct` is the frontend library.
+
+Left for later stories: the warning handler and interrupt flag are still
+process-wide (API-2, API-3); the RAR helper's stderr is still inherited from
+the process (API-5); `Format::capabilities` does not yet say when a feature
+is compiled out (API-8); engine items that `xct` needed are now `pub` and
+unstable until API-10.
 
 ---
 

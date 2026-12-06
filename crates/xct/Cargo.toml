@@ -1,0 +1,32 @@
+[package]
+name = "xct"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The GNU tar compatible frontend of xc, as a library; the xct program is built by xc-cli"
+
+[features]
+default = ["libarchive", "rar-create", "tape"]
+libarchive = ["xc-core/libarchive"]
+rar-create = ["xc-core/rar-create"]
+experimental-bzip3 = ["xc-core/experimental-bzip3"]
+# Linux tape devices (magnetic tape ioctls). Ignored on other systems.
+tape = []
+
+[dependencies]
+xc-core.workspace = true
+anyhow.workspace = true
+bzip2.workspace = true
+cap-std.workspace = true
+filetime.workspace = true
+flate2.workspace = true
+libc.workspace = true
+parse_datetime.workspace = true
+shlex.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+xz2.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+cc = "1"

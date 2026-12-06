@@ -155,11 +155,11 @@ for rmt_server in /usr/libexec/rmt /usr/lib/tar/rmt /usr/sbin/rmt-tar /etc/rmt; 
     fi
 done
 
-xc list "$root/tests/fixtures/rar4.rar" > members
+xc list "$root/crates/xc-cli/tests/fixtures/rar4.rar" > members
 grep -Fxq test.txt members
-xc list "$root/tests/fixtures/rar5.rar" > members
+xc list "$root/crates/xc-cli/tests/fixtures/rar5.rar" > members
 grep -Fxq test.bin members
-xc extract "$root/tests/fixtures/rar5.rar" -C out-rar5
+xc extract "$root/crates/xc-cli/tests/fixtures/rar5.rar" -C out-rar5
 test -s out-rar5/test.bin
 if command -v rar >/dev/null 2>&1; then
     "$prefix/bin/xc" --progress=never create xc.rar payload.txt

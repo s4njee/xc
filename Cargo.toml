@@ -1,16 +1,15 @@
-[package]
-name = "xc"
+[workspace]
+resolver = "3"
+members = ["crates/xc-core", "crates/xct", "crates/xc-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A multi-format archiver and a GNU tar command-line compatibility tool"
 
-[workspace]
-
-[features]
-experimental-bzip3 = ["dep:pkg-config"]
-
-[dependencies]
+[workspace.dependencies]
+xc-core = { path = "crates/xc-core", default-features = false }
+xct = { path = "crates/xct", default-features = false }
 anyhow = "1"
 bzip2 = "0.6"
 cap-std = "4"
@@ -28,7 +27,3 @@ tempfile = "3"
 xz2 = "0.1"
 xattr = "1.7"
 zstd = "0.13"
-
-[build-dependencies]
-cc = "1"
-pkg-config = { version = "0.3", optional = true }

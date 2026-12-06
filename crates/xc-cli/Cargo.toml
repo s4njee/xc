@@ -1,0 +1,39 @@
+[package]
+name = "xc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The xc archiver and the xct GNU tar compatibility tool"
+
+[[bin]]
+name = "xc"
+path = "src/main.rs"
+
+[[bin]]
+name = "xct"
+path = "src/bin/xct.rs"
+
+[features]
+default = ["libarchive", "rar-create", "tape"]
+libarchive = ["xc-core/libarchive", "xct/libarchive"]
+rar-create = ["xc-core/rar-create", "xct/rar-create"]
+experimental-bzip3 = ["xc-core/experimental-bzip3", "xct/experimental-bzip3"]
+tape = ["xct/tape"]
+
+[dependencies]
+xc-core.workspace = true
+xct.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+console.workspace = true
+indicatif.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+filetime.workspace = true
+flate2.workspace = true
+libc.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+xattr.workspace = true
+zstd.workspace = true

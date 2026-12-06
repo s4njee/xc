@@ -87,7 +87,7 @@ cargo build --release --locked
 ```
 
 ```bash
-cargo install --path . --locked
+cargo install --path crates/xc-cli --locked
 ```
 
 That installs both `xc` and `xct`. Man pages are in [`man/`](man).
@@ -104,6 +104,7 @@ verifying and installing it, and the runtime libraries it needs.
 |---|---|
 | Creating RAR archives | RARLAB's `rar` on your `PATH`. Reading RAR never needs it. |
 | bzip3 (`.bz3`, `.tar.bz3`) | Build with `--features experimental-bzip3` and shared libbzip3 1.5.5+ |
+| A smaller build | `--no-default-features` drops ZIP, 7z and RAR (`libarchive`), RAR creation (`rar-create`) and Linux tape devices (`tape`); add back the ones you want with `--features` |
 | Legacy tar filters in `xct` (`-Z`, `--lzip`, `--lzma`, `--lzop`) | The matching program on your `PATH` |
 
 ## Formats
@@ -320,23 +321,26 @@ checksums and metadata. See the [interoperability matrix](docs/interoperability.
 ## Project layout
 
 ```text
-src/bin/        the xc and xct entry points
-src/archive.rs  format selection, capabilities, create and visit
-src/codec*      gzip, bzip2, xz, zstd and bzip3 filters
-src/native.rs   libarchive adapter for ZIP, 7z and RAR, and the RARLAB helper
-src/entry*      source walk, confined extraction, backups, restore policies
-src/tarball*    tar records: GNU, PAX, sparse, volumes, metadata
-src/tarcli*     the GNU tar command line behind xct
-src/progress.rs the current-file and total progress display
-tests/          CLI, pseudo-terminal and interoperability tests, fixtures
-docs/           format matrix, backend contracts, xct behaviour guides
-bench/          progress and streaming benchmarks
+crates/xc-core/   the engine library: no terminal output, signals or exit
+  archive.rs      format selection, capabilities, create and visit
+  codec*          gzip, bzip2, xz, zstd and bzip3 filters
+  native.rs       libarchive adapter for ZIP, 7z and RAR, and the RARLAB helper
+  entry*          source walk, confined extraction, backups, restore policies
+  tarball*        tar records: GNU, PAX, sparse, volumes, metadata
+  progress.rs     progress observers; diagnostics.rs, engine warnings
+crates/xct/       the GNU tar command line behind xct, tape and RMT, C shims
+crates/xc-cli/    the xc and xct programs and the terminal progress display
+  tests/          CLI, pseudo-terminal and interoperability tests, fixtures
+docs/             format matrix, backend contracts, xct behaviour guides
+docs/adr/         architecture decisions for the embeddable engine
+bench/            progress and streaming benchmarks
 ```
 
 ## Documentation
 
 - **[Format matrix](docs/formats.md)** and **[container backends](docs/container-backends.md)**
 - **[Shared archive interface](docs/archive-engine.md)**
+- **[Architecture decisions](docs/adr/README.md)** for the embeddable engine and the GUI
 - **[Installation](docs/install.md)**
 - **[Interoperability matrix](docs/interoperability.md)** and **[performance](docs/performance.md)**
 - **[GNU tar compatibility inventory](docs/xct-compatibility.md)** for `xct`

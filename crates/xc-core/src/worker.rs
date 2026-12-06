@@ -10,6 +10,27 @@
 //! The two processes speak newline-delimited JSON ([`ToWorker`],
 //! [`FromWorker`]), described in `docs/worker.md`. [`serve`] is the worker's
 //! side; the `xc worker` command runs it on standard input and output.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use xc_core::job::{Request, Test};
+//! use xc_core::worker::{Limits, Worker};
+//!
+//! let worker = Worker::new("xc")
+//!     .args(["worker"])
+//!     .limits(Limits { memory_bytes: Some(2 << 30), cpu_seconds: Some(600) })
+//!     .idle_timeout(Some(Duration::from_secs(30)));
+//! let job = worker.start(Request::Test(Test { archive: "untrusted.zip".into() }))?;
+//! while let Some(event) = job.events().recv() {
+//!     // The same events, and questions, as a job in this process.
+//!     let _ = event;
+//! }
+//! let result = job.wait();
+//! println!("{:?}", result.status);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::error::Context;
 use crate::job::{Control, Engine, JobControl, JobHandle, JobId, JobResult, NO_STDOUT, Request};
@@ -40,19 +61,25 @@ pub const MAX_FRAME: usize = 16 << 20;
 pub enum ToWorker {
     /// The first message: the client's protocol version.
     Hello {
+        /// The client's protocol version, [`PROTOCOL`].
         protocol: u32,
     },
     /// The second: the one job this worker runs.
     Start {
+        /// What to do.
         request: Request,
         /// See [`questions::Options::timeout`].
         #[serde(default)]
         question_timeout_ms: Option<u64>,
     },
+    /// Answer a question the job asked.
     Answer {
+        /// The question's ID.
         question: QuestionId,
+        /// The answer.
         answer: Answer,
     },
+    /// Cancel the job.
     Cancel,
 }
 
@@ -63,24 +90,32 @@ pub enum ToWorker {
 pub enum FromWorker {
     /// The reply to `hello`: the worker's protocol and xc version.
     Hello {
+        /// The worker's protocol version.
         protocol: u32,
+        /// The worker's xc version.
         version: String,
     },
     /// The worker cannot go on, such as for another protocol version or a
     /// malformed message, and exits.
     Refused {
+        /// Why.
         error: ErrorReport,
     },
+    /// An event of the job.
     Event {
+        /// The event.
         event: Event,
     },
     /// An answer the job did not take; the question stays open.
     AnswerRefused {
+        /// The question.
         question: QuestionId,
+        /// Why the job did not take the answer.
         error: ErrorReport,
     },
     /// The job's result. The last message.
     Result {
+        /// The result.
         result: JobResult,
     },
 }
@@ -271,6 +306,7 @@ impl Worker {
         self
     }
 
+    /// Apply `limits` to each worker process.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -285,6 +321,7 @@ impl Worker {
         self
     }
 
+    /// Start `request` in a new worker process, like [`Engine::start`].
     pub fn start(&self, request: Request) -> Result<JobHandle> {
         self.start_with(request, questions::Options::default())
     }

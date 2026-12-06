@@ -8,6 +8,24 @@
 //! Request validation ([`crate::job::Request::validate`]) checks requests
 //! against the same data, and the format matrix in `docs/formats.md` is
 //! generated from it, so the three cannot disagree.
+//!
+//! # Example
+//!
+//! ```
+//! use xc_core::archive::Format;
+//! use xc_core::codec::Filter;
+//!
+//! let gzip = Format::Tar(Filter::Gzip).support();
+//! assert!(gzip.create.is_available());
+//! let levels = gzip.levels.expect("gzip takes levels");
+//! assert!(levels.contains(9) && !levels.contains(42));
+//!
+//! // What the RAR offer depends on: the build and an installed `rar`.
+//! let rar = Format::Rar.support();
+//! if !rar.create.is_available() {
+//!     println!("RAR creation is off: {:?}", rar.create);
+//! }
+//! ```
 
 use crate::archive::{Format, Metadata, ReadAccess, WriteAccess};
 use crate::codec::Filter;
@@ -24,18 +42,22 @@ use std::process::{Command, Stdio};
 #[serde(tag = "status", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Availability {
+    /// It can be done.
     Available,
     /// This build was compiled without the Cargo feature that provides it.
     NotInBuild {
+        /// The Cargo feature that provides it.
         feature: String,
     },
     /// It needs an external program that is not installed.
     HelperMissing {
+        /// The program's name.
         helper: String,
     },
     /// The format allows it, but xc does not do it yet. `story` is the
     /// backlog story that adds it.
     NotImplemented {
+        /// The backlog story, such as `ENC-1`.
         story: String,
     },
     /// The format cannot do it.
@@ -43,6 +65,7 @@ pub enum Availability {
 }
 
 impl Availability {
+    /// Whether it can be done now.
     pub fn is_available(&self) -> bool {
         matches!(self, Self::Available)
     }
@@ -63,14 +86,18 @@ impl Availability {
 /// The compression levels a format accepts when it is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Levels {
+    /// The lowest level.
     pub min: u32,
+    /// The highest level.
     pub max: u32,
     /// The level used when a request gives none.
     pub default: u32,
+    /// What a level measures.
     pub unit: LevelUnit,
 }
 
 impl Levels {
+    /// Whether `level` is accepted.
     pub fn contains(self, level: u32) -> bool {
         (self.min..=self.max).contains(&level)
     }
@@ -78,6 +105,7 @@ impl Levels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// What a compression level measures.
 pub enum LevelUnit {
     /// Higher is smaller and slower.
     Effort,
@@ -123,16 +151,22 @@ pub enum WriteTo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attribute {
+    /// Permission bits.
     Mode,
+    /// The modification time.
     ModifiedTime,
+    /// The owning user and group.
     Owner,
+    /// Symbolic links, as links.
     Symlinks,
+    /// Hard links, as links rather than copies.
     Hardlinks,
 }
 
 /// An external program a format needs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Helper {
+    /// The program's name, such as `rar`.
     pub name: String,
     /// Where it was found; none when it is missing or was not looked for.
     pub path: Option<PathBuf>,
@@ -143,23 +177,35 @@ pub struct Helper {
 /// Everything a format can do here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Support {
+    /// The format described.
     pub format: Format,
+    /// Creating an archive.
     pub create: Availability,
+    /// Listing its members.
     pub list: Availability,
+    /// Extracting it.
     pub extract: Availability,
+    /// Testing its integrity.
     pub test: Availability,
+    /// Adding, removing or renaming members in place.
     pub edit: Availability,
     /// Converting another archive into this format.
     pub convert: Availability,
+    /// Reading encrypted archives or members.
     pub read_encrypted: Availability,
+    /// Creating encrypted archives.
     pub write_encrypted: Availability,
+    /// Archives split into volumes.
     pub volumes: Availability,
     /// Levels for create and convert; none when the format takes no level.
     pub levels: Option<Levels>,
     /// The compression methods xc writes.
     pub methods: Vec<String>,
+    /// Whether the archives xc writes are solid.
     pub solid: Solid,
+    /// What a job can read the format from.
     pub read_from: ReadFrom,
+    /// How a job writes it.
     pub write_to: WriteTo,
     /// Metadata xc restores when it extracts.
     pub read_metadata: Vec<Attribute>,
@@ -173,9 +219,13 @@ pub struct Support {
 /// [`Format::support_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Build {
+    /// The `libarchive` feature: ZIP, 7z and RAR.
     pub libarchive: bool,
+    /// The `rar-create` feature: creating RAR with RARLAB `rar`.
     pub rar_create: bool,
+    /// The `experimental-bzip3` feature.
     pub bzip3: bool,
+    /// Whether RARLAB `rar` is installed.
     pub rar: HelperState,
 }
 
@@ -184,7 +234,9 @@ pub struct Build {
 pub enum HelperState {
     /// Not looked for. Operations that need it count as available.
     Unknown,
+    /// Looked for and not found.
     Missing,
+    /// Found, with its path and version.
     Found(Helper),
 }
 
@@ -429,10 +481,13 @@ impl Format {
 /// An archive on disk and what can be done with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveSupport {
+    /// The archive's format, from its contents.
     pub format: Format,
     /// Whether the archive is a regular file, which formats that need
     /// seeking require.
     pub seekable: bool,
+    /// What can be done with it. A format that needs seeking, on a pipe, cannot
+    /// be listed, extracted or tested.
     pub support: Support,
 }
 
@@ -560,6 +615,7 @@ pub fn markdown_matrix() -> String {
 }
 
 impl Solid {
+    /// A short English label, as the format matrix shows it.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Never => "no",
@@ -569,6 +625,7 @@ impl Solid {
 }
 
 impl ReadFrom {
+    /// A short English label, as the format matrix shows it.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Stream => "any stream",
@@ -578,6 +635,7 @@ impl ReadFrom {
 }
 
 impl WriteTo {
+    /// A short English label, as the format matrix shows it.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Stream => "any stream",
@@ -588,6 +646,7 @@ impl WriteTo {
 }
 
 impl Attribute {
+    /// A short English label, as the format matrix shows it.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Mode => "mode",

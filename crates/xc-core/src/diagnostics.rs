@@ -5,6 +5,24 @@
 //! Without a handler, warnings are dropped. Like cancellation, the handler
 //! belongs to the thread that runs the job, so concurrent jobs never see
 //! each other's warnings.
+//!
+//! # Example
+//!
+//! ```
+//! use std::cell::RefCell;
+//! use std::rc::Rc;
+//! use xc_core::diagnostics::{self, Warning};
+//!
+//! let seen = Rc::new(RefCell::new(Vec::new()));
+//! let sink = seen.clone();
+//! diagnostics::scope(
+//!     move |warning: &Warning| sink.borrow_mut().push(format!("{warning:?}")),
+//!     || {
+//!         // Run engine work here; its warnings reach the handler.
+//!     },
+//! );
+//! assert!(seen.borrow().is_empty());
+//! ```
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,23 +34,35 @@ use std::rc::Rc;
 #[non_exhaustive]
 pub enum Warning {
     /// A walk found the archive being written among its inputs and left it out.
-    ArchiveContainsItself { path: PathBuf },
+    ArchiveContainsItself {
+        /// The archive, as the walk found it.
+        path: PathBuf,
+    },
     /// A walk did not descend into a directory on another filesystem.
-    OtherFilesystem { path: PathBuf },
+    OtherFilesystem {
+        /// The directory not entered.
+        path: PathBuf,
+    },
     /// Reading a file's SELinux context failed. `call` names the operation
     /// as GNU tar reports it, such as `lgetfileconat`.
     SelinuxRead {
+        /// The file.
         path: PathBuf,
+        /// The call that failed.
         #[serde(deserialize_with = "crate::interned::deserialize")]
         call: crate::interned::Name,
+        /// The operating system's message.
         reason: String,
     },
     /// Restoring a file's SELinux context failed. `call` names the operation
     /// as GNU tar reports it, such as `setfileconat`.
     SelinuxWrite {
+        /// The file.
         path: PathBuf,
+        /// The call that failed.
         #[serde(deserialize_with = "crate::interned::deserialize")]
         call: crate::interned::Name,
+        /// The operating system's message.
         reason: String,
     },
 }

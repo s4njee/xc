@@ -11,6 +11,27 @@
 //! current for the duration of a call; work started outside any scope can
 //! never be cancelled. Cancelling one token never affects work that runs
 //! under another.
+//!
+//! # Example
+//!
+//! ```
+//! use xc_core::cancel::{self, CancelToken};
+//!
+//! let token = CancelToken::new();
+//! let worker = token.clone();
+//! let done = std::thread::spawn(move || {
+//!     cancel::scope(&worker, || loop {
+//!         // Engine work checks the current token as it goes.
+//!         if let Err(error) = cancel::check() {
+//!             return error;
+//!         }
+//!         std::thread::yield_now();
+//!     })
+//! });
+//! token.cancel();
+//! let error = done.join().unwrap();
+//! assert!(cancel::is_cancelled(&error.into()));
+//! ```
 
 use std::cell::RefCell;
 use std::fmt;
@@ -23,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
+    /// A token that is not cancelled.
     pub fn new() -> Self {
         Self::default()
     }
@@ -33,6 +55,7 @@ impl CancelToken {
         self.0.store(true, Ordering::Relaxed);
     }
 
+    /// Whether [`CancelToken::cancel`] was called on this token or a clone.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }

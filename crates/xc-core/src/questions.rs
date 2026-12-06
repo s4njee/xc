@@ -3,10 +3,61 @@
 //! Some decisions belong to the user: what to do about a file that already
 //! exists, which password to try, whether to go ahead with a risky action.
 //! A job started with [`crate::job::Engine::start`] asks by sending an
-//! [`Event::Question`](crate::progress::Event::Question) and waits until the
+//! [`Event::Question`] and waits until the
 //! caller calls [`crate::job::JobHandle::answer`], the job is cancelled, or
 //! the caller's timeout passes. A caller that cannot answer, such as the
 //! CLI, sets a policy in the request instead, and nothing is asked.
+//!
+//! # Example
+//!
+//! Extract over an existing file and answer the question about it.
+//!
+//! ```
+//! use xc_core::job::{Create, Engine, Extract, Request, Status};
+//! use xc_core::progress::Event;
+//! use xc_core::questions::{Answer, OnConflict, QuestionKind, Resolution, Scope};
+//!
+//! let dir = tempfile::tempdir()?;
+//! let source = dir.path().join("a.txt");
+//! std::fs::write(&source, "new")?;
+//! let archive = dir.path().join("a.tar");
+//! let engine = Engine::new();
+//! engine
+//!     .run(Request::Create(Create {
+//!         archive: archive.clone(),
+//!         sources: vec![source],
+//!         format: None,
+//!         level: None,
+//!         overwrite: false,
+//!     }))
+//!     .into_outcome()?;
+//!
+//! let out = dir.path().join("out");
+//! std::fs::create_dir(&out)?;
+//! std::fs::write(out.join("a.txt"), "old")?;
+//! let job = engine.start(Request::Extract(Extract {
+//!     archive,
+//!     destination: out.clone(),
+//!     conflicts: OnConflict::Ask,
+//!     strip_components: dir.path().components().count() - 1,
+//!     members: vec![],
+//!     keep_going: false,
+//! }))?;
+//! while let Some(event) = job.events().recv() {
+//!     if let Event::Question(question) = event {
+//!         let QuestionKind::Conflict(conflict) = &question.kind else { unreachable!() };
+//!         assert_eq!(conflict.path, std::path::Path::new("a.txt"));
+//!         // Keep both, for this file only. A wrong answer is refused, and
+//!         // the question stays open.
+//!         let answer = Answer::Conflict { resolution: Resolution::KeepBoth, scope: Scope::Item };
+//!         job.answer(question.id, answer)?;
+//!     }
+//! }
+//! assert_eq!(job.wait().status, Status::Succeeded);
+//! assert_eq!(std::fs::read_to_string(out.join("a.txt"))?, "old");
+//! assert_eq!(std::fs::read_to_string(out.join("a (1).txt"))?, "new");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::cancel;
 use crate::progress::{Event, Observer};
@@ -28,14 +79,17 @@ pub struct QuestionId(pub u64);
 /// A question and the information needed to answer it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
+    /// Identifies the question when it is answered.
     pub id: QuestionId,
     #[serde(flatten)]
+    /// What is asked.
     pub kind: QuestionKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "question", rename_all = "snake_case")]
 #[non_exhaustive]
+/// What a question asks.
 pub enum QuestionKind {
     /// Something already exists where an entry is about to be written.
     /// Answer with [`Answer::Conflict`].
@@ -44,17 +98,21 @@ pub enum QuestionKind {
     /// [`Answer::Password`] or [`Answer::Skip`]. No format asks this yet
     /// (backlog ENC-1).
     Password {
+        /// The encrypted archive.
         archive: PathBuf,
         /// The member, or none when the archive's headers are encrypted.
         member: Option<PathBuf>,
         /// 1 for the first try; more after a wrong password.
         attempt: u32,
+        /// Whether the archive's member names are encrypted too.
         headers_encrypted: bool,
     },
     /// A policy-gated action needs the user's consent. Answer with
     /// [`Answer::Confirm`].
     Confirmation {
+        /// What the job would do.
         action: Action,
+        /// The entry it concerns.
         path: PathBuf,
         /// What will happen, in English.
         message: String,
@@ -77,7 +135,9 @@ pub enum Action {
 pub struct Conflict {
     /// The path, relative to the destination.
     pub path: PathBuf,
+    /// What is there now.
     pub existing: FileState,
+    /// The entry about to be written.
     pub incoming: FileState,
     /// The name "keep both" would give the incoming entry, relative to the
     /// destination.
@@ -98,24 +158,34 @@ impl Conflict {
 /// The kinds of the two sides of a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConflictKind {
+    /// The kind of what is there now.
     pub existing: FileKind,
+    /// The kind of the entry.
     pub incoming: FileKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// What a path is.
 pub enum FileKind {
+    /// A regular file, or a hard link to one.
     File,
+    /// A directory.
     Directory,
+    /// A symbolic link.
     Symlink,
+    /// Anything else, such as a device or FIFO.
     Other,
 }
 
 /// One side of a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileState {
+    /// What it is.
     pub kind: FileKind,
+    /// Its size in bytes.
     pub size: u64,
+    /// When it was last modified, when known.
     pub modified: Option<Timestamp>,
 }
 
@@ -124,6 +194,7 @@ pub struct FileState {
 pub struct Timestamp {
     /// Seconds since 1970-01-01 UTC.
     pub seconds: i64,
+    /// Nanoseconds past the second.
     pub nanoseconds: u32,
 }
 
@@ -141,18 +212,26 @@ impl From<FileTime> for Timestamp {
 #[serde(tag = "answer", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Answer {
+    /// Settle a [`QuestionKind::Conflict`].
     Conflict {
+        /// What to do.
         resolution: Resolution,
         /// Which later conflicts the resolution also settles.
         #[serde(default)]
         scope: Scope,
     },
-    /// The password to try.
-    Password { password: Secret },
+    /// Answer a [`QuestionKind::Password`].
+    Password {
+        /// The password to try.
+        password: Secret,
+    },
     /// Skip what the question is about.
     Skip,
-    /// Consent, or not, to a [`QuestionKind::Confirmation`].
-    Confirm { yes: bool },
+    /// Answer a [`QuestionKind::Confirmation`].
+    Confirm {
+        /// Whether the action may go ahead.
+        yes: bool,
+    },
 }
 
 /// What to do about a conflict.
@@ -166,9 +245,12 @@ pub enum Resolution {
     Skip,
     /// Write the entry under the question's `keep_both_name`.
     KeepBoth,
-    /// Write the entry under `name`, in the same directory. Only for this
-    /// item.
-    Rename { name: String },
+    /// Write the entry under another name in the same directory. Only for
+    /// this item.
+    Rename {
+        /// The new file name: one component, no `/`.
+        name: String,
+    },
     /// Replace what exists if the entry is newer; otherwise skip.
     ReplaceIfNewer,
     /// Cancel the job.
@@ -198,9 +280,13 @@ pub enum OnConflict {
     /// keeps going).
     #[default]
     Fail,
+    /// Replace what exists ([`Resolution::Replace`]).
     Replace,
+    /// Keep what exists ([`Resolution::Skip`]).
     Skip,
+    /// Keep both ([`Resolution::KeepBoth`]).
     KeepBoth,
+    /// Replace older files only ([`Resolution::ReplaceIfNewer`]).
     ReplaceIfNewer,
     /// Ask the caller each time ([`QuestionKind::Conflict`]).
     Ask,
@@ -212,10 +298,12 @@ pub enum OnConflict {
 pub struct Secret(Vec<u8>);
 
 impl Secret {
+    /// A secret holding `bytes`.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self(bytes.into())
     }
 
+    /// The secret's bytes. Do not keep copies of them.
     pub fn expose(&self) -> &[u8] {
         &self.0
     }

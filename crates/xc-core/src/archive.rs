@@ -17,21 +17,41 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+/// An archive format: a container, and for tar its compression filter.
+///
+/// What a format can do in this build is [`Format::support`].
+///
+/// ```
+/// use std::path::Path;
+/// use xc_core::archive::Format;
+/// use xc_core::codec::Filter;
+///
+/// assert_eq!(Format::from_path(Path::new("a.tar.zst")), Some(Format::Tar(Filter::Zstd)));
+/// assert_eq!(Format::detect(b"PK\x03\x04"), Format::Zip);
+/// assert_eq!(Format::detect(b"\x1f\x8b"), Format::Tar(Filter::Gzip));
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
+    /// A tar archive, through a byte-stream [`Filter`] (`Filter::None` for plain tar).
     Tar(Filter),
+    /// A ZIP archive. Needs the `libarchive` feature.
     Zip,
+    /// A 7z archive. Needs the `libarchive` feature.
     SevenZip,
+    /// A RAR archive. Reading needs the `libarchive` feature; creating also
+    /// needs `rar-create` and RARLAB's `rar` program.
     Rar,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadAccess {
     Stream,
     SeekableFile,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteAccess {
     /// Writes directly to a byte sink, which can be stdout.
@@ -42,6 +62,7 @@ pub enum WriteAccess {
     Staged { helper: &'static str },
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Metadata {
     /// Tar modes, timestamps and links, with extensions controlled by the tar dialect.
@@ -52,6 +73,7 @@ pub enum Metadata {
     StagedFilesAndDirectories,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputProgress {
     /// Counts bytes consumed from each file, even when output is buffered.
@@ -60,6 +82,8 @@ pub enum InputProgress {
     Phases,
 }
 
+// How the frontends drive a format. Callers use [`Format::support`].
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
     pub read: ReadAccess,
@@ -74,6 +98,7 @@ pub struct Capabilities {
 
 /// Containers that libarchive reads, recognized by their signatures. The
 /// detection itself needs no libarchive.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Container {
     Zip,
@@ -106,6 +131,7 @@ const NO_RAR_CREATE: &str =
     "creating RAR archives needs the rar-create feature, which this build has turned off";
 
 impl Format {
+    #[doc(hidden)]
     pub const fn capabilities(self) -> Capabilities {
         use {InputProgress::*, Metadata::*, ReadAccess::SeekableFile, WriteAccess::*};
         match self {
@@ -170,6 +196,9 @@ impl Format {
         filter.check_level(level)
     }
 
+    /// The format a file name's extension names, such as `.tar.gz` or `.7z`,
+    /// ignoring case. `-` (standard input or output) is plain tar. None for
+    /// an extension xc does not know.
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.as_os_str().to_string_lossy().to_ascii_lowercase();
         let suffix = |extensions: &[&str]| extensions.iter().any(|ext| name.ends_with(ext));
@@ -225,6 +254,7 @@ impl Format {
             .map(Some)
     }
 
+    #[doc(hidden)]
     /// Create using XC's atomic publication policy for named destinations.
     /// All current writers accept a stream, but staged writers may emit late.
     pub fn create(
@@ -297,6 +327,7 @@ impl Format {
     }
 }
 
+#[doc(hidden)]
 /// Detect an archive by content and visit entries without materializing
 /// their payloads. The adapter drains and validates any unread data.
 pub fn visit(

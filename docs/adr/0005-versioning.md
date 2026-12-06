@@ -29,3 +29,11 @@ version.
 - **Start at 1.0.** Promises stability the API does not yet have.
 - **No versioning, git revisions only.** Works for one consumer, but gives
   no signal about what changed.
+
+## Follow-up (API-10)
+
+The stability policy is [`docs/api-stability.md`](../api-stability.md). The
+supported modules are `job`, `questions`, `capabilities`, `worker`,
+`progress`, `cancel`, `diagnostics`, `error`, `archive::Format` and
+`codec::Filter`. The rest is `#[doc(hidden)]` and exists for the
+frontends only. `cargo semver-checks` runs in CI against the last `v*` tag.

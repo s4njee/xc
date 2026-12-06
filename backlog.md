@@ -590,6 +590,23 @@ ignores `RLIMIT_AS`).
 - An integration guide covers threading, event ordering, questions, error to
   UX mapping, and cancellation guarantees.
 
+**Progress (2026-12-06).** `xc-core` has `#![deny(missing_docs)]`, and CI
+builds its rustdoc with `-D warnings` and runs its doctests (the main test
+step's `--all-targets` skips them). The supported API is `job`, `questions`,
+`capabilities`, `worker`, `progress`, `cancel`, `diagnostics`, `error`,
+`archive::Format` and `codec::Filter`. The `entry`, `tarball` and `mutation`
+modules and the remaining frontend helpers are `#[doc(hidden)]`, so they are
+outside the docs and outside `cargo semver-checks`
+([docs/api-stability.md](docs/api-stability.md), recorded in ADR 0005).
+Each supported module has a runnable example, and `Format` has one of its
+own. [docs/integration.md](docs/integration.md) covers threads, event order,
+questions, error-to-message mapping and cancellation. A CI job runs
+`cargo semver-checks` against the last `v*` tag. Remaining: not every item
+has an example of its own, only every module; no `v*` tag exists yet, so
+the semver job only prints a notice, and it has not run anywhere
+(`cargo-semver-checks` is not installed here); no changelog exists yet for
+the first release.
+
 ---
 
 ## E2 — Browsing archives

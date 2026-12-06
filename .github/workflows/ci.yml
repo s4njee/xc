@@ -42,6 +42,12 @@ jobs:
           fi
       - name: Test
         run: cargo +${{ matrix.rust }} test --locked --workspace --all-targets -- --nocapture
+      - name: Test the engine's documentation examples
+        run: cargo +${{ matrix.rust }} test --locked -p xc-core --doc
+      - name: Check the engine's documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +${{ matrix.rust }} doc --locked -p xc-core --no-deps
       - name: Test the experimental bzip3 codec against upstream
         if: matrix.rust == 'stable'
         run: |
@@ -78,3 +84,23 @@ jobs:
             target/dist/*.tar.gz.sha256
           compression-level: 0
           if-no-files-found: error
+
+  semver:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tags, to find the last release.
+          fetch-depth: 0
+      - name: Check xc-core's API against the last release
+        run: |
+          tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -z "$tag" ]; then
+            echo '::notice::No v* tag yet, so there is no release to check xc-core against.'
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install --yes libarchive-dev
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-semver-checks --locked
+          cargo +stable semver-checks --package xc-core --baseline-rev "$tag"

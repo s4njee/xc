@@ -16,7 +16,7 @@ and must return quickly. To read events on another thread, use
   `EntryFinished` and `Bytes` events are dropped and counted
   (`Receiver::dropped`). Their counters are cumulative, so the next one
   delivered is still correct.
-- `Totals`, `Phase`, `Warning` and `Finished` are never dropped.
+- `Totals`, `Phase`, `Warning`, `Question` and `Finished` are never dropped.
 
 A test drives a consumer that sleeps 2 ms per event against a job emitting
 thousands of events. The job spends under 1% of its time handing out events.

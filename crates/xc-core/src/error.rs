@@ -13,6 +13,32 @@
 //! cancellation, then a kind the engine assigned explicitly (see the
 //! constructors on [`Error`]), then the operating-system error underneath.
 //! `docs/errors.md` is the contract for consumers.
+//!
+//! # Example
+//!
+//! Turn a failed job into a message for the user.
+//!
+//! ```
+//! use xc_core::ErrorKind;
+//! use xc_core::job::{Engine, Request, Status, Test};
+//!
+//! let result = Engine::new().run(Request::Test(Test {
+//!     archive: "/no/such/archive.tar".into(),
+//! }));
+//! assert_eq!(result.status, Status::Failed);
+//! let report = result.error.expect("a failed job reports its error");
+//! let message = match &report.kind {
+//!     ErrorKind::PasswordRequired => "This archive needs a password.".to_owned(),
+//!     ErrorKind::Corrupt { .. } | ErrorKind::Truncated => "The archive is damaged.".to_owned(),
+//!     ErrorKind::NoSpace => "The disk is full.".to_owned(),
+//!     _ => report.message.clone(),
+//! };
+//! // `code` is stable, for logs and translation tables.
+//! println!("{message} ({})", report.kind.code());
+//! if let Some(hint) = &report.suggestion {
+//!     println!("{hint}");
+//! }
+//! ```
 
 use crate::cancel::Cancelled;
 use serde::{Deserialize, Serialize};
@@ -34,22 +60,33 @@ pub enum ErrorKind {
     /// The format is recognized but this build or operation cannot handle it.
     UnsupportedFormat,
     /// A member uses a compression or encryption method xc cannot handle.
-    UnsupportedMethod { method: String },
+    UnsupportedMethod {
+        /// The method, such as `encryption`.
+        method: String,
+    },
     /// The archive or a member is encrypted and needs a password.
     PasswordRequired,
     /// The password given was wrong.
     WrongPassword,
     /// The archive's structure or data is damaged.
     Corrupt {
+        /// The damaged member, when known.
         entry: Option<PathBuf>,
+        /// The byte offset of the damage, when known (not filled in yet).
         offset: Option<u64>,
     },
     /// The archive or stream ends early.
     Truncated,
     /// A safety limit was reached, such as a size or entry count.
-    LimitExceeded { limit: String },
+    LimitExceeded {
+        /// The limit reached.
+        limit: String,
+    },
     /// A member's path or link would leave the destination.
-    UnsafePath { entry: PathBuf },
+    UnsafePath {
+        /// The member's name.
+        entry: PathBuf,
+    },
     /// The destination already exists and the request does not replace it,
     /// or it changed underneath the job.
     Conflict,
@@ -61,9 +98,12 @@ pub enum ErrorKind {
     /// Reading or writing a file failed. `op` says what was being done,
     /// such as "opening"; `os_error` is the operating system's error code.
     Io {
+        /// The file, when known.
         path: Option<PathBuf>,
         #[serde(default, deserialize_with = "crate::interned::option")]
+        /// What was being done, such as `opening`.
         op: Option<crate::interned::Name>,
+        /// The operating system's error code.
         os_error: Option<i32>,
     },
     /// The destination's file system is full.
@@ -74,18 +114,22 @@ pub enum ErrorKind {
     /// as RARLAB `rar` or a UTF-8 locale, is missing or failed to start.
     HelperMissing {
         #[serde(deserialize_with = "crate::interned::deserialize")]
+        /// The missing program or component.
         helper: crate::interned::Name,
     },
     /// An external program ran and reported failure.
     HelperFailed {
         #[serde(deserialize_with = "crate::interned::deserialize")]
+        /// The program that failed.
         helper: crate::interned::Name,
     },
     /// The worker process running the job stopped without a result: it
     /// crashed, was killed, or hit a resource limit. `signal` is the signal
     /// that ended it, or `exit_code` its status.
     WorkerCrashed {
+        /// The worker's exit status, when it exited.
         exit_code: Option<i32>,
+        /// The signal that ended it, when one did.
         signal: Option<i32>,
     },
     /// The worker process sent nothing for longer than the caller allowed,
@@ -174,11 +218,15 @@ impl ErrorKind {
 /// values is not kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorReport {
+    /// What went wrong.
     pub kind: ErrorKind,
     /// The English message with its context, as `{:#}` displays it.
     pub message: String,
+    /// What the user can do about it, in English.
     pub suggestion: Option<String>,
+    /// The archive it concerns, when known.
     pub archive: Option<PathBuf>,
+    /// The member it concerns, when known.
     pub member: Option<PathBuf>,
 }
 
@@ -195,6 +243,7 @@ impl From<&Error> for ErrorReport {
 }
 
 impl ErrorReport {
+    /// The kind's stable code, such as `corrupt`.
     pub fn code(&self) -> &'static str {
         self.kind.code()
     }
@@ -274,6 +323,7 @@ impl Error {
         Self::tagged(kind, message.to_string(), None)
     }
 
+    /// A `Corrupt` error: the archive's structure or data is damaged.
     pub fn corrupt(message: impl fmt::Display + Send + Sync + 'static) -> Self {
         Self::new(
             ErrorKind::Corrupt {
@@ -284,18 +334,22 @@ impl Error {
         )
     }
 
+    /// A `Truncated` error: the archive or stream ends early.
     pub fn truncated(message: impl fmt::Display + Send + Sync + 'static) -> Self {
         Self::new(ErrorKind::Truncated, message)
     }
 
+    /// An `InvalidRequest` error: the request's options are wrong.
     pub fn invalid_request(message: impl fmt::Display + Send + Sync + 'static) -> Self {
         Self::new(ErrorKind::InvalidRequest, message)
     }
 
+    /// An `UnsupportedFormat` error.
     pub fn unsupported_format(message: impl fmt::Display + Send + Sync + 'static) -> Self {
         Self::new(ErrorKind::UnsupportedFormat, message)
     }
 
+    /// A `SourceChanged` error: an input changed while it was read.
     pub fn source_changed(message: impl fmt::Display + Send + Sync + 'static) -> Self {
         Self::new(ErrorKind::SourceChanged, message)
     }
@@ -328,6 +382,7 @@ impl Error {
         self
     }
 
+    /// What went wrong.
     pub fn kind(&self) -> &ErrorKind {
         &self.0.kind
     }
@@ -399,6 +454,7 @@ impl Error {
         walk(self)
     }
 
+    /// Whether the job was cancelled rather than failing.
     pub fn is_cancelled(&self) -> bool {
         self.0.kind == ErrorKind::Cancelled
     }

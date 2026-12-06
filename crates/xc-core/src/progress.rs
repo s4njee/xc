@@ -9,6 +9,36 @@
 //! percentage and ratio the same way for every caller.
 //!
 //! See `docs/events.md` for the event order of each operation.
+//!
+//! # Example
+//!
+//! Read events on another thread and keep a [`Meter`] of them.
+//!
+//! ```
+//! use std::time::Instant;
+//! use xc_core::progress::{self, Event, Meter, Progress};
+//!
+//! let (sender, events) = progress::channel();
+//! let progress = Progress::new(std::sync::Arc::new(sender));
+//! let reader = std::thread::spawn(move || {
+//!     let mut meter = Meter::new(Instant::now());
+//!     // Ends when the job drops its last handle.
+//!     for event in events {
+//!         meter.apply(&event, Instant::now());
+//!     }
+//!     meter.percent()
+//! });
+//! // What a job does as it works:
+//! progress.start(Some(100));
+//! progress.file(std::path::Path::new("a"), Some(100));
+//! progress.reader(&[0u8; 100][..]).read_to_end(&mut Vec::new())?;
+//! progress.file_done();
+//! progress.finish();
+//! drop(progress);
+//! assert_eq!(reader.join().unwrap(), Some(100));
+//! # use std::io::Read;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::diagnostics::Warning;
 use crate::questions::Question;
@@ -30,25 +60,38 @@ pub enum Event {
     /// Inputs are known. `bytes` is the payload the job expects to read, when
     /// it can be known exactly; it never changes afterwards.
     Totals {
+        /// Entries the job will process, when known (not reported yet).
         entries: Option<u64>,
+        /// Payload bytes the job will read, when known exactly.
         bytes: Option<u64>,
     },
     /// An entry (a source file, an archive member or a stream) started.
     /// `id` counts entries from 1 within the job.
     EntryStarted {
+        /// Counts entries from 1 within the job.
         id: u64,
+        /// The source path, member name or stream.
         path: PathBuf,
+        /// Its payload size, when known.
         size: Option<u64>,
     },
     /// The entry with `id` finished; `entries_done` counts finished entries.
     EntryFinished {
+        /// The entry's ID from [`Event::EntryStarted`].
         id: u64,
+        /// How it ended.
         outcome: EntryOutcome,
+        /// Entries finished so far, of any outcome.
         entries_done: u64,
     },
     /// Cumulative payload bytes read and archive or stream bytes written.
     /// Both only grow.
-    Bytes { input: u64, output: u64 },
+    Bytes {
+        /// Payload bytes read.
+        input: u64,
+        /// Archive or stream bytes written.
+        output: u64,
+    },
     /// The job entered a phase. Entry progress pauses until the next entry.
     Phase(Phase),
     /// A condition worth reporting that does not stop the job.
@@ -86,8 +129,11 @@ pub enum EntryOutcome {
 /// Final counters of a completed job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
+    /// Payload bytes read.
     pub input: u64,
+    /// Archive or stream bytes written.
     pub output: u64,
+    /// Entries finished.
     pub entries: u64,
 }
 
@@ -153,6 +199,7 @@ impl Phase {
 /// It must return quickly; [`channel`] hands events to another thread
 /// without ever blocking the job.
 pub trait Observer: Send + Sync {
+    /// Handle one event.
     fn event(&self, event: Event);
 }
 
@@ -287,6 +334,7 @@ impl Progress {
         }
     }
 
+    /// The job entered `phase`.
     pub fn phase(&self, phase: Phase) {
         self.with(|s| s.observer.event(Event::Phase(phase)));
     }
@@ -324,7 +372,9 @@ impl Progress {
     }
 }
 
+/// A reader that counts the payload bytes it reads; see [`Progress::reader`].
 pub struct Input<R> {
+    /// The reader counted.
     pub inner: R,
     progress: Progress,
 }
@@ -338,6 +388,7 @@ impl<R: Read> Read for Input<R> {
     }
 }
 
+/// A writer that counts the bytes it writes; see [`Progress::writer`].
 pub struct Output<W> {
     inner: W,
     progress: Progress,
@@ -492,8 +543,11 @@ impl Iterator for Receiver {
 /// The entry a [`Meter`] is following.
 #[derive(Clone, Debug)]
 pub struct ActiveEntry {
+    /// The entry's ID.
     pub id: u64,
+    /// Its path or name.
     pub path: PathBuf,
+    /// Its payload size, when known.
     pub expected: Option<u64>,
     /// Payload bytes read for this entry so far.
     pub read: u64,
@@ -505,11 +559,17 @@ pub struct ActiveEntry {
 /// report the same numbers.
 #[derive(Clone, Debug)]
 pub struct Meter {
+    /// Payload bytes read so far.
     pub input: u64,
+    /// Archive or stream bytes written so far.
     pub output: u64,
+    /// The total payload, when known.
     pub expected: Option<u64>,
+    /// The entry in progress, if any.
     pub entry: Option<ActiveEntry>,
+    /// Entries finished.
     pub entries_done: u64,
+    /// The current phase.
     pub phase: Phase,
     /// An external helper does the work, so live rates are unavailable.
     pub external: bool,
@@ -525,6 +585,7 @@ pub struct Meter {
 pub const SAMPLE: Duration = Duration::from_millis(120);
 
 impl Meter {
+    /// A meter for a job that starts at `now`.
     pub fn new(now: Instant) -> Self {
         Self {
             input: 0,

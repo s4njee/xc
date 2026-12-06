@@ -1,3 +1,6 @@
+//! Byte-stream compression filters for tar archives: detection by
+//! signature or file name, and the levels each takes.
+
 use crate::ErrorKind;
 use crate::error::{Result, fail};
 use std::fmt;
@@ -11,14 +14,25 @@ const BZIP3_MAGIC: &[u8; 5] = b"BZ3v1";
 pub(crate) const BZIP3_MAX_BLOCK_MIB: u32 = 32;
 const BZIP3_DISABLED: &str = "bzip3 is experimental. Rebuild with --features experimental-bzip3";
 
+/// A byte-stream compression filter around a tar archive.
+///
+/// What each takes in this build is [`Filter::levels`] and
+/// [`Format::support`](crate::archive::Format::support).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
+    /// No compression.
     None,
+    /// gzip (`.gz`, `.tgz`).
     Gzip,
+    /// bzip2 (`.bz2`, `.tbz2`, `.tbz`).
     Bzip2,
+    /// bzip3 (`.bz3`, `.tbz3`). Experimental: only in builds with the
+    /// `experimental-bzip3` feature.
     Bzip3,
+    /// xz (`.xz`, `.txz`).
     Xz,
+    /// Zstandard (`.zst`, `.zstd`, `.tzst`).
     Zstd,
 }
 
@@ -70,6 +84,8 @@ impl<D: Read> Read for Decoded<D> {
 }
 
 impl Filter {
+    /// The filter whose signature `prefix` starts with; [`Filter::None`]
+    /// when none matches. Eight bytes are enough.
     pub fn detect(prefix: &[u8]) -> Self {
         if prefix.starts_with(b"\x1f\x8b") {
             Self::Gzip
@@ -90,6 +106,8 @@ impl Filter {
         }
     }
 
+    /// The filter a file name's extension names, ignoring case; None when
+    /// it names no compression.
     pub fn from_suffix(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
         if name.ends_with(".gz") || name.ends_with(".tgz") {
@@ -145,6 +163,7 @@ impl Filter {
         })
     }
 
+    #[doc(hidden)]
     pub fn encode<W: Write>(
         self,
         output: W,
@@ -183,6 +202,7 @@ impl Filter {
         Ok(())
     }
 
+    #[doc(hidden)]
     pub fn encoder<W: Write>(self, output: W, level: Option<u32>) -> Result<Encoder<W>> {
         self.check_level(level)?;
         Ok(match self {
@@ -212,6 +232,7 @@ impl Filter {
     }
 }
 
+#[doc(hidden)]
 pub enum Encoder<W: Write> {
     Plain(W),
     Gzip(flate2::write::GzEncoder<W>),

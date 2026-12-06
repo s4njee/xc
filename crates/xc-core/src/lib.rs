@@ -4,24 +4,45 @@
 //! The engine never writes to the terminal, installs no signal handler and
 //! never exits the process. Progress goes to a [`progress::Observer`],
 //! warnings to a [`diagnostics`] handler, and each job is cancelled through
-//! its own [`cancel::CancelToken`]. Every public item is unstable until the API
-//! stability policy (backlog API-10) says otherwise; see
-//! `docs/adr/0005-versioning.md`.
+//! its own [`cancel::CancelToken`].
+//!
+//! Start with [`job`]: build a [`job::Request`], start it with
+//! [`job::Engine::start`] (or [`worker::Worker::start`] for a separate
+//! process), read its [`progress::Event`]s, answer its [`questions`], and
+//! wait for its [`job::JobResult`]. Ask [`capabilities`] what a format can do
+//! before you offer an option. `docs/integration.md` covers threads, event
+//! order, questions, error messages and cancellation.
+//!
+//! # Stability
+//!
+//! The supported API is the modules [`job`], [`questions`],
+//! [`capabilities`], [`worker`], [`progress`], [`cancel`], [`diagnostics`]
+//! and [`error`], with [`archive::Format`] and [`codec::Filter`]. It follows
+//! semantic versioning, and `cargo semver-checks` checks it in CI. Items
+//! hidden from these docs exist for the `xc` and `xct` command lines and may
+//! change in any release. See `docs/api-stability.md`.
+
+#![deny(missing_docs)]
 
 pub mod archive;
 pub mod cancel;
 pub mod capabilities;
 pub mod codec;
 pub mod diagnostics;
+// For the xc and xct frontends only: outside the supported API
+// (docs/api-stability.md), so it may change in any release.
+#[doc(hidden)]
 pub mod entry;
 pub mod error;
 mod interned;
 pub mod job;
+#[doc(hidden)]
 pub mod mutation;
 #[cfg(feature = "libarchive")]
 mod native;
 pub mod progress;
 pub mod questions;
+#[doc(hidden)]
 pub mod tarball;
 pub mod worker;
 
@@ -62,12 +83,16 @@ pub fn check_interrupt() -> io::Result<()> {
     cancel::check()
 }
 
+// For the xc and xct frontends only: outside the supported API
+// (docs/api-stability.md), so it may change in any release.
+#[doc(hidden)]
 pub fn parent_of(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
+#[doc(hidden)]
 pub fn open_input(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
     let reader: Box<dyn Read> = if path == Path::new("-") {
         Box::new(io::stdin())
@@ -77,12 +102,14 @@ pub fn open_input(path: &Path) -> Result<BufReader<Box<dyn Read>>> {
     Ok(BufReader::new(reader))
 }
 
+#[doc(hidden)]
 pub fn probe<R: Read>(mut input: R) -> Result<(Vec<u8>, impl Read)> {
     let mut prefix = Vec::with_capacity(8);
     (&mut input).take(8).read_to_end(&mut prefix)?;
     Ok((prefix.clone(), io::Cursor::new(prefix).chain(input)))
 }
 
+#[doc(hidden)]
 /// Where [`write_output`] sends an archive or stream.
 pub enum Sink<'a> {
     /// A named file, published atomically through a temporary file in the
@@ -117,6 +144,7 @@ impl Sink<'_> {
     }
 }
 
+#[doc(hidden)]
 pub fn write_output(
     sink: Sink<'_>,
     overwrite: bool,
@@ -156,6 +184,7 @@ pub fn write_output(
     Ok(())
 }
 
+#[doc(hidden)]
 /// The (device, inode) pair of `fd` when it is open on a regular file, such
 /// as a standard output redirected to the archive being written.
 pub fn file_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
@@ -164,6 +193,7 @@ pub fn file_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
     metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
 }
 
+#[doc(hidden)]
 pub fn canonical_output(dest: &Path) -> Result<Option<PathBuf>> {
     if dest == Path::new("-") {
         Ok(None)
@@ -175,6 +205,7 @@ pub fn canonical_output(dest: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+#[doc(hidden)]
 pub fn copy(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u64> {
     let mut count = 0;
     let mut buf = [0u8; 64 * 1024];

@@ -9,6 +9,52 @@
 //! that is a job itself, such as the `xc` CLI.
 //!
 //! A path of `-` means standard input or standard output, as in the CLI.
+//!
+//! # Example
+//!
+//! Create an archive on the engine's thread, watching its events, then
+//! extract it on the caller's.
+//!
+//! ```
+//! use xc_core::job::{Create, Engine, Extract, Outcome, Request, Status};
+//! use xc_core::progress::Event;
+//! use xc_core::questions::OnConflict;
+//!
+//! let dir = tempfile::tempdir()?;
+//! std::fs::write(dir.path().join("notes.txt"), "hello")?;
+//! let archive = dir.path().join("notes.tar.zst");
+//!
+//! let engine = Engine::new();
+//! let job = engine.start(Request::Create(Create {
+//!     archive: archive.clone(),
+//!     sources: vec![dir.path().join("notes.txt")],
+//!     format: None, // from the extension
+//!     level: None,
+//!     overwrite: false,
+//! }))?;
+//! // The queue never blocks the job; `recv` returns None once it has ended.
+//! while let Some(event) = job.events().recv() {
+//!     if let Event::Finished(summary) = event {
+//!         let _ = summary; // final counts, for a status line
+//!     }
+//! }
+//! let result = job.wait();
+//! assert_eq!(result.status, Status::Succeeded);
+//!
+//! // `run` starts a job and waits for its result.
+//! let out = dir.path().join("out");
+//! let result = engine.run(Request::Extract(Extract {
+//!     archive,
+//!     destination: out.clone(),
+//!     conflicts: OnConflict::Fail,
+//!     strip_components: dir.path().components().count() - 1,
+//!     members: vec![],
+//!     keep_going: false,
+//! }));
+//! assert!(matches!(result.into_outcome()?, Outcome::Extracted { entries: 1 }));
+//! assert_eq!(std::fs::read_to_string(out.join("notes.txt"))?, "hello");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::archive::{self, Format};
 use crate::cancel::{self, CancelToken};
@@ -41,26 +87,37 @@ use std::time::{Duration, Instant};
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Request {
+    /// Identify an archive and what can be done with it.
     Open(Open),
+    /// List an archive's members.
     List(List),
+    /// Extract an archive.
     Extract(Extract),
+    /// Create an archive.
     Create(Create),
+    /// Check an archive's integrity.
     Test(Test),
+    /// Change an archive's members (not implemented yet).
     Edit(Edit),
+    /// Rewrite an archive in another format.
     Convert(Convert),
+    /// Compress one stream.
     Compress(Compress),
+    /// Decompress one stream.
     Decompress(Decompress),
 }
 
 /// Identify an archive's format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
+    /// The archive, or `-` for standard input.
     pub archive: PathBuf,
 }
 
 /// List an archive's members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct List {
+    /// The archive, or `-` for standard input.
     pub archive: PathBuf,
     /// Also write each member's name to standard output as it is read, one
     /// per line, with a `/` after directories.
@@ -71,7 +128,9 @@ pub struct List {
 /// Extract an archive into a directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extract {
+    /// The archive, or `-` for standard input.
     pub archive: PathBuf,
+    /// The directory to extract into; created if missing.
     pub destination: PathBuf,
     /// What to do when something already exists where a member goes.
     #[serde(default)]
@@ -93,7 +152,10 @@ pub struct Extract {
 /// Create an archive from files and directories.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Create {
+    /// The archive to write, or `-` for standard output (only through [`run`]).
     pub archive: PathBuf,
+    /// Files and directories to archive. Absolute paths are stored without
+    /// their leading `/`.
     pub sources: Vec<PathBuf>,
     /// The format; by default, the one the archive's name implies.
     #[serde(default)]
@@ -109,6 +171,7 @@ pub struct Create {
 /// Read every member and check every checksum, writing nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Test {
+    /// The archive to read.
     pub archive: PathBuf,
 }
 
@@ -116,67 +179,98 @@ pub struct Test {
 /// CRT-4): starting it fails with `UnsupportedFormat`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
+    /// The archive to change.
     pub archive: PathBuf,
     #[serde(default)]
+    /// Files and directories to add.
     pub add: Vec<PathBuf>,
     #[serde(default)]
+    /// Member names to remove.
     pub remove: Vec<PathBuf>,
 }
 
 /// Rewrite an archive in another format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Convert {
+    /// The archive to read.
     pub archive: PathBuf,
+    /// The archive to write.
     pub output: PathBuf,
     /// The output's format; by default, the one its name implies.
     #[serde(default)]
     pub format: Option<Format>,
     #[serde(default)]
+    /// The compression level; by default, the format's.
     pub level: Option<u32>,
     #[serde(default)]
+    /// Replace an existing output.
     pub overwrite: bool,
 }
 
 /// Compress one stream without wrapping it in an archive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compress {
+    /// The file to compress, or `-` for standard input.
     pub input: PathBuf,
+    /// The compressed file, or `-` for standard output (only through [`run`]).
     pub output: PathBuf,
     /// The codec; by default, the one the output's name implies.
     #[serde(default)]
     pub format: Option<Filter>,
     #[serde(default)]
+    /// The compression level; by default, the codec's.
     pub level: Option<u32>,
     #[serde(default)]
+    /// Replace an existing output.
     pub overwrite: bool,
 }
 
 /// Decompress one stream, detecting the codec from its contents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decompress {
+    /// The compressed file, or `-` for standard input.
     pub input: PathBuf,
+    /// The decompressed file, or `-` for standard output (only through
+    /// [`run`]).
     pub output: PathBuf,
     #[serde(default)]
+    /// Replace an existing output.
     pub overwrite: bool,
 }
 
 /// A member, as a listing reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
+    /// The member's name in the archive.
     pub path: PathBuf,
+    /// What the member is.
     pub kind: MemberKind,
+    /// Its size in bytes; zero for anything but a file.
     pub size: u64,
+    /// Its permission bits.
     pub mode: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
+/// What a [`Member`] is.
 pub enum MemberKind {
+    /// A regular file.
     File,
+    /// A directory.
     Directory,
-    Symlink { target: PathBuf },
-    Hardlink { target: PathBuf },
+    /// A symbolic link.
+    Symlink {
+        /// Where the link points.
+        target: PathBuf,
+    },
+    /// Another name for an earlier member.
+    Hardlink {
+        /// The earlier member's name.
+        target: PathBuf,
+    },
+    /// A device, FIFO or other entry xc does not extract.
     Other,
 }
 
@@ -204,30 +298,48 @@ pub enum Outcome {
     /// The archive's format, and what can be done with it
     /// ([`capabilities::of_archive`]).
     Opened {
+        /// The format, from the archive's contents.
         format: Format,
+        /// Whether the archive is a regular file.
         seekable: bool,
+        /// What can be done with it.
         support: Box<Support>,
     },
+    /// The archive was listed.
     Listed {
+        /// Every member, in archive order.
         members: Vec<Member>,
     },
+    /// The archive was extracted.
     Extracted {
+        /// Members extracted.
         entries: u64,
     },
+    /// The archive was created.
     Created {
+        /// The format written.
         format: Format,
     },
+    /// The archive was read in full and every checksum matched.
     Tested {
+        /// Members checked.
         entries: u64,
     },
+    /// The archive was rewritten.
     Converted {
+        /// The format written.
         format: Format,
+        /// Members read from the original.
         entries: u64,
     },
+    /// The stream was compressed.
     Compressed {
+        /// The codec used.
         format: Filter,
     },
+    /// The stream was decompressed.
     Decompressed {
+        /// The codec detected.
         format: Filter,
     },
 }
@@ -302,6 +414,7 @@ fn stream_format(format: Option<Filter>, path: &Path) -> Result<Filter> {
 
 /// Standard output as a job sees it. A job writes there for a path of `-`.
 pub struct Stdout<'a> {
+    /// Where the bytes go.
     pub writer: &'a mut dyn Write,
     /// The device and inode behind it, when it is a file, so that a job
     /// does not archive its own output.
@@ -930,6 +1043,7 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// An engine with no jobs.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1087,6 +1201,7 @@ impl JobHandle {
         }
     }
 
+    /// The job's ID within its engine.
     pub fn id(&self) -> JobId {
         self.id
     }
@@ -1154,6 +1269,7 @@ pub enum Status {
 pub struct EntryReport {
     /// The member's name in the archive, or the source path.
     pub path: PathBuf,
+    /// Why.
     pub reason: ErrorReport,
 }
 
@@ -1165,7 +1281,9 @@ pub struct EntryReport {
 pub enum Limitation {
     /// The archive format does not store this kind of metadata.
     NotStored {
+        /// The metadata not kept.
         attribute: Attribute,
+        /// The format that cannot keep it.
         format: Format,
     },
 }
@@ -1175,6 +1293,7 @@ pub enum Limitation {
 /// it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JobResult {
+    /// How the job ended.
     pub status: Status,
     /// What the job did; present unless it failed or was cancelled.
     pub outcome: Option<Outcome>,
@@ -1191,6 +1310,7 @@ pub struct JobResult {
     pub bytes_out: u64,
     /// `bytes_out / bytes_in`, when both are known.
     pub ratio: Option<f64>,
+    /// How long the job ran.
     pub duration: Duration,
     /// Files and directories the job published: the archive or stream it
     /// wrote, or the destination it extracted into. Standard output is not
@@ -1201,6 +1321,7 @@ pub struct JobResult {
     pub skipped: Vec<EntryReport>,
     /// Entries that failed while the job went on (`keep_going`).
     pub failed: Vec<EntryReport>,
+    /// Every warning the job reported, in order.
     pub warnings: Vec<Warning>,
     /// What the output format could not keep.
     pub limitations: Vec<Limitation>,

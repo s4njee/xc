@@ -81,6 +81,16 @@ pub enum ErrorKind {
         #[serde(deserialize_with = "crate::interned::deserialize")]
         helper: crate::interned::Name,
     },
+    /// The worker process running the job stopped without a result: it
+    /// crashed, was killed, or hit a resource limit. `signal` is the signal
+    /// that ended it, or `exit_code` its status.
+    WorkerCrashed {
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+    /// The worker process sent nothing for longer than the caller allowed,
+    /// and was stopped.
+    TimedOut,
     /// The job was cancelled. Not a failure.
     Cancelled,
     /// An error the engine has not classified yet. Seeing it is a bug.
@@ -108,6 +118,8 @@ impl ErrorKind {
             Self::PermissionDenied => "permission_denied",
             Self::HelperMissing { .. } => "helper_missing",
             Self::HelperFailed { .. } => "helper_failed",
+            Self::WorkerCrashed { .. } => "worker_crashed",
+            Self::TimedOut => "timed_out",
             Self::Cancelled => "cancelled",
             Self::Other => "other",
         }
@@ -125,6 +137,10 @@ impl ErrorKind {
             Self::SourceChanged => "Wait until the files stop changing, then try again.",
             Self::NoSpace => "Free some space on the destination, then try again.",
             Self::PermissionDenied => "Check the permissions of the files involved.",
+            Self::WorkerCrashed { .. } => {
+                "The archive may be damaged or hostile. Your files are safe; try another copy."
+            }
+            Self::TimedOut => "The archive may be damaged. Try again, or try another copy.",
             Self::HelperMissing { helper: "rar" } => {
                 "Install RARLAB rar and put it on PATH to create RAR archives."
             }

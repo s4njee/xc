@@ -127,6 +127,11 @@ match result.status {
 - `Engine::run` is `start` followed by `wait`; a request that cannot start
   gives a `Failed` result.
 
+To run a job in a separate process, so that a crash or hang in a decoder
+cannot reach the GUI, use `xc_core::worker::Worker::new(path_to_xc)` in place
+of `Engine`: `start`, `start_with` and `run` behave the same, and return the
+same handle and result ([worker protocol](worker.md)).
+
 To run a request on the current thread instead, as the CLI does, call
 `job::run(&request, Some(&mut stdout), &progress)` inside `cancel::scope`,
 with your own `Progress` observer and, as a `job::Stdout`, the writer a path

@@ -326,6 +326,7 @@ crates/xc-core/   the engine library: no terminal output, signals or exit
   capabilities.rs what each format can do in this build, for GUIs and validation
   job.rs          job requests, the engine's job threads, handles and results
   questions.rs    questions a job asks its caller, and conflict policies
+  worker.rs       jobs in an `xc worker` process, and its protocol
   error.rs        typed errors with stable kinds and codes
   codec*          gzip, bzip2, xz, zstd and bzip3 filters
   native.rs       libarchive adapter for ZIP, 7z and RAR, and the RARLAB helper
@@ -343,7 +344,7 @@ bench/            progress and streaming benchmarks
 ## Documentation
 
 - **[Format matrix](docs/formats.md)** and **[container backends](docs/container-backends.md)**
-- **[Shared archive interface](docs/archive-engine.md)**, **[jobs](docs/jobs.md)**, **[progress events](docs/events.md)** and **[errors](docs/errors.md)**
+- **[Shared archive interface](docs/archive-engine.md)**, **[jobs](docs/jobs.md)**, **[progress events](docs/events.md)**, **[errors](docs/errors.md)** and the **[worker protocol](docs/worker.md)**
 - **[Architecture decisions](docs/adr/README.md)** for the embeddable engine and the GUI
 - **[Installation](docs/install.md)**
 - **[Interoperability matrix](docs/interoperability.md)** and **[performance](docs/performance.md)**

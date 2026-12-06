@@ -78,6 +78,9 @@ enum Action {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Run one job for a GUI, speaking the worker protocol on stdin and
+    /// stdout (docs/worker.md).
+    Worker,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -167,6 +170,12 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     // Only creating and compressing draw progress, as before the job API.
     let (request, progress) = match cli.command {
+        Action::Worker => {
+            return xc_core::worker::serve(
+                std::io::BufReader::new(std::io::stdin()),
+                std::io::stdout(),
+            );
+        }
         Action::Create {
             archive,
             paths,

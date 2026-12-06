@@ -308,10 +308,11 @@ pub struct Stdout<'a> {
     pub file: Option<(u64, u64)>,
 }
 
-const NO_ANSWERS: &str =
+pub(crate) const NO_ANSWERS: &str =
     "this request asks questions, which only a job started with Engine::start can answer";
 
-const NO_STDOUT: &str = "this job has no standard output; give a file, or run it with job::run";
+pub(crate) const NO_STDOUT: &str =
+    "this job has no standard output; give a file, or run it with job::run";
 
 /// Where a job writes `path`: standard output for `-`, when the caller gave
 /// it one.
@@ -974,13 +975,12 @@ impl Engine {
                 JobResult::new(&request, outcome, ledger, &recorder, started.elapsed())
             })
             .context("starting a job thread")?;
-        Ok(JobHandle {
+        Ok(JobHandle::new(
             id,
-            token,
             events,
-            mailbox,
-            thread: Some(thread),
-        })
+            JobControl::new(Local { token, mailbox }),
+            thread,
+        ))
     }
 
     /// Start `request` and wait for its result: the blocking form of
@@ -995,27 +995,98 @@ impl Engine {
         };
         match started {
             Ok(job) => job.wait(),
-            Err(error) => JobResult::new(
-                &request,
-                Err(error),
-                Ledger::default(),
-                &Recorder::new(Arc::new(|_| {})),
-                Duration::ZERO,
-            ),
+            Err(error) => JobResult::failure(&error),
         }
+    }
+}
+
+/// What a caller can do to a running job, however it runs: in this
+/// process or in a worker (`crate::worker`).
+pub(crate) trait Control: Send + Sync {
+    fn cancel(&self);
+    fn answer(&self, id: QuestionId, answer: Answer) -> Result<()>;
+    /// Nobody holds the job's handle or a [`JobControl`] any more, so
+    /// nobody can answer its questions.
+    fn close(&self);
+}
+
+/// A job on a thread of this process.
+struct Local {
+    token: CancelToken,
+    mailbox: Arc<Mailbox>,
+}
+
+impl Control for Local {
+    fn cancel(&self) {
+        self.token.cancel();
+    }
+
+    fn answer(&self, id: QuestionId, answer: Answer) -> Result<()> {
+        self.mailbox.answer(id, answer)
+    }
+
+    fn close(&self) {
+        self.mailbox.close();
+    }
+}
+
+struct Closer(Box<dyn Control>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Cancels a job and answers its questions from any thread, for a caller
+/// whose thread that waits for the job is not the one that shows its
+/// questions. Clones control the same job.
+#[derive(Clone)]
+pub struct JobControl(Arc<Closer>);
+
+impl JobControl {
+    pub(crate) fn new(control: impl Control + 'static) -> Self {
+        Self(Arc::new(Closer(Box::new(control))))
+    }
+
+    /// Ask the job to stop. It stops within 250 ms and its result's status
+    /// is [`Status::Cancelled`].
+    pub fn cancel(&self) {
+        self.0.0.cancel();
+    }
+
+    /// Answer the question `id`, which the job asked in an
+    /// [`Event::Question`]. Fails with `InvalidRequest` when that question
+    /// is not waiting, or the answer does not fit it; the question then
+    /// stays open.
+    pub fn answer(&self, id: QuestionId, answer: Answer) -> Result<()> {
+        self.0.0.answer(id, answer)
     }
 }
 
 /// A running job.
 pub struct JobHandle {
     id: JobId,
-    token: CancelToken,
     events: progress::Receiver,
-    mailbox: Arc<Mailbox>,
-    thread: Option<thread::JoinHandle<JobResult>>,
+    control: JobControl,
+    thread: thread::JoinHandle<JobResult>,
 }
 
 impl JobHandle {
+    pub(crate) fn new(
+        id: JobId,
+        events: progress::Receiver,
+        control: JobControl,
+        thread: thread::JoinHandle<JobResult>,
+    ) -> Self {
+        Self {
+            id,
+            events,
+            control,
+            thread,
+        }
+    }
+
     pub fn id(&self) -> JobId {
         self.id
     }
@@ -1029,45 +1100,37 @@ impl JobHandle {
     /// Ask the job to stop. It stops within 250 ms and its result's status
     /// is [`Status::Cancelled`].
     pub fn cancel(&self) {
-        self.token.cancel();
+        self.control.cancel();
     }
 
-    /// Answer the question `id`, which the job asked in an
-    /// [`Event::Question`]. Fails with `InvalidRequest` when that question
-    /// is not waiting, or the answer does not fit it; the question then
-    /// stays open.
+    /// Answer the question `id`; see [`JobControl::answer`].
     pub fn answer(&self, id: QuestionId, answer: Answer) -> Result<()> {
-        self.mailbox.answer(id, answer)
+        self.control.answer(id, answer)
     }
 
-    /// Whether the job's thread has finished.
+    /// A control for the job that another thread can keep.
+    pub fn control(&self) -> JobControl {
+        self.control.clone()
+    }
+
+    /// Whether the job has finished.
     pub fn is_finished(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_none_or(thread::JoinHandle::is_finished)
+        self.thread.is_finished()
     }
 
-    /// Wait for the job to end and take its result. Nobody can answer
-    /// questions once this is called: a question still waiting, or asked
-    /// later, ends the job as cancelled.
-    pub fn wait(mut self) -> JobResult {
-        self.mailbox.close();
-        let thread = self.thread.take().expect("a job is waited for once");
-        thread.join().unwrap_or_else(|_| JobResult {
-            error: Some(ErrorReport::from(&Error::new(
-                ErrorKind::Other,
-                "the job panicked",
-            ))),
-            ..JobResult::empty(Status::Failed)
+    /// Wait for the job to end and take its result. Once the handle and
+    /// every [`JobControl`] are gone, nobody can answer questions: a
+    /// question still waiting, or asked later, ends the job as cancelled.
+    /// The same holds for a dropped handle; otherwise a dropped job runs
+    /// on.
+    pub fn wait(self) -> JobResult {
+        let Self {
+            thread, control, ..
+        } = self;
+        drop(control);
+        thread.join().unwrap_or_else(|_| {
+            JobResult::failure(&Error::new(ErrorKind::Other, "the job panicked"))
         })
-    }
-}
-
-impl Drop for JobHandle {
-    /// A dropped handle cannot answer questions: a job that asks one ends
-    /// as cancelled rather than waiting forever. Otherwise the job runs on.
-    fn drop(&mut self) {
-        self.mailbox.close();
     }
 }
 
@@ -1144,6 +1207,19 @@ pub struct JobResult {
 }
 
 impl JobResult {
+    /// The result of a job that ended with `error` before doing anything.
+    pub(crate) fn failure(error: &Error) -> Self {
+        let status = if error.is_cancelled() {
+            Status::Cancelled
+        } else {
+            Status::Failed
+        };
+        Self {
+            error: Some(ErrorReport::from(error)),
+            ..Self::empty(status)
+        }
+    }
+
     fn empty(status: Status) -> Self {
         Self {
             status,

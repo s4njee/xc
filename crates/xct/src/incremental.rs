@@ -115,7 +115,9 @@ fn is_network(path: &Path) -> bool {
     // SAFETY: name is NUL-terminated, and stat is writable and read only on success.
     unsafe {
         libc::statfs(name.as_ptr(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_type == libc::NFS_SUPER_MAGIC as _
+            // Widen both sides, whose types vary by C library: `as _` is
+            // ambiguous once serde_json's integer comparisons are linked in.
+            && i128::from(stat.assume_init().f_type) == i128::from(libc::NFS_SUPER_MAGIC)
     }
 }
 

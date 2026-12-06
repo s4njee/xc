@@ -40,6 +40,8 @@ CLI prints the same words as before.
 | `PermissionDenied` | `permission_denied` | The operating system refused access. | Say so. |
 | `HelperMissing { helper }` | `helper_missing` | An external program or component the operation needs, such as RARLAB `rar` or a UTF-8 locale, is missing. | Explain how to install it. |
 | `HelperFailed { helper }` | `helper_failed` | An external program ran and failed. | Show the message. |
+| `WorkerCrashed { exit_code, signal }` | `worker_crashed` | The [worker process](worker.md) stopped without a result: a crash, a kill, or a resource limit. | Say the archive may be damaged or hostile; the app itself is unaffected. |
+| `TimedOut` | `timed_out` | The worker sent nothing for longer than the caller allowed, and was stopped. | Offer to try again. |
 | `Cancelled` | `cancelled` | The job was cancelled. Not a failure. | Show nothing. |
 | `Other` | `other` | Not classified yet. Seeing it is a bug: please report it. | Show the message. |
 

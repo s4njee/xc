@@ -24,13 +24,13 @@ libc.workspace = true
 rustix.workspace = true
 tar.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 xz2.workspace = true
 xattr.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 
 [build-dependencies]
 pkg-config = { version = "0.3", optional = true }

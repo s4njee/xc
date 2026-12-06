@@ -315,7 +315,7 @@ impl Mailbox {
     }
 }
 
-fn fits(kind: &QuestionKind, answer: &Answer) -> Result<()> {
+pub(crate) fn fits(kind: &QuestionKind, answer: &Answer) -> Result<()> {
     let fits = match (kind, answer) {
         (QuestionKind::Conflict(_), Answer::Conflict { resolution, scope }) => {
             if let Resolution::Rename { name } = resolution {

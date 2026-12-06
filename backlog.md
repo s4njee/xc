@@ -558,6 +558,27 @@ and CPU limits are set on the child process where the OS allows.
   `WorkerCrashed`/`TimedOut` error, and the GUI process survives.
 - Protocol messages are version-checked on both sides.
 
+**Progress (2026-12-06).** `xc worker` runs one job per process, speaking
+newline-delimited JSON on stdin and stdout: `hello` with the protocol
+version, `start` with an API-1 request, API-4 `event`s including API-6
+questions, `answer` and `cancel` from the client, and the API-7 `result`
+([docs/worker.md](docs/worker.md)). `xc_core::worker::serve` is the
+worker's side, and `xc_core::worker::Worker` the client: its `start`,
+`start_with` and `run` return the same `JobHandle` and `JobResult` as
+`Engine`, so questions, cancellation and events work unchanged. `JobHandle`
+gained `control()`, a cloneable `JobControl` for cancelling and answering
+from another thread. Both sides check the protocol version. A worker that
+exits without a result is `WorkerCrashed { exit_code, signal }`; one quiet
+past `idle_timeout` while no question waits is killed and `TimedOut`; one
+that ignores `cancel` for 2 s is killed. `Limits` sets `RLIMIT_AS` and
+`RLIMIT_CPU` on the child, which runs in its own process group with its
+stderr discarded. `crates/xc-cli/tests/worker.rs` runs every operation in
+process and through the worker with the same results, and covers questions,
+cancellation, a CPU-limit kill (`SIGXCPU`), a memory limit, a hang and both
+version checks. Remaining: the reference client (INT-1) does not exist yet,
+so the scenarios are the test's own; limits are Linux-only here (macOS
+ignores `RLIMIT_AS`).
+
 ### API-10 — Public API documentation and stability · P1 · M
 
 **Why:** the GUI is a second consumer that will pin and upgrade `xc-core`.

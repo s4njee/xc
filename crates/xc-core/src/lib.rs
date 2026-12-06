@@ -23,6 +23,7 @@ mod native;
 pub mod progress;
 pub mod questions;
 pub mod tarball;
+pub mod worker;
 
 pub use error::{Error, ErrorKind, ErrorReport, Result};
 
@@ -50,6 +51,7 @@ const _: () = {
     send_sync::<job::Engine>();
     send_sync::<job::JobHandle>();
     send_sync::<job::JobResult>();
+    send_sync::<job::JobControl>();
     send_sync::<questions::Question>();
     send_sync::<questions::Answer>();
 };

@@ -9,7 +9,7 @@ use crate::codec::Filter;
 use crate::error::Result;
 use crate::tarball::reader as tar_reader;
 use crate::{Error, ErrorKind};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
@@ -18,6 +18,14 @@ use std::thread;
 /// and its CRC-32 where the archive stores one, so a damaged archive fails
 /// rather than giving wrong bytes. Reads also stop when the job reading
 /// them is cancelled ([`crate::cancel`]).
+///
+/// It seeks. A member the archive stores as it is ([`Access::Direct`])
+/// seeks anywhere at the cost of one positioned read. Any other member
+/// is decoded as it is read, so it seeks forward only, by decoding and
+/// discarding; seeking back fails with [`io::ErrorKind::Unsupported`].
+/// The CRC-32 is checked only when a read runs from the start to the end.
+///
+/// [`Access::Direct`]: super::Access::Direct
 pub struct MemberReader {
     inner: Inner,
 }
@@ -45,6 +53,58 @@ impl Read for MemberReader {
         match &mut self.inner {
             Inner::Direct(reader) => reader.read(buf),
             Inner::Decoded(reader) => reader.read(buf),
+        }
+    }
+}
+
+impl MemberReader {
+    /// Whether it seeks anywhere cheaply, rather than only forward by
+    /// decoding.
+    pub fn is_direct(&self) -> bool {
+        matches!(self.inner, Inner::Direct(_))
+    }
+
+    /// The member's size.
+    pub fn size(&self) -> u64 {
+        match &self.inner {
+            Inner::Direct(reader) => reader.size(),
+            Inner::Decoded(reader) => reader.size(),
+        }
+    }
+}
+
+impl Seek for MemberReader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let (position, size) = match &self.inner {
+            Inner::Direct(reader) => (reader.position(), reader.size()),
+            Inner::Decoded(reader) => (reader.position(), reader.size()),
+        };
+        let target = match to {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => position.checked_add_signed(delta),
+            SeekFrom::End(delta) => size.checked_add_signed(delta),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
+        match &mut self.inner {
+            Inner::Direct(reader) => reader.seek_to(target),
+            Inner::Decoded(reader) => {
+                if target < position {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this member is decoded as it is read, so it seeks only forward",
+                    ));
+                }
+                // Decode up to the target, or to the end if it is past it.
+                let wanted = target.min(size) - position;
+                let skipped = io::copy(&mut reader.take(wanted), &mut io::sink())?;
+                if skipped < wanted {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the member is shorter than the archive says",
+                    ));
+                }
+                Ok(position + skipped)
+            }
         }
     }
 }

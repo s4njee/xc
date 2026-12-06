@@ -741,6 +741,21 @@ Reading the first N KiB for thumbnails and type sniffing is cheap.
 - Temp files are removed on drop, on job cancel and at next start after a
   crash.
 
+**Progress (2026-12-06).** `MemberReader` implements `Seek`. A stored member
+seeks with a single positioned read. A decoded member seeks forward by
+decoding, and fails with `Unsupported` going back. `index.preview(id, n)`
+reads the first `n` bytes. A unit test records a 64 KiB preview of a stored
+ZIP or tar member: one contiguous run, starting at the member. A 10 GB
+sparse ZIP64 and tar preview and seek to the end in milliseconds.
+`index.access(id)` reports the cost before reading: `Direct`,
+`Decoded { packed }`, or `AfterOthers { before, exact }`. The last is exact
+for compressed tar. For 7z and RAR it is an upper bound, because libarchive
+does not expose solid blocks. `extract_to_temp(id, engine.temp_area())`
+writes to a per-process session directory under `$XDG_RUNTIME_DIR/xc`.
+Each session holds a `flock`. A copy is removed when its `TempMember`
+drops, and at once on failure or cancel. The first copy a process makes
+sweeps away unlocked sessions, which is what a crash leaves.
+
 ### BRW-5 — Archive information · P1 · S
 
 **Why:** a Properties dialog and the status bar need the archive-level facts.

@@ -1,19 +1,21 @@
 //! Browsing archives (backlog E2): the metadata each format stores
 //! (BRW-1), reading members, the cache and opening as a job (BRW-2), and
-//! the directory tree (BRW-3).
+//! the directory tree (BRW-3), and previews, seeking and temporary copies
+//! (BRW-4).
 
 #[path = "support/zip.rs"]
 mod zip;
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use xc_core::ErrorKind;
 use xc_core::archive::Format;
 use xc_core::browse::{
-    ArchiveIndex, EntryId, EntryInfo, EntryKind, IndexCache, ListOptions, Method, NodeId,
-    OpenOptions, SortBy, UnsafeName,
+    Access, ArchiveIndex, EntryId, EntryInfo, EntryKind, IndexCache, ListOptions, Method, NodeId,
+    OpenOptions, SortBy, TempArea, UnsafeName,
 };
+use xc_core::cancel::{self, CancelToken};
 use xc_core::codec::Filter;
 use xc_core::job::{Create, Engine, Request};
 use xc_core::progress::{Event, Phase};
@@ -872,4 +874,340 @@ fn directories_list_sorted_filtered_and_paged() {
     assert_eq!(json["size"], 3);
     assert_eq!(json["packed_size"], 3);
     assert_eq!(json["unsafe_name"], serde_json::Value::Null);
+}
+
+const TEN_GB: u64 = 10 << 30;
+
+/// A tar whose first member is 10 GB of zeros, written as a hole so the
+/// test needs no disk space for it, followed by one small member.
+fn sparse_tar(path: &Path) {
+    let mut file = fs::File::create(path).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_path("huge.bin").unwrap();
+    header.set_size(TEN_GB);
+    header.set_mode(0o644);
+    header.set_cksum();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(512 + TEN_GB).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_path("after.txt").unwrap();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    file.write_all(header.as_bytes()).unwrap();
+    file.write_all(&[b"after".as_slice(), &[0; 507], &[0; 1024]].concat())
+        .unwrap();
+}
+
+/// A ZIP64 whose one member is 10 GB of stored zeros, as a hole.
+fn sparse_zip(path: &Path) {
+    let name = b"huge.bin";
+    let mut file = fs::File::create(path).unwrap();
+    let mut local = Vec::new();
+    local.extend(0x0403_4b50u32.to_le_bytes());
+    local.extend(45u16.to_le_bytes());
+    local.extend([0; 4]); // flags, method: stored
+    local.extend([0; 4]); // time, date
+    local.extend(0u32.to_le_bytes()); // CRC: not checked by a preview
+    local.extend(u32::MAX.to_le_bytes());
+    local.extend(u32::MAX.to_le_bytes());
+    local.extend((name.len() as u16).to_le_bytes());
+    local.extend(20u16.to_le_bytes());
+    local.extend(name);
+    local.extend(zip::extra(
+        1,
+        &[TEN_GB.to_le_bytes(), TEN_GB.to_le_bytes()].concat(),
+    ));
+    file.write_all(&local).unwrap();
+    let directory = local.len() as u64 + TEN_GB;
+    file.set_len(directory).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    let mut central = Vec::new();
+    central.extend(0x0201_4b50u32.to_le_bytes());
+    central.extend(((3u16 << 8) | 45).to_le_bytes());
+    central.extend(45u16.to_le_bytes());
+    central.extend([0; 8]);
+    central.extend(0u32.to_le_bytes());
+    central.extend(u32::MAX.to_le_bytes());
+    central.extend(u32::MAX.to_le_bytes());
+    central.extend((name.len() as u16).to_le_bytes());
+    central.extend(20u16.to_le_bytes());
+    central.extend([0; 6]); // comment length, disk, internal attributes
+    central.extend((0o100644u32 << 16).to_le_bytes());
+    central.extend(0u32.to_le_bytes()); // local header offset
+    central.extend(name);
+    central.extend(zip::extra(
+        1,
+        &[TEN_GB.to_le_bytes(), TEN_GB.to_le_bytes()].concat(),
+    ));
+    let end64 = directory + central.len() as u64;
+    let mut trailer = central.clone();
+    trailer.extend(0x0606_4b50u32.to_le_bytes());
+    trailer.extend(44u64.to_le_bytes());
+    trailer.extend(45u16.to_le_bytes());
+    trailer.extend(45u16.to_le_bytes());
+    trailer.extend([0; 8]);
+    trailer.extend(1u64.to_le_bytes());
+    trailer.extend(1u64.to_le_bytes());
+    trailer.extend((central.len() as u64).to_le_bytes());
+    trailer.extend(directory.to_le_bytes());
+    trailer.extend(0x0706_4b50u32.to_le_bytes());
+    trailer.extend(0u32.to_le_bytes());
+    trailer.extend(end64.to_le_bytes());
+    trailer.extend(1u32.to_le_bytes());
+    trailer.extend(0x0605_4b50u32.to_le_bytes());
+    trailer.extend([0; 4]);
+    trailer.extend(1u16.to_le_bytes());
+    trailer.extend(1u16.to_le_bytes());
+    trailer.extend((central.len() as u32).to_le_bytes());
+    trailer.extend(u32::MAX.to_le_bytes());
+    trailer.extend(0u16.to_le_bytes());
+    file.write_all(&trailer).unwrap();
+}
+
+#[test]
+fn previewing_a_10_gb_member_reads_only_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, write) in [
+        ("huge.tar", sparse_tar as fn(&Path)),
+        ("huge.zip", sparse_zip as fn(&Path)),
+    ] {
+        let path = dir.path().join(name);
+        write(&path);
+        let index = ArchiveIndex::open(&path).unwrap();
+        let names: Vec<_> = index
+            .entries()
+            .map(|entry| (entry.name, entry.size))
+            .collect();
+        let huge = index
+            .entries()
+            .find(|entry| entry.name == "huge.bin")
+            .unwrap_or_else(|| panic!("{name}: {names:?}"));
+        assert_eq!(huge.size, TEN_GB, "{name}");
+        assert_eq!(index.access(huge.id).unwrap(), Access::Direct, "{name}");
+        // Reading 10 GB would take seconds; one 64 KiB read does not.
+        let started = std::time::Instant::now();
+        let preview = index.preview(huge.id, 64 * 1024).unwrap();
+        assert_eq!(preview.len(), 64 * 1024);
+        assert!(preview.iter().all(|&byte| byte == 0));
+        let mut reader = index.read(huge.id).unwrap();
+        assert_eq!(reader.seek(SeekFrom::End(-4)).unwrap(), TEN_GB - 4);
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, [0; 4]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "{name}: {elapsed:?}"
+        );
+    }
+    let index = ArchiveIndex::open(dir.path().join("huge.tar")).unwrap();
+    let after = index
+        .entries()
+        .find(|entry| entry.name == "after.txt")
+        .unwrap();
+    assert_eq!(index.preview(after.id, 100).unwrap(), b"after");
+}
+
+#[test]
+fn access_says_up_front_what_reaching_a_member_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.zip");
+    let mut deflated = zip::Member::file("deflated.txt", &[b'x'; 10_000]);
+    deflated.method = 8;
+    let mut directory = zip::Member::file("dir/", b"");
+    directory.external = 0o40755 << 16;
+    let members = [
+        zip::Member::file("stored.txt", b"stored"),
+        deflated,
+        directory,
+    ];
+    fs::write(&path, zip::build(&members, b"", b"")).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    assert_eq!(index.access(EntryId(0)).unwrap(), Access::Direct);
+    let packed = index.entry(EntryId(1)).unwrap().packed_size;
+    assert!(packed.unwrap() < 10_000);
+    assert_eq!(
+        index.access(EntryId(1)).unwrap(),
+        Access::Decoded { packed }
+    );
+    assert_eq!(
+        index.access(EntryId(2)).unwrap_err().kind(),
+        &ErrorKind::InvalidRequest
+    );
+
+    // A compressed tar decodes everything before a member first.
+    let source = dir.path().join("src");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.txt"), vec![b'a'; 3000]).unwrap();
+    fs::write(source.join("b.txt"), b"bee").unwrap();
+    let create = |archive: &Path| {
+        Engine::new()
+            .run(Request::Create(Create {
+                archive: archive.to_owned(),
+                sources: vec![source.join("a.txt"), source.join("b.txt")],
+                format: None,
+                level: None,
+                overwrite: false,
+            }))
+            .into_outcome()
+            .unwrap();
+    };
+    let archive = dir.path().join("t.tar.gz");
+    create(&archive);
+    let index = ArchiveIndex::open(&archive).unwrap();
+    let b = index
+        .entries()
+        .find(|entry| entry.name.ends_with("b.txt"))
+        .unwrap();
+    match index.access(b.id).unwrap() {
+        Access::AfterOthers { before, exact } => {
+            assert!(exact);
+            // Its header comes after a's header and 3000 bytes of data.
+            assert!(before >= 512 + 3000, "{before}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // 7z gives an upper bound: the contents of every file before it.
+    let archive = dir.path().join("t.7z");
+    create(&archive);
+    let index = ArchiveIndex::open(&archive).unwrap();
+    let files: Vec<_> = index
+        .entries()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .collect();
+    let last = files.last().unwrap();
+    let expected: u64 = files[..files.len() - 1]
+        .iter()
+        .map(|entry| entry.size)
+        .sum();
+    assert_eq!(
+        index.access(last.id).unwrap(),
+        Access::AfterOthers {
+            before: expected,
+            exact: false
+        }
+    );
+    let json = serde_json::to_value(index.access(last.id).unwrap()).unwrap();
+    assert_eq!(json["access"], "after_others");
+}
+
+#[test]
+fn decoded_members_seek_forward_and_keep_their_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deflate.zip");
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i % 97) as u8).collect();
+    let mut member = zip::Member::file("data.bin", &data);
+    member.method = 8;
+    fs::write(&path, zip::build(&[member], b"", b"")).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    let mut reader = index.read(EntryId(0)).unwrap();
+    assert!(!reader.is_direct());
+    assert_eq!(reader.seek(SeekFrom::Start(50_000)).unwrap(), 50_000);
+    let mut four = [0; 4];
+    reader.read_exact(&mut four).unwrap();
+    assert_eq!(four, data[50_000..50_004]);
+    let error = reader.seek(SeekFrom::Start(10)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    // A forward seek decodes what it skips, so the CRC is still checked.
+    reader.seek(SeekFrom::Current(10)).unwrap();
+    std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+
+    // A damaged stored member: a seek and partial read do not check the
+    // CRC, a seek back to the start and a full read do.
+    let mut stored = zip::build(&[zip::Member::file("s.txt", b"0123456789")], b"", b"");
+    let at = stored.windows(10).position(|w| w == b"0123456789").unwrap();
+    stored[at + 9] = b'X';
+    fs::write(&path, &stored).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    let mut reader = index.read(EntryId(0)).unwrap();
+    reader.seek(SeekFrom::Start(5)).unwrap();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "5678X");
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    let error = reader.read_to_end(&mut Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("CRC"), "{error}");
+}
+
+#[test]
+fn temporary_copies_are_removed_on_drop_on_cancel_and_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.zip");
+    let mut member = zip::Member::file("docs/report final.txt", b"contents");
+    member.dos = ((45 << 9) | (6 << 5) | 15, (12 << 11) | (30 << 5));
+    let big = zip::Member::file("big.bin", &vec![7; 1 << 20]);
+    fs::write(&path, zip::build(&[member, big], b"", b"")).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    let root = dir.path().join("temp");
+
+    // A crashed process's session: its lock file is held by nobody. A
+    // live one's lock is held, here by this test.
+    let crashed = root.join("session-crashed");
+    fs::create_dir_all(&crashed).unwrap();
+    fs::write(crashed.join("lock"), b"").unwrap();
+    fs::write(crashed.join("left.txt"), b"left behind").unwrap();
+    let live = root.join("session-live");
+    fs::create_dir_all(&live).unwrap();
+    let held = fs::File::create(live.join("lock")).unwrap();
+    // SAFETY: flock only reads the descriptor `held` keeps open.
+    assert_eq!(
+        unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&held),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        },
+        0
+    );
+
+    let engine = Engine::with_temp_area(TempArea::new(&root));
+    let copy = index
+        .extract_to_temp(EntryId(0), engine.temp_area())
+        .unwrap();
+    assert!(!crashed.exists(), "the crashed session is swept");
+    assert!(live.exists(), "a live session is left alone");
+    assert_eq!(copy.path().file_name().unwrap(), "report final.txt");
+    assert_eq!(fs::read(copy.path()).unwrap(), b"contents");
+    let modified = index.entry(EntryId(0)).unwrap().modified.unwrap();
+    let on_disk = fs::metadata(copy.path())
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(on_disk.as_secs() as i64, modified.seconds);
+    let session = copy.path().parent().unwrap().parent().unwrap().to_owned();
+    assert!(session.starts_with(&root));
+
+    let kept = copy.path().to_owned();
+    drop(copy);
+    assert!(!kept.exists());
+    assert!(!kept.parent().unwrap().exists());
+
+    // Cancelled: nothing is left but the session's lock.
+    let token = CancelToken::new();
+    token.cancel();
+    let error = cancel::scope(&token, || {
+        index.extract_to_temp(EntryId(1), engine.temp_area())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Cancelled);
+    let left: Vec<_> = fs::read_dir(&session)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["lock"]);
+
+    // The session goes with the engine once no copy is in use.
+    let copy = index
+        .extract_to_temp(EntryId(1), engine.temp_area())
+        .unwrap();
+    drop(engine);
+    assert!(copy.path().exists(), "a copy in use outlives the engine");
+    drop(copy);
+    assert!(!session.exists());
+    assert!(live.exists());
 }

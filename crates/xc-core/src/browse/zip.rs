@@ -609,6 +609,8 @@ pub(crate) struct Checked<R> {
     expected_crc: Option<u32>,
     read: u64,
     crc: crc32fast::Hasher,
+    /// Whether every byte so far went through `crc`: not after a seek.
+    whole: bool,
 }
 
 impl<R> Checked<R> {
@@ -619,14 +621,38 @@ impl<R> Checked<R> {
             expected_crc: record.has(flag::CRC).then_some(record.crc),
             read: 0,
             crc: crc32fast::Hasher::new(),
+            whole: true,
         }
+    }
+
+    /// Where the next read starts, from the member's start.
+    pub fn position(&self) -> u64 {
+        self.read
+    }
+
+    /// The member's size.
+    pub fn size(&self) -> u64 {
+        self.expected_size
+    }
+}
+
+impl<R: std::io::Seek> Checked<R> {
+    /// Continue at `position`, which counts from the member's start. The
+    /// CRC-32 is checked again only after a seek back to the start.
+    pub fn seek_to(&mut self, position: u64) -> std::io::Result<u64> {
+        self.inner.seek(std::io::SeekFrom::Start(position))?;
+        self.read = position;
+        self.crc = crc32fast::Hasher::new();
+        self.whole = position == 0;
+        Ok(position)
     }
 }
 
 impl<R: Read> Read for Checked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         crate::check_interrupt()?;
-        if buf.is_empty() {
+        if buf.is_empty() || self.read > self.expected_size {
+            // Past the end, after a seek there.
             return Ok(0);
         }
         // Ask for one byte past the end, to notice a member that is longer
@@ -649,7 +675,7 @@ impl<R: Read> Read for Checked<R> {
                     "the member is shorter than the archive says",
                 ));
             }
-            if let Some(expected) = self.expected_crc {
+            if let Some(expected) = self.expected_crc.filter(|_| self.whole) {
                 if self.crc.clone().finalize() != expected {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,

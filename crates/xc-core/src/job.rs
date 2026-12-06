@@ -1040,12 +1040,28 @@ pub struct JobId(pub u64);
 #[derive(Debug, Default)]
 pub struct Engine {
     next_id: AtomicU64,
+    temp: crate::browse::TempArea,
 }
 
 impl Engine {
-    /// An engine with no jobs.
+    /// An engine with no jobs, whose temporary copies go to
+    /// [`TempArea::default_location`](crate::browse::TempArea::default_location).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An engine whose temporary copies of members go to `temp`.
+    pub fn with_temp_area(temp: crate::browse::TempArea) -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            temp,
+        }
+    }
+
+    /// Where this engine's temporary copies of members go, for
+    /// [`ArchiveIndex::extract_to_temp`](crate::browse::ArchiveIndex::extract_to_temp).
+    pub fn temp_area(&self) -> &crate::browse::TempArea {
+        &self.temp
     }
 
     /// Check `request` and start it on a new thread. An invalid request

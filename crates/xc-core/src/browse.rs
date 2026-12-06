@@ -20,17 +20,20 @@ mod read;
 mod scan;
 mod source;
 mod store;
+mod temp;
 mod tree;
 mod zip;
 
 pub use cache::IndexCache;
 pub use read::MemberReader;
 pub(crate) use source::Source;
+pub use temp::{TempArea, TempMember};
 pub use tree::{ListOptions, NodeId, NodeInfo, Page, SortBy, TreeView, UnsafeName};
 
 use crate::Error;
 use crate::archive::Format;
 use crate::cancel::{self, CancelToken};
+use crate::codec::Filter;
 use crate::error::{Context, Result};
 use crate::job::Engine;
 use crate::progress::{self, Phase, Progress};
@@ -42,6 +45,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use store::{Record, Store, Time, flag, kind};
+
+/// What reading one member costs, from [`ArchiveIndex::access`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "access", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Access {
+    /// Stored as it is, in a ZIP or an uncompressed tar: read straight
+    /// from its offset, and seekable anywhere.
+    Direct,
+    /// Decoded from its own data only: a compressed ZIP member, or a sparse
+    /// tar member.
+    Decoded {
+        /// The bytes of its data in the archive, when known.
+        packed: Option<u64>,
+    },
+    /// Reached by decoding what comes before it: a member of a compressed
+    /// tar, or of a 7z or RAR, which may be solid.
+    AfterOthers {
+        /// The bytes of other members' contents decoded first.
+        before: u64,
+        /// Whether `before` is exact. It is an upper bound for 7z and RAR,
+        /// where a solid block may start after the archive's start, or
+        /// members may not be solid at all.
+        exact: bool,
+    },
+}
 
 /// An entry's position in its archive, counting from zero in the order the
 /// archive stores entries. It identifies the entry for as long as the
@@ -272,6 +301,9 @@ pub struct ArchiveIndex {
     cached: bool,
     /// Built on first use.
     tree: OnceLock<tree::Tree>,
+    /// For 7z and RAR, the bytes of file contents before each entry, built
+    /// on first use.
+    before: OnceLock<Vec<u64>>,
 }
 
 impl ArchiveIndex {
@@ -333,6 +365,7 @@ impl ArchiveIndex {
             facts,
             cached: was_cached,
             tree: OnceLock::new(),
+            before: OnceLock::new(),
         })
     }
 
@@ -422,6 +455,115 @@ impl ArchiveIndex {
                 &String::from_utf8_lossy(self.store.name(record)).into_owned(),
             ))
         })
+    }
+
+    /// What reading entry `id` costs, known before reading it, so that a
+    /// GUI can warn before a slow preview. Fails like [`read`](Self::read)
+    /// for an entry without contents.
+    pub fn access(&self, id: EntryId) -> Result<Access> {
+        let (id, record) = self.contents_of(id)?;
+        if record.has(flag::DIRECT) {
+            return Ok(Access::Direct);
+        }
+        Ok(match self.format {
+            Format::Zip => Access::Decoded {
+                packed: record.has(flag::PACKED).then_some(record.packed),
+            },
+            Format::Tar(Filter::None) => Access::Decoded { packed: None },
+            Format::Tar(_) => Access::AfterOthers {
+                before: record.header,
+                exact: true,
+            },
+            Format::SevenZip | Format::Rar => {
+                let before = self.before.get_or_init(|| {
+                    let mut sum = 0u64;
+                    self.store
+                        .records
+                        .iter()
+                        .map(|record| {
+                            let at = sum;
+                            if record.kind == kind::FILE {
+                                sum = sum.saturating_add(record.size);
+                            }
+                            at
+                        })
+                        .collect()
+                });
+                Access::AfterOthers {
+                    before: before[id.0 as usize],
+                    exact: false,
+                }
+            }
+        })
+    }
+
+    /// The first `limit` bytes of entry `id`, or all of it when it is
+    /// shorter: for thumbnails and sniffing a file's type. For a member
+    /// stored as it is, this costs one positioned read of the archive.
+    pub fn preview(&self, id: EntryId, limit: usize) -> Result<Vec<u8>> {
+        let mut reader = self.read(id)?;
+        let mut out = vec![0; limit.min(usize::try_from(reader.size()).unwrap_or(usize::MAX))];
+        let mut done = 0;
+        while done < out.len() {
+            match std::io::Read::read(&mut reader, &mut out[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Error::from(error).in_archive(&self.path)),
+            }
+        }
+        out.truncate(done);
+        Ok(out)
+    }
+
+    /// Copy entry `id` into a new directory in `area`, for "open with",
+    /// and return its path. The file keeps the member's own name, and its
+    /// modification time where the archive stores one. The copy is
+    /// removed when the returned [`TempMember`] is dropped, and if this
+    /// fails or is cancelled. Copies left by a process that crashed are
+    /// removed when the next process starts using the same area.
+    pub fn extract_to_temp(&self, id: EntryId, area: &TempArea) -> Result<TempMember> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let record = self
+            .store
+            .records
+            .get(id.0 as usize)
+            .ok_or_else(|| Error::invalid_request(format!("there is no entry {}", id.0)))?;
+        let name = temp::file_name(&self.text(self.store.name(record), Some(record)));
+        let mut reader = self.read(id)?;
+        let session = area.session()?;
+        let dir = session.slot()?;
+        let copied = (|| -> Result<PathBuf> {
+            let path = dir.join(&name);
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            crate::copy(&mut reader, &mut file).map_err(|error| {
+                Error::from(error)
+                    .in_archive(&self.path)
+                    .at_member(Path::new(&name))
+            })?;
+            if let Some((seconds, nanos)) = record.time(Time::Modified) {
+                let when = if seconds >= 0 {
+                    std::time::UNIX_EPOCH + std::time::Duration::new(seconds as u64, nanos)
+                } else {
+                    std::time::UNIX_EPOCH - std::time::Duration::from_secs(seconds.unsigned_abs())
+                        + std::time::Duration::from_nanos(u64::from(nanos))
+                };
+                let _ = file.set_modified(when);
+            }
+            Ok(path)
+        })();
+        match copied {
+            Ok(path) => Ok(TempMember::new(path, dir, session)),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
     }
 
     /// The entry whose contents `id` has: itself, or for a hard link the
@@ -645,6 +787,85 @@ mod tests {
                     .all(|pair| pair[1].0 == pair[0].0 + pair[0].1 as u64),
                 "{format:?}: reads {reads:?} are not one contiguous run"
             );
+        }
+    }
+
+    /// Previewing 64 KiB of a stored member, and seeking in it, reads
+    /// one contiguous run where the member is and nothing else.
+    #[test]
+    fn previewing_a_stored_member_is_one_positioned_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let big: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.path().join("before"), b"before").unwrap();
+        std::fs::write(dir.path().join("big"), &big).unwrap();
+        for format in [Format::Zip, Format::Tar(Filter::None)] {
+            let out = dir.path().join(if format == Format::Zip {
+                "out.zip"
+            } else {
+                "out.tar"
+            });
+            let roots = ["before", "big"].map(|name| (dir.path().join(name), PathBuf::from(name)));
+            format
+                .create(
+                    crate::Sink::File(&out),
+                    (format == Format::Zip).then_some(0),
+                    roots.to_vec(),
+                    false,
+                    &Progress::default(),
+                )
+                .unwrap();
+            let recording = Recording::new(std::fs::read(&out).unwrap());
+            let source: Arc<dyn Source> = recording.clone();
+            let (format, store, facts) = scan::build(&source, &Progress::default()).unwrap();
+            let index = ArchiveIndex {
+                path: out.clone(),
+                format,
+                source,
+                store,
+                facts,
+                cached: false,
+                tree: OnceLock::new(),
+                before: OnceLock::new(),
+            };
+            let id = index
+                .entries()
+                .find(|entry| entry.name == "big")
+                .unwrap()
+                .id;
+            assert_eq!(index.access(id).unwrap(), Access::Direct, "{format:?}");
+            recording.take();
+
+            let preview = index.preview(id, 64 * 1024).unwrap();
+            assert_eq!(preview, big[..64 * 1024]);
+            let reads = recording.take();
+            let record = &index.store.records[id.0 as usize];
+            let start = if format == Format::Zip {
+                record.header
+            } else {
+                record.data
+            };
+            assert_eq!(reads[0].0, start, "{format:?}: {reads:?}");
+            assert!(reads.len() <= 3, "{format:?}: {reads:?}");
+            assert!(
+                reads
+                    .windows(2)
+                    .all(|pair| pair[1].0 == pair[0].0 + pair[0].1 as u64),
+                "{format:?}: reads {reads:?} are not one contiguous run"
+            );
+            let total: usize = reads.iter().map(|&(_, n)| n).sum();
+            assert!(total <= 64 * 1024 + 512, "{format:?}: read {total}");
+
+            // A seek is one positioned read where it lands.
+            let mut reader = index.read(id).unwrap();
+            assert!(reader.is_direct());
+            recording.take();
+            use std::io::{Seek, SeekFrom};
+            reader.seek(SeekFrom::Start(900_000)).unwrap();
+            let mut four = [0; 4];
+            reader.read_exact(&mut four).unwrap();
+            assert_eq!(four, big[900_000..900_004]);
+            let reads = recording.take();
+            assert_eq!(reads.len(), 1, "{format:?}: {reads:?}");
         }
     }
 }

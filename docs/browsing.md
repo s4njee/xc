@@ -181,3 +181,47 @@ one contiguous run.
 
 Reading an encrypted member fails with `PasswordRequired` until passwords
 are supported (ENC-1).
+
+### Seeking, previews and cost
+
+`MemberReader` implements `Seek`. How it seeks depends on how the member
+is stored:
+
+- **Stored as it is** (`is_direct()`): it seeks anywhere with one
+  positioned read.
+- **Decoded**: it seeks only forward, decoding what it skips. A seek
+  backwards fails with `Unsupported`.
+
+The CRC-32 is checked only when a read runs from the start of the member to
+its end.
+
+`index.preview(id, limit)` returns the first `limit` bytes, for thumbnails
+and sniffing a file's type. For a stored member it reads one run of the
+archive, starting at the member. A unit test records the reads of a 64 KiB
+preview of a ZIP and of a tar member: one contiguous run of at most three
+reads. A test of a 10 GB ZIP64 and a 10 GB tar previews a member's start
+and reads its last bytes in milliseconds.
+
+`index.access(id)` says what reading a member costs, before reading it, so a
+GUI can warn first:
+
+| `Access` | When | Cost |
+|---|---|---|
+| `Direct` | A stored ZIP member, or a member of an uncompressed tar | One positioned read, and it seeks |
+| `Decoded { packed }` | A compressed ZIP member, or a sparse tar member | Its own `packed` bytes, decoded |
+| `AfterOthers { before, exact }` | A member of a compressed tar, a 7z or a RAR | `before` bytes of other contents are decoded first. The figure is exact for a tar. For 7z and RAR it is an upper bound: the sum of the files before the member, since libarchive does not report where a solid block starts. |
+
+### Temporary copies
+
+`index.extract_to_temp(id, engine.temp_area())` copies a member into a new
+directory and returns a `TempMember`, for "open with":
+
+- The file keeps the member's name and modification time.
+- Dropping the `TempMember` removes the copy.
+- A copy that fails or is cancelled is removed at once.
+
+The area is `$XDG_RUNTIME_DIR/xc`, or `xc-<uid>` in the system temporary
+directory. `Engine::with_temp_area` sets another. Each process works in its
+own session directory and holds a `flock` on a file in it. The session goes
+when the engine and every copy from it are dropped. A process that crashes
+loses its lock, so the next process to make a copy removes its session.

@@ -81,6 +81,10 @@ const _: () = {
     send_sync::<browse::EntryInfo>();
     send_sync::<browse::TreeView<'static>>();
     send_sync::<browse::NodeInfo>();
+    send_sync::<browse::TempMember>();
+    // A reader moves to another thread, but is not shared.
+    const fn send<T: Send>() {}
+    send::<browse::MemberReader>();
 };
 
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was

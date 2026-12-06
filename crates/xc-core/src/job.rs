@@ -12,6 +12,7 @@
 
 use crate::archive::{self, Format};
 use crate::cancel::{self, CancelToken};
+use crate::capabilities::{self, Support};
 use crate::codec::Filter;
 use crate::diagnostics;
 use crate::entry::{self, EntryContent, Extractor, Kind, Restore};
@@ -182,14 +183,35 @@ impl From<&Kind> for MemberKind {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Outcome {
-    Opened { format: Format },
-    Listed { members: Vec<Member> },
-    Extracted { entries: u64 },
-    Created { format: Format },
-    Tested { entries: u64 },
-    Converted { format: Format, entries: u64 },
-    Compressed { format: Filter },
-    Decompressed { format: Filter },
+    /// The archive's format, and what can be done with it
+    /// ([`capabilities::of_archive`]).
+    Opened {
+        format: Format,
+        seekable: bool,
+        support: Box<Support>,
+    },
+    Listed {
+        members: Vec<Member>,
+    },
+    Extracted {
+        entries: u64,
+    },
+    Created {
+        format: Format,
+    },
+    Tested {
+        entries: u64,
+    },
+    Converted {
+        format: Format,
+        entries: u64,
+    },
+    Compressed {
+        format: Filter,
+    },
+    Decompressed {
+        format: Filter,
+    },
 }
 
 impl Request {
@@ -291,12 +313,11 @@ pub fn run(
     request.validate()?;
     match request {
         Request::Open(open) => {
-            let (prefix, _) = crate::probe(crate::open_input(&open.archive)?)?;
-            if prefix.is_empty() {
-                return Err(Error::new(ErrorKind::NotAnArchive, "empty archive input"));
-            }
+            let opened = capabilities::of_archive(&open.archive)?;
             Ok(Outcome::Opened {
-                format: Format::detect(&prefix),
+                format: opened.format,
+                seekable: opened.seekable,
+                support: Box::new(opened.support),
             })
         }
         Request::List(list) => {

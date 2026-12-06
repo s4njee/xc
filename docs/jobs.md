@@ -45,6 +45,37 @@ compiled-out format) and starts nothing. It also refuses, with
 `InvalidRequest`, a request that would write to standard output
 (`Request::writes_stdout`).
 
+## Capabilities
+
+Before offering an option, ask what the format can do here:
+
+```rust
+use xc_core::archive::Format;
+use xc_core::capabilities;
+
+let rar = Format::Rar.support();
+if !rar.create.is_available() {
+    // Grey out "Create RAR"; rar.create says why: not in this build,
+    // the `rar` helper missing (rar.helper), or not implemented yet.
+}
+let levels = Format::Zip.support().levels; // Some(0..=9, default 6)
+let opened = capabilities::of_archive("photos.zip".as_ref())?;
+```
+
+`Support` covers create, list, extract, test, edit and convert; encrypted
+reads and writes; volumes; levels and their default; the methods written;
+solid mode; whether the format can be read from or written to a stream; the
+metadata kept; and the helper program, with its path and version.
+`capabilities::all()` lists every format. `of_archive` (and the `Open`
+request's outcome) identifies an archive from its contents and marks it
+unreadable when its format needs seeking and it is on a pipe.
+
+`Request::validate` checks levels and availability against the same data,
+and the [format matrix](formats.md#what-each-format-can-do) is generated
+from it. Validation does not look for helper programs, so a missing `rar`
+fails when the job starts, with `HelperMissing`; `Format::support()` looks
+for it.
+
 ## Running a job
 
 ```rust

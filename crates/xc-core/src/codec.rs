@@ -8,8 +8,7 @@ use std::path::Path;
 mod bzip3;
 
 const BZIP3_MAGIC: &[u8; 5] = b"BZ3v1";
-const BZIP3_MAX_BLOCK_MIB: u32 = 32;
-#[cfg(not(feature = "experimental-bzip3"))]
+pub(crate) const BZIP3_MAX_BLOCK_MIB: u32 = 32;
 const BZIP3_DISABLED: &str = "bzip3 is experimental. Rebuild with --features experimental-bzip3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -160,17 +159,11 @@ impl Filter {
         Ok(())
     }
 
-    /// Whether `level` is valid for this codec. Does no I/O.
+    /// Whether `level` is valid for this codec ([`Filter::levels`]). Does
+    /// no I/O.
     pub fn check_level(self, level: Option<u32>) -> Result<()> {
-        let max = match self {
-            Self::None => 0,
-            Self::Gzip | Self::Bzip2 | Self::Xz => 9,
-            Self::Zstd => 22,
-            Self::Bzip3 => BZIP3_MAX_BLOCK_MIB,
-        };
         if let Some(level) = level {
-            if (matches!(self, Self::Bzip2 | Self::Bzip3) && level == 0) || level > max || max == 0
-            {
+            if !self.levels().is_some_and(|levels| levels.contains(level)) {
                 fail!(
                     ErrorKind::InvalidRequest,
                     "invalid compression level {level} for {self:?}"
@@ -182,8 +175,10 @@ impl Filter {
 
     /// Whether this build includes the codec.
     pub fn check_available(self) -> Result<()> {
-        if self == Self::Bzip3 && !cfg!(feature = "experimental-bzip3") {
-            fail!(ErrorKind::UnsupportedFormat, "{BZIP3_DISABLED}");
+        let support =
+            crate::archive::Format::Tar(self).support_with(&crate::capabilities::Build::compiled());
+        if !support.create.is_available() {
+            fail!(ErrorKind::UnsupportedFormat, "{}", BZIP3_DISABLED);
         }
         Ok(())
     }

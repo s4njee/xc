@@ -4,6 +4,7 @@
 //! choose their entry codecs inside the container instead.
 
 use crate::Sink;
+use crate::capabilities::Build;
 use crate::codec::Filter;
 use crate::entry::{self, Entry, EntryContent, Source, WalkDecision, WalkSettings};
 use crate::error::{Context, Result, require};
@@ -141,35 +142,32 @@ impl Format {
 
     /// Whether this build can create the format at `level`. Does no I/O, so
     /// a request can be refused before it starts.
+    /// The checks come from [`Format::support_with`], so they agree with
+    /// what [`crate::capabilities`] reports.
     pub fn check_create(self, level: Option<u32>) -> Result<()> {
-        match self {
-            Self::Tar(filter) => {
-                filter.check_available()?;
-                filter.check_level(level)
+        let Self::Tar(filter) = self else {
+            let support = self.support_with(&Build::compiled());
+            if !support.create.is_available() {
+                let reason = if self == Self::Rar {
+                    NO_RAR_CREATE
+                } else {
+                    NO_LIBARCHIVE
+                };
+                crate::error::fail!(ErrorKind::UnsupportedFormat, "{reason}");
             }
-            Self::Zip | Self::SevenZip => {
-                if !cfg!(feature = "libarchive") {
-                    crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_LIBARCHIVE}");
-                }
-                require!(
-                    level.is_none_or(|level| level <= 9),
-                    ErrorKind::InvalidRequest,
-                    "compression level must be between 0 and 9"
-                );
-                Ok(())
-            }
-            Self::Rar => {
-                if !cfg!(feature = "rar-create") {
-                    crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_RAR_CREATE}");
-                }
-                require!(
-                    level.is_none_or(|level| level <= 5),
-                    ErrorKind::InvalidRequest,
-                    "RAR compression level must be between 0 and 5"
-                );
-                Ok(())
-            }
-        }
+            let levels = support.levels.expect("ZIP, 7z and RAR take levels");
+            let prefix = if self == Self::Rar { "RAR c" } else { "c" };
+            require!(
+                level.is_none_or(|level| levels.contains(level)),
+                ErrorKind::InvalidRequest,
+                "{prefix}ompression level must be between {} and {}",
+                levels.min,
+                levels.max
+            );
+            return Ok(());
+        };
+        filter.check_available()?;
+        filter.check_level(level)
     }
 
     pub fn from_path(path: &Path) -> Option<Self> {

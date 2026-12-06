@@ -322,7 +322,10 @@ checksums and metadata. See the [interoperability matrix](docs/interoperability.
 
 ```text
 crates/xc-core/   the engine library: no terminal output, signals or exit
-  archive.rs      format selection, capabilities, create and visit
+  archive.rs      format selection, create and visit
+  capabilities.rs what each format can do in this build, for GUIs and validation
+  job.rs          job requests, the engine's job threads and handles
+  error.rs        typed errors with stable kinds and codes
   codec*          gzip, bzip2, xz, zstd and bzip3 filters
   native.rs       libarchive adapter for ZIP, 7z and RAR, and the RARLAB helper
   entry*          source walk, confined extraction, backups, restore policies

@@ -35,6 +35,32 @@ split and self-extracting containers are unsupported. The RAR writer
 does not accept symlinks. See [container details](container-backends.md)
 for the differences in metadata, staging, and progress.
 
+## What each format can do
+
+Generated from `xc_core::capabilities` (`markdown_matrix`), the same data a
+GUI queries and that request validation checks; a test fails when this table
+and the code disagree (`XC_BLESS=1 cargo test -p xc-core --test capabilities`
+rewrites it). It shows a build with every feature and every helper installed.
+A GUI asks `Format::support()` for what this build and machine can do, or
+`capabilities::of_archive` for an archive on disk; see [jobs](jobs.md#capabilities).
+
+<!-- capabilities:begin -->
+| Format | Create | List, extract, test | Levels (default) | Methods | Solid | Reads from | Writes to | Stores |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tar | Yes | Yes | — | — | no | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| tar.gz | Yes | Yes | 0–9 (6) | gzip | yes | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| tar.bz2 | Yes | Yes | 1–9 (6) | bzip2 | yes | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| tar.bz3 (experimental-bzip3) | Yes | Yes | 1–32 (16) MiB blocks | bzip3 | yes | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| tar.xz | Yes | Yes | 0–9 (6) | xz | yes | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| tar.zst | Yes | Yes | 0–22 (3) | zstd | yes | any stream | any stream | mode, modified time, owner, symlinks, hardlinks |
+| ZIP (libarchive) | Yes | Yes | 0–9 (6) | deflate, store | no | a seekable file | any stream | mode, modified time, symlinks |
+| 7z (libarchive) | Yes | Yes | 0–9 (6) | lzma2 | yes | a seekable file | any stream, buffered | mode, modified time, symlinks |
+| RAR (libarchive, rar-create) | With RARLAB `rar` | Yes | 0–5 (3) | rar5 | no | a seekable file | any stream, staged | mode, modified time |
+<!-- capabilities:end -->
+
+No format can be edited (CRT-4), encrypted (ENC-1, ENC-2) or split into
+volumes (FMT-1) by a job yet.
+
 ## `xct`
 
 | Tar format or filter | Support |

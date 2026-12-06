@@ -10,6 +10,7 @@
 
 pub mod archive;
 pub mod cancel;
+pub mod capabilities;
 pub mod codec;
 pub mod diagnostics;
 pub mod entry;
@@ -38,6 +39,7 @@ const _: () = {
     send_sync::<diagnostics::Warning>();
     send_sync::<archive::Format>();
     send_sync::<archive::Capabilities>();
+    send_sync::<capabilities::Support>();
     send_sync::<entry::Entry>();
     send_sync::<codec::Filter>();
     send_sync::<Error>();

@@ -227,12 +227,17 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             archive: archive.clone(),
         }))
         .unwrap();
-    assert_eq!(
-        open,
-        Outcome::Opened {
-            format: Format::Tar(Filter::Gzip)
-        }
-    );
+    let Outcome::Opened {
+        format,
+        seekable,
+        support,
+    } = open
+    else {
+        panic!("not opened: {open:?}");
+    };
+    assert_eq!(format, Format::Tar(Filter::Gzip));
+    assert!(seekable);
+    assert!(support.extract.is_available());
 
     let list = engine
         .start(Request::List(List {

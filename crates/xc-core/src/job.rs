@@ -21,6 +21,10 @@ use crate::entry::{self, EntryContent, Extractor, Kind, Restore};
 use crate::error::Context;
 use crate::progress::{self, Phase, Progress};
 use crate::progress::{Event, Observer};
+use crate::questions::{
+    self, Answer, Asker, Conflict, ConflictKind, FileKind, FileState, Mailbox, OnConflict,
+    QuestionId, QuestionKind, Resolution, Scope, Snapshot,
+};
 use crate::{Error, ErrorKind, ErrorReport, Result, Sink, tarball};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -69,9 +73,9 @@ pub struct List {
 pub struct Extract {
     pub archive: PathBuf,
     pub destination: PathBuf,
-    /// Replace existing files.
+    /// What to do when something already exists where a member goes.
     #[serde(default)]
-    pub overwrite: bool,
+    pub conflicts: OnConflict,
     /// Leading path components to remove from each member's name.
     #[serde(default)]
     pub strip_components: usize,
@@ -260,6 +264,12 @@ impl Request {
 }
 
 impl Request {
+    /// Whether the job may ask its caller questions, which only a job
+    /// started with [`Engine::start`] can answer.
+    pub fn asks_questions(&self) -> bool {
+        matches!(self, Self::Extract(extract) if extract.conflicts == OnConflict::Ask)
+    }
+
     /// Whether the job writes to standard output: a path of `-` for its
     /// output, or a listing printed as it reads.
     pub fn writes_stdout(&self) -> bool {
@@ -298,6 +308,9 @@ pub struct Stdout<'a> {
     pub file: Option<(u64, u64)>,
 }
 
+const NO_ANSWERS: &str =
+    "this request asks questions, which only a job started with Engine::start can answer";
+
 const NO_STDOUT: &str = "this job has no standard output; give a file, or run it with job::run";
 
 /// Where a job writes `path`: standard output for `-`, when the caller gave
@@ -324,8 +337,11 @@ pub fn run(
     stdout: Option<&mut Stdout<'_>>,
     progress: &Progress,
 ) -> Result<Outcome> {
+    if request.asks_questions() {
+        return Err(Error::invalid_request(NO_ANSWERS));
+    }
     let mut ledger = Ledger::default();
-    let outcome = run_recording(request, stdout, progress, &mut ledger)?;
+    let outcome = run_recording(request, stdout, progress, None, &mut ledger)?;
     if !ledger.failed.is_empty() {
         return Err(partial_error(&ledger.failed));
     }
@@ -352,6 +368,7 @@ fn run_recording(
     request: &Request,
     mut stdout: Option<&mut Stdout<'_>>,
     progress: &Progress,
+    asker: Option<&Asker>,
     ledger: &mut Ledger,
 ) -> Result<Outcome> {
     request.validate()?;
@@ -397,12 +414,13 @@ fn run_recording(
                 &extract.archive,
                 &extract.destination,
                 Selection {
-                    overwrite: extract.overwrite,
+                    conflicts: extract.conflicts,
                     strip: extract.strip_components,
                     members: &extract.members,
                     keep_going: extract.keep_going,
                 },
                 progress,
+                asker,
                 ledger,
             )?;
             Ok(Outcome::Extracted { entries })
@@ -437,6 +455,7 @@ fn run_recording(
                 staging.path(),
                 Selection::default(),
                 &Progress::default(),
+                None,
                 &mut Ledger::default(),
             )?;
             let mut tops = fs::read_dir(staging.path())?
@@ -501,7 +520,7 @@ fn read_members(
 /// Which members to extract, and how.
 #[derive(Default)]
 struct Selection<'a> {
-    overwrite: bool,
+    conflicts: OnConflict,
     strip: usize,
     members: &'a [PathBuf],
     keep_going: bool,
@@ -535,10 +554,17 @@ fn extract_into(
     destination: &Path,
     selection: Selection<'_>,
     progress: &Progress,
+    asker: Option<&Asker>,
     ledger: &mut Ledger,
 ) -> Result<u64> {
     fs::create_dir_all(destination)?;
-    let mut extractor = Extractor::new(destination, selection.overwrite, false, selection.strip)?;
+    // `Fail` lets the extractor refuse existing files with its own message.
+    // Every other policy replaces at the extractor, after the resolver has
+    // decided which entries to write and where.
+    let fail = selection.conflicts == OnConflict::Fail;
+    let mut extractor = Extractor::new(destination, !fail, false, selection.strip)?;
+    let mut resolver = (!matches!(selection.conflicts, OnConflict::Fail | OnConflict::Replace))
+        .then(|| Resolver::new(selection.conflicts, asker));
     progress.begin(None, Phase::Extracting);
     let mut entries = 0;
     archive::visit(archive, |entry, data| {
@@ -546,6 +572,24 @@ fn extract_into(
             return Ok(());
         }
         progress.file(&entry.path, Some(entry.size));
+        let placed;
+        let entry = match resolver.as_mut() {
+            None => entry,
+            Some(resolver) => match resolver.place(destination, selection.strip, entry)? {
+                Placement::Write(moved) => {
+                    placed = moved;
+                    placed.as_ref().unwrap_or(entry)
+                }
+                Placement::Skip(reason) => {
+                    ledger.skipped.push(EntryReport {
+                        path: entry.path.clone(),
+                        reason: ErrorReport::from(&reason.at_member(&entry.path)),
+                    });
+                    progress.file_skipped();
+                    return Ok(());
+                }
+            },
+        };
         match extractor.entry_with(entry, data, Restore::default()) {
             Ok(()) => {
                 entries += 1;
@@ -569,6 +613,207 @@ fn extract_into(
     }
     progress.finish();
     Ok(entries)
+}
+
+/// Where an entry goes, after conflicts are settled.
+enum Placement {
+    /// Write it; under another name when given one.
+    Write(Option<entry::Entry>),
+    /// Leave it out, for this reason.
+    Skip(Error),
+}
+
+/// A resolution that settles later conflicts of the same kind.
+struct Remembered {
+    kind: ConflictKind,
+    /// The directory it applies to, or none for the whole job.
+    directory: Option<PathBuf>,
+    resolution: Resolution,
+}
+
+/// Settles conflicts during one extraction: by policy, by a remembered
+/// answer, or by asking.
+struct Resolver<'a> {
+    policy: OnConflict,
+    asker: Option<&'a Asker>,
+    remembered: Vec<Remembered>,
+    /// Destination paths written under another name, so that what is below
+    /// a renamed directory follows it.
+    renames: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(policy: OnConflict, asker: Option<&'a Asker>) -> Self {
+        Self {
+            policy,
+            asker,
+            remembered: Vec::new(),
+            renames: Vec::new(),
+        }
+    }
+
+    fn renamed(&self, path: PathBuf) -> PathBuf {
+        for (from, to) in self.renames.iter().rev() {
+            if let Ok(rest) = path.strip_prefix(from) {
+                return to.join(rest);
+            }
+        }
+        path
+    }
+
+    /// Decide where `entry` goes in `root`.
+    fn place(&mut self, root: &Path, strip: usize, entry: &entry::Entry) -> Result<Placement> {
+        // A name the extractor will refuse or ignore needs no decision.
+        let Ok(Some(original)) = entry::stripped(&entry.path, strip) else {
+            return Ok(Placement::Write(None));
+        };
+        if original.as_os_str().is_empty() {
+            return Ok(Placement::Write(None));
+        }
+        let mut path = self.renamed(original.clone());
+        let incoming = FileState {
+            kind: match entry.kind {
+                Kind::File | Kind::Hardlink(_) => FileKind::File,
+                Kind::Directory => FileKind::Directory,
+                Kind::Symlink(_) => FileKind::Symlink,
+                Kind::Unsupported => FileKind::Other,
+            },
+            size: entry.size,
+            modified: entry.mtime.map(Into::into),
+        };
+        loop {
+            let Some(existing) = Snapshot::of(&root.join(&path))? else {
+                break;
+            };
+            if existing.state.kind == FileKind::Directory && incoming.kind == FileKind::Directory {
+                break;
+            }
+            let conflict = Conflict {
+                path: path.clone(),
+                existing: existing.state,
+                incoming,
+                keep_both_name: questions::keep_both_name(root, &path),
+            };
+            let directory = path.parent().map(Path::to_owned).unwrap_or_default();
+            let Some(resolution) = self.resolve(root, &conflict, &directory, existing)? else {
+                // What was there changed while the question waited: ask
+                // again about what is there now.
+                continue;
+            };
+            match resolution {
+                Resolution::Replace => break,
+                Resolution::Skip => return Ok(Placement::Skip(kept(&path))),
+                Resolution::ReplaceIfNewer => match (incoming.modified, existing.state.modified) {
+                    (Some(new), Some(old)) if new > old => break,
+                    _ => {
+                        return Ok(Placement::Skip(Error::new(
+                            ErrorKind::Conflict,
+                            format!(
+                                "{} is at least as new as the entry; kept it",
+                                path.display()
+                            ),
+                        )));
+                    }
+                },
+                Resolution::KeepBoth => {
+                    self.renames.push((path, conflict.keep_both_name.clone()));
+                    path = conflict.keep_both_name;
+                    break;
+                }
+                Resolution::Rename { name } => {
+                    let renamed = directory.join(name);
+                    self.renames.push((path, renamed.clone()));
+                    // The new name may be taken too: check it again.
+                    path = renamed;
+                }
+                Resolution::Cancel => {
+                    return Err(Error::new(
+                        ErrorKind::Cancelled,
+                        "cancelled in answer to a conflict",
+                    ));
+                }
+            }
+        }
+        if path == original {
+            return Ok(Placement::Write(None));
+        }
+        // Keep the components the extractor strips, so that it arrives at
+        // the new name.
+        let prefix: PathBuf = entry
+            .path
+            .components()
+            .filter(|component| matches!(component, std::path::Component::Normal(_)))
+            .take(strip)
+            .collect();
+        let mut moved = entry.clone();
+        moved.path = prefix.join(&path);
+        if let Kind::Hardlink(target) = &entry.kind {
+            if let Ok(Some(stripped)) = entry::stripped(target, strip) {
+                moved.kind = Kind::Hardlink(prefix.join(self.renamed(stripped)));
+            }
+        }
+        Ok(Placement::Write(Some(moved)))
+    }
+
+    /// The resolution for `conflict`: the policy's, a remembered one, or
+    /// the caller's answer. None when what exists changed while the
+    /// question waited.
+    fn resolve(
+        &mut self,
+        root: &Path,
+        conflict: &Conflict,
+        directory: &Path,
+        existing: Snapshot,
+    ) -> Result<Option<Resolution>> {
+        let resolution = match self.policy {
+            OnConflict::Fail | OnConflict::Replace => Resolution::Replace,
+            OnConflict::Skip => Resolution::Skip,
+            OnConflict::KeepBoth => Resolution::KeepBoth,
+            OnConflict::ReplaceIfNewer => Resolution::ReplaceIfNewer,
+            OnConflict::Ask => {
+                let kind = conflict.kind();
+                if let Some(remembered) = self.remembered.iter().rev().find(|remembered| {
+                    remembered.kind == kind
+                        && remembered
+                            .directory
+                            .as_deref()
+                            .is_none_or(|remembered| remembered == directory)
+                }) {
+                    return Ok(Some(remembered.resolution.clone()));
+                }
+                let asker = self
+                    .asker
+                    .ok_or_else(|| Error::invalid_request(NO_ANSWERS))?;
+                let Some(answer) = asker.ask(QuestionKind::Conflict(conflict.clone()))? else {
+                    // Timed out: keep what exists.
+                    return Ok(Some(Resolution::Skip));
+                };
+                let Answer::Conflict { resolution, scope } = answer else {
+                    unreachable!("the mailbox only accepts answers that fit");
+                };
+                // The answer is about what the question described.
+                if Snapshot::of(&root.join(&conflict.path))? != Some(existing) {
+                    return Ok(None);
+                }
+                if scope != Scope::Item && resolution != Resolution::Cancel {
+                    self.remembered.push(Remembered {
+                        kind,
+                        directory: (scope == Scope::Directory).then(|| directory.to_owned()),
+                        resolution: resolution.clone(),
+                    });
+                }
+                resolution
+            }
+        };
+        Ok(Some(resolution))
+    }
+}
+
+fn kept(path: &Path) -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        format!("{} already exists; kept it", path.display()),
+    )
 }
 
 fn compress_stream(
@@ -693,6 +938,12 @@ impl Engine {
     /// write to the process's standard output, so a request that would
     /// fails too; [`run`] such a request with the output it should use.
     pub fn start(&self, request: Request) -> Result<JobHandle> {
+        self.start_with(request, questions::Options::default())
+    }
+
+    /// [`start`](Self::start), with `options` for the questions the job
+    /// asks.
+    pub fn start_with(&self, request: Request, options: questions::Options) -> Result<JobHandle> {
         request.validate()?;
         if request.writes_stdout() {
             return Err(Error::invalid_request(NO_STDOUT));
@@ -701,6 +952,8 @@ impl Engine {
         let token = CancelToken::new();
         let (sender, events) = progress::channel();
         let job_token = token.clone();
+        let mailbox = Arc::new(Mailbox::default());
+        let job_mailbox = mailbox.clone();
         let thread = thread::Builder::new()
             .name(format!("xc-job-{}", id.0))
             .spawn(move || {
@@ -708,12 +961,13 @@ impl Engine {
                 let recorder = Arc::new(Recorder::new(Arc::new(sender)));
                 let progress = Progress::new(recorder.clone());
                 let warnings = progress.clone();
+                let asker = Asker::new(job_mailbox, recorder.clone(), options);
                 let mut ledger = Ledger::default();
                 let outcome = diagnostics::scope(
                     move |warning: &diagnostics::Warning| warnings.warn(warning.clone()),
                     || {
                         cancel::scope(&job_token, || {
-                            run_recording(&request, None, &progress, &mut ledger)
+                            run_recording(&request, None, &progress, Some(&asker), &mut ledger)
                         })
                     },
                 );
@@ -724,15 +978,22 @@ impl Engine {
             id,
             token,
             events,
-            thread,
+            mailbox,
+            thread: Some(thread),
         })
     }
 
     /// Start `request` and wait for its result: the blocking form of
     /// [`start`](Self::start). A request that cannot start is a failed
-    /// result.
+    /// result, and so is one that asks questions, which nobody could
+    /// answer.
     pub fn run(&self, request: Request) -> JobResult {
-        match self.start(request.clone()) {
+        let started = if request.asks_questions() {
+            Err(Error::invalid_request(NO_ANSWERS))
+        } else {
+            self.start(request.clone())
+        };
+        match started {
             Ok(job) => job.wait(),
             Err(error) => JobResult::new(
                 &request,
@@ -750,7 +1011,8 @@ pub struct JobHandle {
     id: JobId,
     token: CancelToken,
     events: progress::Receiver,
-    thread: thread::JoinHandle<JobResult>,
+    mailbox: Arc<Mailbox>,
+    thread: Option<thread::JoinHandle<JobResult>>,
 }
 
 impl JobHandle {
@@ -770,20 +1032,42 @@ impl JobHandle {
         self.token.cancel();
     }
 
-    /// Whether the job's thread has finished.
-    pub fn is_finished(&self) -> bool {
-        self.thread.is_finished()
+    /// Answer the question `id`, which the job asked in an
+    /// [`Event::Question`]. Fails with `InvalidRequest` when that question
+    /// is not waiting, or the answer does not fit it; the question then
+    /// stays open.
+    pub fn answer(&self, id: QuestionId, answer: Answer) -> Result<()> {
+        self.mailbox.answer(id, answer)
     }
 
-    /// Wait for the job to end and take its result.
-    pub fn wait(self) -> JobResult {
-        self.thread.join().unwrap_or_else(|_| JobResult {
+    /// Whether the job's thread has finished.
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    /// Wait for the job to end and take its result. Nobody can answer
+    /// questions once this is called: a question still waiting, or asked
+    /// later, ends the job as cancelled.
+    pub fn wait(mut self) -> JobResult {
+        self.mailbox.close();
+        let thread = self.thread.take().expect("a job is waited for once");
+        thread.join().unwrap_or_else(|_| JobResult {
             error: Some(ErrorReport::from(&Error::new(
                 ErrorKind::Other,
                 "the job panicked",
             ))),
             ..JobResult::empty(Status::Failed)
         })
+    }
+}
+
+impl Drop for JobHandle {
+    /// A dropped handle cannot answer questions: a job that asks one ends
+    /// as cancelled rather than waiting forever. Otherwise the job runs on.
+    fn drop(&mut self) {
+        self.mailbox.close();
     }
 }
 

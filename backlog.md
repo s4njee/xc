@@ -447,6 +447,29 @@ callers set a policy up front, and the CLI uses this path.
 - Tests cover every answer, scope, timeout and cancellation while a question
   is pending.
 
+**Progress (2026-12-06).** `xc_core::questions` defines `Question`s
+(`Conflict`, `Password`, `Confirmation`) with an ID and what is needed to
+answer them, and `Answer`s; `Event::Question` delivers them and
+`JobHandle::answer` replies, refusing an answer that does not fit or a
+question that is not waiting. `Extract` takes a `conflicts` policy instead
+of `overwrite`: `fail`, `replace`, `skip`, `keep_both`, `replace_if_newer`
+or `ask`. With `ask`, each conflict reports the existing and incoming kind,
+size and modified time and the keep-both name, and takes replace, skip,
+keep both, rename, replace if newer or cancel, for the item, its directory
+or the rest of the job; a scoped answer applies only to conflicts of the
+same kind, and a conflict whose file changed before the answer is asked
+again. Renamed directories carry what is below them. Questions wait until
+answered, cancelled, or a timeout the caller set with `Engine::start_with`
+(then the entry is skipped). Skipped entries go to the result's `skipped`
+list. Passwords travel as a `Secret` zeroed on drop. The `xc` CLI maps
+`--overwrite` to the `replace` policy and its absence to `fail`, and
+`tests/cli.rs` passes unchanged. `crates/xc-core/tests/questions.rs` and
+the module's unit tests cover every answer, scope, the revision rule,
+timeouts, cancellation while a question waits, every policy, and JSON.
+Remaining: nothing asks for a password until ENC-1 reads encrypted
+archives, and no policy-gated action asks for confirmation yet (EXT-7
+decides which actions need it); conflict policies cover extraction only.
+
 ### API-7 — Job results and receipts · P1 · S
 
 **Why:** the GUI shows a summary, keeps history and offers "show in folder" or

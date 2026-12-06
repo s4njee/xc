@@ -11,6 +11,7 @@
 //! See `docs/events.md` for the event order of each operation.
 
 use crate::diagnostics::Warning;
+use crate::questions::Question;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -52,6 +53,8 @@ pub enum Event {
     Phase(Phase),
     /// A condition worth reporting that does not stop the job.
     Warning(Warning),
+    /// The job is waiting for an answer; see [`crate::questions`].
+    Question(Question),
     /// The job's work is complete. Always the last event of a successful job.
     Finished(Summary),
 }
@@ -76,6 +79,8 @@ pub enum EntryOutcome {
     Done,
     /// The entry failed and the job went on without it (`keep_going`).
     Failed,
+    /// The job left the entry out, as a conflict policy or answer said.
+    Skipped,
 }
 
 /// Final counters of a completed job.
@@ -238,6 +243,11 @@ impl Progress {
     /// The current entry failed and the job goes on without it.
     pub fn file_failed(&self) {
         self.entry_finished(EntryOutcome::Failed);
+    }
+
+    /// The job left the current entry out.
+    pub fn file_skipped(&self) {
+        self.entry_finished(EntryOutcome::Skipped);
     }
 
     fn entry_finished(&self, outcome: EntryOutcome) {
@@ -574,7 +584,7 @@ impl Meter {
                 self.output = self.output.max(summary.output);
                 self.entries_done = summary.entries;
             }
-            Event::Warning(_) => {}
+            Event::Warning(_) | Event::Question(_) => {}
         }
     }
 

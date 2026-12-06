@@ -6,6 +6,7 @@ use xc_core::cancel::CancelToken;
 use xc_core::codec::Filter;
 use xc_core::job::{self, Request};
 use xc_core::progress::Progress;
+use xc_core::questions::OnConflict;
 
 mod progress;
 mod stdout;
@@ -198,7 +199,11 @@ fn run(cli: Cli) -> Result<()> {
             Request::Extract(job::Extract {
                 archive,
                 destination: directory,
-                overwrite,
+                conflicts: if overwrite {
+                    OnConflict::Replace
+                } else {
+                    OnConflict::Fail
+                },
                 strip_components,
                 members: Vec::new(),
                 keep_going: false,

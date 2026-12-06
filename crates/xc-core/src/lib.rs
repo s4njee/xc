@@ -21,6 +21,7 @@ pub mod mutation;
 #[cfg(feature = "libarchive")]
 mod native;
 pub mod progress;
+pub mod questions;
 pub mod tarball;
 
 pub use error::{Error, ErrorKind, ErrorReport, Result};
@@ -48,6 +49,9 @@ const _: () = {
     send_sync::<job::Outcome>();
     send_sync::<job::Engine>();
     send_sync::<job::JobHandle>();
+    send_sync::<job::JobResult>();
+    send_sync::<questions::Question>();
+    send_sync::<questions::Answer>();
 };
 
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was

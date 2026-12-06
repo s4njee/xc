@@ -12,6 +12,7 @@ use xc_core::job::{
     Open, Outcome, Request, Status, Test,
 };
 use xc_core::progress::{Event, Phase};
+use xc_core::questions::OnConflict;
 use xc_core::{ErrorKind, Result};
 
 fn tree(dir: &Path) -> PathBuf {
@@ -35,7 +36,7 @@ fn every_request(dir: &Path) -> Vec<Request> {
         Request::Extract(Extract {
             archive: p("a.7z"),
             destination: p("out"),
-            overwrite: true,
+            conflicts: OnConflict::Ask,
             strip_components: 1,
             members: vec![PathBuf::from("docs")],
             keep_going: true,
@@ -92,7 +93,7 @@ fn requests_round_trip_through_json() {
         Request::Extract(Extract {
             archive: "a.tar".into(),
             destination: "out".into(),
-            overwrite: false,
+            conflicts: OnConflict::Fail,
             strip_components: 0,
             members: vec![],
             keep_going: false,
@@ -291,7 +292,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
         .run(Request::Extract(Extract {
             archive: archive.clone(),
             destination: out.clone(),
-            overwrite: false,
+            conflicts: OnConflict::Fail,
             strip_components: 0,
             members: vec![],
             keep_going: false,

@@ -7,6 +7,7 @@ use xc_core::ErrorKind;
 use xc_core::diagnostics::Warning;
 use xc_core::job::{Create, Engine, Extract, JobResult, List, Open, Outcome, Request, Status};
 use xc_core::progress::{EntryOutcome, Event};
+use xc_core::questions::OnConflict;
 
 fn create(archive: &Path, sources: Vec<PathBuf>, overwrite: bool) -> Request {
     Request::Create(Create {
@@ -22,7 +23,7 @@ fn extract(archive: &Path, destination: &Path, keep_going: bool) -> Request {
     Request::Extract(Extract {
         archive: archive.to_owned(),
         destination: destination.to_owned(),
-        overwrite: false,
+        conflicts: OnConflict::Fail,
         strip_components: 0,
         members: vec![],
         keep_going,

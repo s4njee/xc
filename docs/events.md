@@ -29,8 +29,9 @@ thousands of events. The job spends under 1% of its time handing out events.
 | `Phase(phase)` | The job entered a phase. The current entry ends; entry progress resumes with the next `EntryStarted`. |
 | `EntryStarted { id, path, size }` | An entry started: a source file, an archive member, or a stream. `id` counts from 1 within the job. |
 | `Bytes { input, output }` | Cumulative payload bytes read and archive or stream bytes written. Both only grow. |
-| `EntryFinished { id, outcome, entries_done }` | The entry with `id` finished: `outcome` is `Done`, or `Failed` when the job records the failure and goes on (`keep_going`). `entries_done` counts finished entries of either outcome. |
+| `EntryFinished { id, outcome, entries_done }` | The entry with `id` finished: `outcome` is `Done`; `Failed` when the job records the failure and goes on (`keep_going`); or `Skipped` when a conflict policy or answer left it out. `entries_done` counts finished entries of either outcome. |
 | `Warning(warning)` | A condition worth reporting that does not stop the job. |
+| `Question(question)` | The job waits for an answer ([jobs](jobs.md#questions)). Never dropped. |
 | `Finished(Summary { input, output, entries })` | The job's work is complete. It is the last event of a successful job, and `output` is the final archive or stream size. |
 
 A failed or cancelled job ends without `Finished`; its result, from

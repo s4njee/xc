@@ -17,7 +17,7 @@ so a GUI can persist its queue or hand a job to a worker process:
 |---|---|---|
 | `Open { archive }` | Identifies the format from the content, and what can be done with it. | `Opened { format, seekable, support }` |
 | `List { archive, print_names }` | Reads every member's metadata. `print_names` also streams names to standard output, as `xc list` does. | `Listed { members }` |
-| `Extract { archive, destination, overwrite, strip_components, members, keep_going }` | Extracts into `destination`, creating it. `members` limits it to those names and what is below them; `keep_going` records failed members and goes on. | `Extracted { entries }` |
+| `Extract { archive, destination, conflicts, strip_components, members, keep_going }` | Extracts into `destination`, creating it. `conflicts` says what to do about existing files ([questions](#questions)); `members` limits it to those names and what is below them; `keep_going` records failed members and goes on. | `Extracted { entries }` |
 | `Create { archive, sources, format, level, overwrite }` | Creates an archive; `format` defaults to the one the name implies. | `Created { format }` |
 | `Test { archive }` | Reads every member and checks every checksum, writing nothing. | `Tested { entries }` |
 | `Convert { archive, output, format, level, overwrite }` | Rewrites an archive in another format. | `Converted { format, entries }` |
@@ -80,12 +80,14 @@ for it.
 
 ```rust
 use xc_core::job::{Engine, Extract, Request, Status};
+use xc_core::progress::Event;
+use xc_core::questions::{Answer, OnConflict, Resolution, Scope};
 
 let engine = Engine::new();
 let request = Request::Extract(Extract {
     archive: "photos.zip".into(),
     destination: "photos".into(),
-    overwrite: false,
+    conflicts: OnConflict::Ask, // ask about each existing file
     strip_components: 0,
     members: vec![],  // everything
     keep_going: true, // record failed members and go on
@@ -93,7 +95,14 @@ let request = Request::Extract(Extract {
 let job = engine.start(request.clone())?;
 // On a UI thread, poll without blocking:
 while let Some(event) = job.events().try_recv() {
-    // update the display
+    // update the display, or show a question:
+    if let Event::Question(question) = event {
+        // ... later, when the user picks:
+        job.answer(question.id, Answer::Conflict {
+            resolution: Resolution::KeepBoth,
+            scope: Scope::Directory,
+        })?;
+    }
 }
 // Cancel button: job.cancel();
 let result = job.wait();
@@ -123,6 +132,49 @@ To run a request on the current thread instead, as the CLI does, call
 with your own `Progress` observer and, as a `job::Stdout`, the writer a path
 of `-` should reach. Pass `None` to refuse such requests. `job::run` returns
 `Result<Outcome>`; a partial job is an error there.
+
+## Questions
+
+Some decisions are the user's. A job started with `Engine::start` asks by
+sending `Event::Question(Question { id, kind })` and waits for
+`JobHandle::answer(id, answer)`:
+
+| Question | Carries | Answers |
+|---|---|---|
+| `Conflict` | The destination-relative `path`; `existing` and `incoming` (kind, size, modified time); `keep_both_name`, the name "keep both" would use. | `Answer::Conflict { resolution, scope }` with `replace`, `skip`, `keep_both`, `rename { name }`, `replace_if_newer` or `cancel`; scope `item`, `directory` or `job`. |
+| `Password` | The archive, the member (none when headers are encrypted), the attempt number. | `Answer::Password { password }` or `Answer::Skip`. No format asks yet (ENC-1). |
+| `Confirmation` | The action, such as keeping a setuid bit, its path and an English message. | `Answer::Confirm { yes }`. Nothing asks yet. |
+
+The rules:
+
+- An answer must fit its question; one that does not, or one for a question
+  that is not waiting, fails with `InvalidRequest` and the question stays.
+  A rename names one file in the same directory and answers only its item.
+- A scoped answer settles later conflicts of the same kind only: replacing
+  file over file for the rest of the job does not decide a directory
+  arriving where a file is. `directory` reaches conflicts in the same
+  destination directory. The latest matching answer wins.
+- An answer is about what the question described. If the existing file
+  changed before the answer arrived, the job asks again about what is
+  there now; if it is gone, there is no conflict.
+- "Keep both" and "rename" write the entry under the new name; what is below
+  a renamed directory follows it.
+- `cancel()` while a question waits ends the job as `Cancelled` within
+  250 ms. A dropped handle, or one in `wait()`, can no longer answer, so a
+  job that asks then ends as cancelled.
+- Questions wait until answered, unless `Engine::start_with(request,
+  questions::Options { timeout })` sets a timeout; then the job takes the
+  safe default: it skips the entry, or refuses the action.
+
+A caller that cannot answer sets a policy instead: `conflicts` is `fail`
+(the default: the existing file is an error), `replace`, `skip`,
+`keep_both`, `replace_if_newer`, or `ask`. The `xc` CLI uses `replace` for
+`--overwrite` and `fail` otherwise. `Engine::run` and `job::run` cannot
+answer, so they refuse `ask` with `InvalidRequest`. Skipped entries appear
+in the result's `skipped` list, with `EntryOutcome::Skipped` in the events.
+
+Passwords travel as `questions::Secret`, whose bytes are overwritten when it
+is dropped and which `Debug` does not show.
 
 ## Results
 

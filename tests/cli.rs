@@ -3375,6 +3375,54 @@ fn gnu_tar_empty_and_large_members_interoperate() {
 }
 
 #[test]
+fn xc_ends_quietly_by_sigpipe_when_stdout_closes() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("tree")).unwrap();
+    for i in 0..64 {
+        fs::write(root.join(format!("tree/file-{i:02}")), vec![b'x'; 4096]).unwrap();
+    }
+    for archive in ["tree.tar", "tree.zip"] {
+        ok(root, XC, &["create", archive, "tree"], None);
+    }
+    ok(root, XC, &["compress", "tree/file-00", "file.zst"], None);
+    for args in [
+        &["list", "tree.tar"][..],
+        &["list", "tree.zip"],
+        &["create", "-", "--format=tar.zst", "tree"],
+        &["create", "-", "--format=zip", "tree"],
+        &["create", "-", "--format=7z", "tree"],
+        &["decompress", "file.zst", "-"],
+        &["compress", "tree/file-00", "-", "--format=xz"],
+    ] {
+        // Every write meets a reader that has already gone, as with `| head`.
+        let (closed, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let out = Command::new(XC)
+            .args(["--progress=never"])
+            .args(args)
+            .current_dir(root)
+            .stdout(Stdio::from(OwnedFd::from(closed)))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGPIPE),
+            "{args:?}: {out:?}"
+        );
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+    // Other failures still explain themselves.
+    let missing = cmd(root, XC, &["list", "missing.tar"], None);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing.tar"));
+}
+
+#[test]
 fn xc_cli_detects_content_and_explains_stream_requirements() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -140,6 +140,17 @@ impl From<Format> for ArchiveFormat {
 fn main() {
     let cli = Cli::parse();
     if let Err(error) = xc::install_interrupt_handler().and_then(|()| run(cli)) {
+        if xc::is_stdout_closed(&error) {
+            // The reader of stdout went away (`xc list archive | head`).
+            // Rust ignores SIGPIPE, so end the way tar and other filters
+            // do: quietly, with the pipeline's signal as the status.
+            // SAFETY: SIGPIPE is a valid signal and SIG_DFL is its default handler.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                libc::raise(libc::SIGPIPE);
+            }
+            std::process::exit(128 + libc::SIGPIPE);
+        }
         eprintln!("xc: {error:#}");
         std::process::exit(1);
     }
@@ -170,7 +181,7 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Action::List { archive } => {
-            let mut out = io::stdout().lock();
+            let mut out = xc::stdout();
             archive::visit(&archive, |entry, _| {
                 write_name(&mut out, &entry.path, matches!(entry.kind, Kind::Directory))?;
                 Ok(())

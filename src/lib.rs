@@ -69,13 +69,66 @@ pub fn probe<R: Read>(mut input: R) -> Result<(Vec<u8>, impl Read)> {
     Ok((prefix.clone(), io::Cursor::new(prefix).chain(input)))
 }
 
+/// Marks an `io::Error` raised because the reader of standard output went
+/// away, as in `xc list archive | head`. Only writes through [`stdout`] carry
+/// it, so a broken pipe to a helper process stays an ordinary error.
+#[derive(Debug)]
+pub struct StdoutClosed;
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("standard output was closed by its reader")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// Standard output that reports a closed pipe as [`StdoutClosed`].
+pub struct Stdout(io::StdoutLock<'static>);
+
+/// Lock standard output for writing archive data or listings.
+pub fn stdout() -> Stdout {
+    Stdout(io::stdout().lock())
+}
+
+fn mark_closed(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        io::Error::new(io::ErrorKind::BrokenPipe, StdoutClosed)
+    } else {
+        error
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(mark_closed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(mark_closed)
+    }
+}
+
+/// Whether `error` comes from standard output's reader closing the pipe.
+/// The marker can sit inside an `io::Error` that encoders and libarchive
+/// pass along unchanged, so each cause is checked for both forms.
+pub fn is_stdout_closed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<StdoutClosed>()
+            || cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<StdoutClosed>())
+    })
+}
+
 pub fn write_output(
     dest: &Path,
     overwrite: bool,
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     if dest == Path::new("-") {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = stdout();
         write(&mut stdout)?;
         stdout.flush()?;
         check_interrupt()?;

@@ -143,7 +143,8 @@ pub struct Summary {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Phase {
-    /// Finding inputs; totals are not known yet.
+    /// Finding inputs, so totals are not known yet; or reading an
+    /// archive's list of entries ([`crate::browse::ArchiveIndex`]).
     Scanning,
     /// Reading inputs and encoding them.
     Compressing,

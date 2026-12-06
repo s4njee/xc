@@ -18,6 +18,7 @@ experimental-bzip3 = ["dep:pkg-config"]
 anyhow.workspace = true
 bzip2.workspace = true
 cap-std.workspace = true
+crc32fast.workspace = true
 filetime.workspace = true
 flate2.workspace = true
 libc.workspace = true

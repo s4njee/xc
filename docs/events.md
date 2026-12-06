@@ -48,7 +48,7 @@ data is tagged by `warning`, such as
 
 | Phase | Label | Live counts |
 |---|---|---|
-| `Scanning` | Scanning | none: totals are not known yet |
+| `Scanning` | Scanning | none: totals are not known yet. Opening an archive index uses it too, with byte counts |
 | `Compressing` | Compressing | entry and byte counts |
 | `FinishingCompression` | Finishing compression | output only |
 | `FinalizingArchive` | Finalizing archive | output only |

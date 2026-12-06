@@ -248,6 +248,8 @@ pub enum ReadEvent<'a> {
 struct RecordSpan {
     start: u64,
     end: u64,
+    /// Where the member's stored data starts.
+    data: u64,
     stored_size: u64,
     sparse: Option<volume::SparseRange>,
     style: Style,
@@ -323,6 +325,97 @@ pub fn filter_records(
         },
     )?;
     tape.into_inner().finish()
+}
+
+/// Where one member sits in an uncompressed tar stream, for the archive
+/// index (`crate::browse`).
+pub(crate) struct MemberSpan {
+    /// The first byte of the member's first header, extensions included.
+    pub start: u64,
+    /// The first byte of its stored data.
+    pub data: u64,
+    /// Whether its stored data is a sparse layout rather than its contents.
+    pub sparse: bool,
+}
+
+/// Moves a reader to an absolute position.
+pub(crate) type SeekTo<'a, R> = &'a dyn Fn(&mut R, u64) -> io::Result<()>;
+
+/// Visit every member of the tar stream `input`, with its span. `seek`
+/// skips a member's data without reading it; without one, the data is
+/// read and dropped.
+pub(crate) fn scan_members<R: Read>(
+    input: R,
+    seek: Option<SeekTo<'_, R>>,
+    mut visit: impl FnMut(&Entry, &Header, &Pax, MemberSpan) -> Result<()>,
+) -> Result<()> {
+    walk(
+        input,
+        ReadOptions::default(),
+        false,
+        false,
+        || {},
+        |input, remaining| {
+            let end = input
+                .position
+                .checked_add(remaining)
+                .context("archive offset overflow")?;
+            if let Some(seek) = seek {
+                seek(&mut input.inner, end)?;
+                input.position = end;
+                return Ok(());
+            }
+            ensure!(
+                crate::copy(&mut input.take(remaining), &mut io::sink())? == remaining,
+                "truncated tar member"
+            );
+            Ok(())
+        },
+        |entry, header, pax, data, span| {
+            visit(
+                entry,
+                header,
+                pax,
+                MemberSpan {
+                    start: span.start,
+                    data: span.data,
+                    sparse: data.is_sparse(),
+                },
+            )
+        },
+    )
+}
+
+/// Read the one member whose headers start at the beginning of `input`,
+/// handing its logical contents to `read`.
+#[allow(dead_code)] // for reading members (BRW-2)
+pub(crate) fn read_member(
+    input: impl Read,
+    read: impl FnOnce(&Entry, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    let stop = std::cell::Cell::new(false);
+    let mut read = Some(read);
+    walk(
+        input,
+        ReadOptions {
+            stop: Some(&stop),
+            ..ReadOptions::default()
+        },
+        false,
+        false,
+        || {},
+        |input, remaining| {
+            crate::copy(&mut input.take(remaining), &mut io::sink())?;
+            Ok(())
+        },
+        |entry, _, _, data, _| {
+            stop.set(true);
+            match read.take() {
+                Some(read) => read(entry, data),
+                None => Ok(()),
+            }
+        },
+    )
 }
 
 pub fn index_file<R: Read + Seek>(
@@ -757,6 +850,7 @@ fn walk<T: Read>(
                         RecordSpan {
                             start,
                             end: input.position,
+                            data: input.position,
                             stored_size: 0,
                             sparse: None,
                             style: Style::Pax,
@@ -990,6 +1084,7 @@ fn walk<T: Read>(
                 RecordSpan {
                     start,
                     end,
+                    data: stored_at,
                     stored_size,
                     sparse: sparse_range,
                     style: record_style,

@@ -13,6 +13,7 @@ supported:
 | `job` | Requests, `Engine`, `JobHandle`, `JobControl`, `JobResult`, `Outcome`, `job::run` |
 | `questions` | Questions, answers, conflict policies, `Options` |
 | `capabilities` | What each format can do in this build and on this machine |
+| `browse` | `ArchiveIndex`, `EntryInfo` and the other browsing types |
 | `worker` | `Worker`, `Limits`, `serve` and the worker protocol types |
 | `progress` | `Event`, `Progress`, `Observer`, `channel`, `Meter` |
 | `cancel` | `CancelToken`, `scope`, `check`, `Cancelled` |

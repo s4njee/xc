@@ -872,6 +872,7 @@ dependencies = [
  "anyhow",
  "bzip2",
  "cap-std",
+ "crc32fast",
  "filetime",
  "flate2",
  "libc",

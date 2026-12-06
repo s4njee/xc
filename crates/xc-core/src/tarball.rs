@@ -1,7 +1,7 @@
 pub mod input;
 mod metadata;
 mod pax_options;
-mod reader;
+pub(crate) mod reader;
 mod source;
 mod sparse;
 pub mod volume;

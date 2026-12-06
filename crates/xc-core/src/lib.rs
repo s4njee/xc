@@ -10,14 +10,15 @@
 //! [`job::Engine::start`] (or [`worker::Worker::start`] for a separate
 //! process), read its [`progress::Event`]s, answer its [`questions`], and
 //! wait for its [`job::JobResult`]. Ask [`capabilities`] what a format can do
-//! before you offer an option. `docs/integration.md` covers threads, event
+//! before you offer an option, and use [`browse`] to show an archive's
+//! contents without extracting it. `docs/integration.md` covers threads, event
 //! order, questions, error messages and cancellation.
 //!
 //! # Stability
 //!
 //! The supported API is the modules [`job`], [`questions`],
-//! [`capabilities`], [`worker`], [`progress`], [`cancel`], [`diagnostics`]
-//! and [`error`], with [`archive::Format`] and [`codec::Filter`]. It follows
+//! [`capabilities`], [`browse`], [`worker`], [`progress`], [`cancel`],
+//! [`diagnostics`] and [`error`], with [`archive::Format`] and [`codec::Filter`]. It follows
 //! semantic versioning, and `cargo semver-checks` checks it in CI. Items
 //! hidden from these docs exist for the `xc` and `xct` command lines and may
 //! change in any release. See `docs/api-stability.md`.
@@ -25,6 +26,7 @@
 #![deny(missing_docs)]
 
 pub mod archive;
+pub mod browse;
 pub mod cancel;
 pub mod capabilities;
 pub mod codec;
@@ -75,6 +77,8 @@ const _: () = {
     send_sync::<job::JobControl>();
     send_sync::<questions::Question>();
     send_sync::<questions::Answer>();
+    send_sync::<browse::ArchiveIndex>();
+    send_sync::<browse::EntryInfo>();
 };
 
 /// Fail with [`cancel::Cancelled`] if the job running on this thread was

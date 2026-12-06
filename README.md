@@ -346,6 +346,7 @@ bench/            progress and streaming benchmarks
 - **[Format matrix](docs/formats.md)** and **[container backends](docs/container-backends.md)**
 - **[Shared archive interface](docs/archive-engine.md)**, **[jobs](docs/jobs.md)**, **[progress events](docs/events.md)**, **[errors](docs/errors.md)** and the **[worker protocol](docs/worker.md)**
 - **[Architecture decisions](docs/adr/README.md)** for the embeddable engine and the GUI
+- **[Browsing archives](docs/browsing.md)** without extracting them
 - **[Embedding xc-core](docs/integration.md)** and its **[API stability policy](docs/api-stability.md)**
 - **[Installation](docs/install.md)**
 - **[Interoperability matrix](docs/interoperability.md)** and **[performance](docs/performance.md)**

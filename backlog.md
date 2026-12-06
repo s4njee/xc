@@ -625,6 +625,21 @@ original order index. Fields the format lacks are `None`, never zero.
 **Done when:** fixtures for every format assert each field it stores, and the
 docs table lists which formats provide which fields.
 
+**Progress (2026-12-06).** The new supported module `xc_core::browse`
+reports entries as `EntryInfo`, not as the internal `entry::Entry`, which
+stays the extractor's input. Every field the scope lists is there: `EntryId`
+(also the original order), `raw_name` and display `name`, packed size,
+`Method`, CRC-32, encryption, mode, ids and owner names, the four times,
+link target, sparse and comment. Absent fields are `None`. ZIP is read by
+xc itself from the central directory, ZIP64 and self-extractors included,
+with the extended-timestamp, NTFS, Info-ZIP Unix and Unicode path extras.
+tar comes from the existing reader, with PAX and GNU fields. 7z and RAR come
+from libarchive headers, without reading member data. Fixtures for every
+format pin the table in [docs/browsing.md](docs/browsing.md), in
+`crates/xc-core/tests/browse.rs`. Remaining: 7z and RAR packed size,
+method and CRC, which libarchive does not report; legacy ZIP name encodings
+are BRW-6.
+
 ### BRW-2 — Archive index and random access · P0 · L
 
 **Why:** browsing, previewing and selective extraction all need "open this

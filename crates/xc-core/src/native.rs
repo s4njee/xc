@@ -100,6 +100,25 @@ unsafe extern "C" {
     fn archive_entry_set_uid(e: *mut ArchiveEntry, id: i64);
     fn archive_entry_set_gid(e: *mut ArchiveEntry, id: i64);
     fn archive_entry_set_mtime(e: *mut ArchiveEntry, seconds: time_t, nanoseconds: c_long);
+    fn archive_read_support_format_zip_seekable(a: *mut Archive) -> c_int;
+    fn archive_format_name(a: *mut Archive) -> *const c_char;
+    fn archive_entry_uid(e: *mut ArchiveEntry) -> i64;
+    fn archive_entry_gid(e: *mut ArchiveEntry) -> i64;
+    fn archive_entry_uname_utf8(e: *mut ArchiveEntry) -> *const c_char;
+    fn archive_entry_gname_utf8(e: *mut ArchiveEntry) -> *const c_char;
+    fn archive_entry_atime_is_set(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_atime(e: *mut ArchiveEntry) -> time_t;
+    fn archive_entry_atime_nsec(e: *mut ArchiveEntry) -> c_long;
+    fn archive_entry_ctime_is_set(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_ctime(e: *mut ArchiveEntry) -> time_t;
+    fn archive_entry_ctime_nsec(e: *mut ArchiveEntry) -> c_long;
+    fn archive_entry_birthtime_is_set(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_birthtime(e: *mut ArchiveEntry) -> time_t;
+    fn archive_entry_birthtime_nsec(e: *mut ArchiveEntry) -> c_long;
+    fn archive_entry_size_is_set(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_is_data_encrypted(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_is_metadata_encrypted(e: *mut ArchiveEntry) -> c_int;
+    fn archive_entry_sparse_count(e: *mut ArchiveEntry) -> c_int;
 }
 
 // Thread safety: libarchive handles are not thread-safe, so each job owns
@@ -264,6 +283,199 @@ impl Read for EntryData<'_> {
         } else {
             Ok(n as usize)
         }
+    }
+}
+
+/// One entry's metadata, as libarchive reports it, for the archive index.
+pub(crate) struct Scanned<'a> {
+    pub name: &'a [u8],
+    pub kind: Kind,
+    pub size: Option<u64>,
+    pub mode: u32,
+    /// Owner ids. libarchive cannot tell a stored zero from none, so they
+    /// are only given with an owner name or when not zero.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub user: Option<&'a [u8]>,
+    pub group: Option<&'a [u8]>,
+    /// Modified, accessed, changed and created.
+    pub times: [Option<(i64, u32)>; 4],
+    pub encrypted: bool,
+    pub encrypted_metadata: bool,
+    pub sparse: bool,
+}
+
+/// What libarchive says about the whole archive.
+pub(crate) struct ScanFacts {
+    /// libarchive's name for the format, such as "RAR5".
+    pub format_name: Option<String>,
+}
+
+fn open_reader(file: &File, format: Format, seekable_zip: bool) -> Result<Reader> {
+    // SAFETY: The handle is checked for null, then uniquely owned by the wrapper.
+    let reader =
+        Reader(NonNull::new(unsafe { archive_read_new() }).context("allocating archive reader")?);
+    let a = reader.0;
+    // SAFETY: Read configuration precedes opening, and the caller keeps
+    // file open until after the reader is freed.
+    unsafe {
+        match format {
+            Format::Zip if seekable_zip => {
+                status(a, archive_read_support_format_zip_seekable(a.as_ptr()))?
+            }
+            Format::Zip => status(a, archive_read_support_format_zip(a.as_ptr()))?,
+            Format::SevenZip => status(a, archive_read_support_format_7zip(a.as_ptr()))?,
+            Format::Rar => {
+                status(a, archive_read_support_format_rar(a.as_ptr()))?;
+                status(a, archive_read_support_format_rar5(a.as_ptr()))?;
+            }
+        }
+        read_status(
+            a,
+            archive_read_open_fd(a.as_ptr(), file.as_raw_fd(), 64 * 1024),
+        )?;
+    }
+    Ok(reader)
+}
+
+/// # Safety
+/// `ptr` is null or a valid NUL-terminated string that outlives the result.
+unsafe fn bytes<'a>(ptr: *const c_char) -> Option<&'a [u8]> {
+    // SAFETY: as the caller promises.
+    (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr).to_bytes() })
+}
+
+/// List the entries of `file` without reading their data, so that
+/// libarchive can skip over it, solid blocks included.
+pub(crate) fn scan(
+    file: &File,
+    format: Format,
+    mut visit: impl FnMut(Scanned<'_>) -> Result<()>,
+) -> Result<ScanFacts> {
+    let _locale = Utf8Locale::select()?;
+    let reader = open_reader(file, format, false)?;
+    let a = reader.0;
+    let mut format_name = None;
+    loop {
+        crate::check_interrupt()?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: libarchive owns this entry pointer until the next
+        // header; every field is copied or used before then.
+        unsafe {
+            let result = archive_read_next_header(a.as_ptr(), &mut raw);
+            if result == 1 {
+                break;
+            }
+            read_status(a, result)?;
+            if format_name.is_none() {
+                format_name = bytes(archive_format_name(a.as_ptr()))
+                    .map(|name| String::from_utf8_lossy(name).into_owned());
+            }
+            let name = bytes(archive_entry_pathname_utf8(raw))
+                .or_else(|| bytes(archive_entry_pathname(raw)))
+                .ok_or_else(|| Error::corrupt("missing archive member name"))?;
+            let kind = if let Some(target) =
+                path(archive_entry_hardlink_utf8(raw)).or_else(|| path(archive_entry_hardlink(raw)))
+            {
+                Kind::Hardlink(target)
+            } else {
+                match archive_entry_filetype(raw) {
+                    libc::S_IFREG => Kind::File,
+                    libc::S_IFDIR => Kind::Directory,
+                    libc::S_IFLNK => Kind::Symlink(
+                        path(archive_entry_symlink_utf8(raw))
+                            .or_else(|| path(archive_entry_symlink(raw)))
+                            .unwrap_or_default(),
+                    ),
+                    _ => Kind::Unsupported,
+                }
+            };
+            let time = |set: c_int, seconds: time_t, nanos: c_long| -> Option<(i64, u32)> {
+                (set != 0).then_some((seconds as _, nanos as u32))
+            };
+            let user = bytes(archive_entry_uname_utf8(raw)).filter(|name| !name.is_empty());
+            let group = bytes(archive_entry_gname_utf8(raw)).filter(|name| !name.is_empty());
+            let id = |id: i64, named: bool| u32::try_from(id).ok().filter(|&id| id != 0 || named);
+            visit(Scanned {
+                name,
+                kind,
+                size: (archive_entry_size_is_set(raw) != 0)
+                    .then(|| u64::try_from(archive_entry_size(raw)).unwrap_or(0)),
+                mode: archive_entry_perm(raw) as u32,
+                uid: id(archive_entry_uid(raw), user.is_some()),
+                gid: id(archive_entry_gid(raw), group.is_some()),
+                user,
+                group,
+                times: [
+                    time(
+                        archive_entry_mtime_is_set(raw),
+                        archive_entry_mtime(raw),
+                        archive_entry_mtime_nsec(raw),
+                    ),
+                    time(
+                        archive_entry_atime_is_set(raw),
+                        archive_entry_atime(raw),
+                        archive_entry_atime_nsec(raw),
+                    ),
+                    time(
+                        archive_entry_ctime_is_set(raw),
+                        archive_entry_ctime(raw),
+                        archive_entry_ctime_nsec(raw),
+                    ),
+                    time(
+                        archive_entry_birthtime_is_set(raw),
+                        archive_entry_birthtime(raw),
+                        archive_entry_birthtime_nsec(raw),
+                    ),
+                ],
+                encrypted: archive_entry_is_data_encrypted(raw) != 0,
+                encrypted_metadata: archive_entry_is_metadata_encrypted(raw) != 0,
+                sparse: archive_entry_sparse_count(raw) > 0,
+            })?;
+        }
+    }
+    // SAFETY: a live handle, finished reading.
+    read_status(a, unsafe { archive_read_close(a.as_ptr()) })?;
+    Ok(ScanFacts { format_name })
+}
+
+/// Read the data of entry number `index` (counting from zero, in archive
+/// order) of `file`, handing it to `read`. Reaching it may mean decoding
+/// every entry before it in the same solid block.
+#[allow(dead_code)] // for reading members (BRW-4)
+pub(crate) fn read_entry(
+    file: &File,
+    format: Format,
+    index: u32,
+    read: impl FnOnce(&mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    let _locale = Utf8Locale::select()?;
+    let mut reader = open_reader(file, format, true)?;
+    let a = reader.0;
+    let mut at = 0u32;
+    loop {
+        crate::check_interrupt()?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: a live handle; the entry pointer is not kept.
+        let result = unsafe { archive_read_next_header(a.as_ptr(), &mut raw) };
+        if result == 1 {
+            return Err(Error::corrupt(format!(
+                "archive has no entry number {index}"
+            )));
+        }
+        read_status(a, result)?;
+        if at == index {
+            // SAFETY: the current entry's flag, read before its data.
+            if unsafe { archive_entry_is_data_encrypted(raw) } != 0 {
+                return Err(Error::new(
+                    ErrorKind::PasswordRequired,
+                    "this member is encrypted",
+                ));
+            }
+            read(&mut EntryData(&mut reader))?;
+            return Ok(());
+        }
+        at += 1;
     }
 }
 

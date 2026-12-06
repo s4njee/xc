@@ -15,9 +15,9 @@ so a GUI can persist its queue or hand a job to a worker process:
 
 | Request | Does | Outcome |
 |---|---|---|
-| `Open { archive }` | Identifies the format from the content. | `Opened { format }` |
+| `Open { archive }` | Identifies the format from the content, and what can be done with it. | `Opened { format, seekable, support }` |
 | `List { archive, print_names }` | Reads every member's metadata. `print_names` also streams names to standard output, as `xc list` does. | `Listed { members }` |
-| `Extract { archive, destination, overwrite, strip_components }` | Extracts into `destination`, creating it. | `Extracted { entries }` |
+| `Extract { archive, destination, overwrite, strip_components, members, keep_going }` | Extracts into `destination`, creating it. `members` limits it to those names and what is below them; `keep_going` records failed members and goes on. | `Extracted { entries }` |
 | `Create { archive, sources, format, level, overwrite }` | Creates an archive; `format` defaults to the one the name implies. | `Created { format }` |
 | `Test { archive }` | Reads every member and checks every checksum, writing nothing. | `Tested { entries }` |
 | `Convert { archive, output, format, level, overwrite }` | Rewrites an archive in another format. | `Converted { format, entries }` |
@@ -79,35 +79,78 @@ for it.
 ## Running a job
 
 ```rust
-use xc_core::job::{Engine, Extract, Request};
+use xc_core::job::{Engine, Extract, Request, Status};
 
 let engine = Engine::new();
-let job = engine.start(Request::Extract(Extract {
+let request = Request::Extract(Extract {
     archive: "photos.zip".into(),
     destination: "photos".into(),
     overwrite: false,
     strip_components: 0,
-}))?;
+    members: vec![],  // everything
+    keep_going: true, // record failed members and go on
+});
+let job = engine.start(request.clone())?;
 // On a UI thread, poll without blocking:
 while let Some(event) = job.events().try_recv() {
     // update the display
 }
 // Cancel button: job.cancel();
-let outcome = job.wait()?;
+let result = job.wait();
+match result.status {
+    Status::Succeeded => {}
+    Status::Partial => {
+        // Offer "retry failed": result.retry(&request)
+    }
+    Status::Cancelled | Status::Failed => {
+        // result.error says why
+    }
+}
 ```
 
 - Each job runs on its own thread with its own `CancelToken`. `cancel()`
-  stops it within 250 ms; `wait()` then returns an error of kind
-  `Cancelled`.
+  stops it within 250 ms; its result's status is then `Cancelled`.
 - `events()` is the job's [event stream](events.md). Reading it is
   optional; a job never waits for its reader. Engine warnings arrive there as
-  `Event::Warning`.
-- `wait()` returns the `Outcome` or the [error](errors.md). API-7 extends
-  the outcome into a full result with counts, timings and per-entry
-  failures.
-- `Engine::run` is `start` followed by `wait`.
+  `Event::Warning`, and are kept in the result.
+- `wait()` returns the job's `JobResult` (below). `into_outcome()` turns it
+  into a `Result<Outcome>`, which is an error for anything but success.
+- `Engine::run` is `start` followed by `wait`; a request that cannot start
+  gives a `Failed` result.
 
 To run a request on the current thread instead, as the CLI does, call
 `job::run(&request, Some(&mut stdout), &progress)` inside `cancel::scope`,
 with your own `Progress` observer and, as a `job::Stdout`, the writer a path
-of `-` should reach. Pass `None` to refuse such requests.
+of `-` should reach. Pass `None` to refuse such requests. `job::run` returns
+`Result<Outcome>`; a partial job is an error there.
+
+## Results
+
+`JobResult` is plain data that serializes to JSON, for a summary, a history
+list, "show in folder" or "retry failed":
+
+| Field | Meaning |
+|---|---|
+| `status` | `succeeded`, `partial`, `cancelled` or `failed`. |
+| `outcome` | What the job did (`Outcome`); present for `succeeded` and `partial`. |
+| `error` | Why it failed or stopped, as an `ErrorReport` ([errors](errors.md#reports)); present for `cancelled` and `failed`. |
+| `entries` | Entries done: files archived, members read or extracted. Failed entries are not counted. |
+| `bytes_in`, `bytes_out`, `ratio` | Payload read, archive or stream written, and `bytes_out / bytes_in`. Jobs that read an archive's members do not count bytes yet. |
+| `duration` | Wall time of the job. |
+| `written` | The archive or stream the job published, or the directory it extracted into. Standard output is not listed. |
+| `skipped` | Entries left out by choice, with the reason. |
+| `failed` | Entries that failed while the job went on, each with an `ErrorReport`. |
+| `warnings` | Every warning the job reported. |
+| `limitations` | Metadata the output format could not keep, such as `{"limitation": "not_stored", "attribute": "owner", "format": "zip"}`. |
+
+A partial result cannot pass for success: its status is `partial`,
+`succeeded()` is false, and `into_outcome()` is an error of the first failed
+entry's kind, "N entries could not be processed; the first, …".
+
+Only `Extract` with `keep_going` can end partial today: a member that cannot
+be written (an existing file, a permission problem, an unsafe path) is
+recorded and the job goes on. Damage to the archive, cancellation and a full
+disk still end the job. `result.retry(&request)` builds the request that
+does what is left: for a partial extraction, the same extraction limited to
+the failed `members`; after a failure or cancellation, the request again;
+after success, nothing.

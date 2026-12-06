@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use xc_core::archive::Format;
 use xc_core::codec::Filter;
 use xc_core::job::{
-    Compress, Convert, Create, Decompress, Edit, Engine, Extract, List, MemberKind, Open, Outcome,
-    Request, Test,
+    Compress, Convert, Create, Decompress, Edit, Engine, Extract, JobResult, List, MemberKind,
+    Open, Outcome, Request, Status, Test,
 };
 use xc_core::progress::{Event, Phase};
 use xc_core::{ErrorKind, Result};
@@ -37,6 +37,8 @@ fn every_request(dir: &Path) -> Vec<Request> {
             destination: p("out"),
             overwrite: true,
             strip_components: 1,
+            members: vec![PathBuf::from("docs")],
+            keep_going: true,
         }),
         Request::Create(Create {
             archive: p("a.tar.zst"),
@@ -92,6 +94,8 @@ fn requests_round_trip_through_json() {
             destination: "out".into(),
             overwrite: false,
             strip_components: 0,
+            members: vec![],
+            keep_going: false,
         })
     );
 }
@@ -183,6 +187,11 @@ fn invalid_requests_fail_before_any_io() {
 }
 
 fn collect(handle: xc_core::job::JobHandle) -> (Result<Outcome>, Vec<Event>) {
+    let (result, events) = collect_result(handle);
+    (result.into_outcome(), events)
+}
+
+fn collect_result(handle: xc_core::job::JobHandle) -> (JobResult, Vec<Event>) {
     let mut events = Vec::new();
     while !handle.is_finished() {
         events.extend(handle.events().recv_timeout(Duration::from_millis(10)));
@@ -226,6 +235,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
         .run(Request::Open(Open {
             archive: archive.clone(),
         }))
+        .into_outcome()
         .unwrap();
     let Outcome::Opened {
         format,
@@ -267,6 +277,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
         .run(Request::Test(Test {
             archive: archive.clone(),
         }))
+        .into_outcome()
         .unwrap();
     assert_eq!(
         test,
@@ -282,7 +293,10 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             destination: out.clone(),
             overwrite: false,
             strip_components: 0,
+            members: vec![],
+            keep_going: false,
         }))
+        .into_outcome()
         .unwrap();
     assert_eq!(
         extracted,
@@ -303,6 +317,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             level: None,
             overwrite: false,
         }))
+        .into_outcome()
         .unwrap();
     assert!(matches!(converted, Outcome::Converted { .. }));
     let relisted = engine
@@ -310,6 +325,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             archive: dir.path().join("tree.tar.xz"),
             print_names: false,
         }))
+        .into_outcome()
         .unwrap();
     let Outcome::Listed { members: again } = relisted else {
         panic!("not a listing");
@@ -339,6 +355,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             level: None,
             overwrite: false,
         }))
+        .into_outcome()
         .unwrap();
     let restored = dir.path().join("a.txt");
     let outcome = engine
@@ -347,6 +364,7 @@ fn jobs_run_on_their_own_threads_and_report_events() {
             output: restored.clone(),
             overwrite: false,
         }))
+        .into_outcome()
         .unwrap();
     assert_eq!(
         outcome,
@@ -399,8 +417,10 @@ fn a_cancelled_job_ends_as_cancelled_and_publishes_nothing() {
     }
     let cancelled = Instant::now();
     handle.cancel();
-    let error = handle.wait().unwrap_err();
+    let result = handle.wait();
     assert!(cancelled.elapsed() < Duration::from_secs(2));
+    assert_eq!(result.status, Status::Cancelled, "{result:?}");
+    let error = result.into_outcome().unwrap_err();
     assert_eq!(error.kind(), &ErrorKind::Cancelled, "{error:#}");
     assert!(!archive.exists());
 }

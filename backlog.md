@@ -461,6 +461,25 @@ RAR"). It is serializable.
 **Done when:** a partial outcome is impossible to mistake for success, and a
 retry request can be built from a result's failed entries.
 
+**Progress (2026-12-06).** `JobHandle::wait` and `Engine::run` return a
+serializable `JobResult`: a `Status` (`Succeeded`, `Partial`, `Cancelled`,
+`Failed`), the `Outcome` or an `ErrorReport` (an error as data, which turns
+back into an `Error` with the same kind, message and paths), entries done,
+bytes in and out, ratio, duration, the paths written, skipped and failed
+entries with their reasons, every warning, and `Limitation`s for metadata
+the output format cannot keep (from the API-8 capabilities). Errors,
+warnings and events now serialize too. `Extract` gained `members`, to
+extract only some names and what is below them, and `keep_going`, which
+records a member that cannot be written, reports `EntryOutcome::Failed`, and
+goes on; damage, cancellation and a full disk still end the job. A partial
+result's `succeeded()` is false and `into_outcome()` is an error, and
+`JobResult::retry` builds the extraction of just the failed members (or the
+whole request again after a failure). Create jobs now report an archive
+found in its own inputs as a warning. `crates/xc-core/tests/job_results.rs`
+covers success, partial extraction and its retry, failures, warnings and
+JSON round trips. Remaining: `skipped` fills in with API-6's answers; read
+jobs do not count bytes (BRW-2); only extraction can be partial.
+
 ### API-8 — Capability queries · P0 · S
 
 **Why:** the GUI greys out options a format cannot do (encrypt a tar, edit a

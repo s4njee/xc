@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// A condition worth reporting that does not stop the operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "warning", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Warning {
     /// A walk found the archive being written among its inputs and left it out.
@@ -22,14 +23,16 @@ pub enum Warning {
     /// as GNU tar reports it, such as `lgetfileconat`.
     SelinuxRead {
         path: PathBuf,
-        call: &'static str,
+        #[serde(deserialize_with = "crate::interned::deserialize")]
+        call: crate::interned::Name,
         reason: String,
     },
     /// Restoring a file's SELinux context failed. `call` names the operation
     /// as GNU tar reports it, such as `setfileconat`.
     SelinuxWrite {
         path: PathBuf,
-        call: &'static str,
+        #[serde(deserialize_with = "crate::interned::deserialize")]
+        call: crate::interned::Name,
         reason: String,
     },
 }

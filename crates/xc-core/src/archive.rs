@@ -247,6 +247,8 @@ impl Format {
             WalkSettings {
                 depth_limit: usize::MAX,
                 archive_inode: destination.stream_file(),
+                // A job's caller decides whether to show it.
+                report_output: true,
                 ..WalkSettings::default()
             },
             |_| Ok(WalkDecision::Include),

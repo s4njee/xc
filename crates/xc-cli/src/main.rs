@@ -200,6 +200,8 @@ fn run(cli: Cli) -> Result<()> {
                 destination: directory,
                 overwrite,
                 strip_components,
+                members: Vec::new(),
+                keep_going: false,
             }),
             None,
         ),

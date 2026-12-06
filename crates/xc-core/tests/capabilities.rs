@@ -161,6 +161,7 @@ fn an_archive_on_a_pipe_cannot_be_read_when_its_format_needs_seeking() {
             level: None,
             overwrite: false,
         }))
+        .into_outcome()
         .unwrap();
 
     let on_disk = capabilities::of_archive(&zip).unwrap();

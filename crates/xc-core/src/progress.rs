@@ -11,6 +11,7 @@
 //! See `docs/events.md` for the event order of each operation.
 
 use crate::diagnostics::Warning;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Something that happened in a job. Byte and entry counters are cumulative,
-/// so a consumer that misses some events still sees correct totals.
-#[derive(Clone, Debug, PartialEq)]
+/// so a consumer that misses some events still sees correct totals. In JSON
+/// an event is `{"event": "<name>", "data": ...}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
     /// Inputs are known. `bytes` is the payload the job expects to read, when
@@ -65,15 +68,18 @@ impl Event {
 }
 
 /// How an entry ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EntryOutcome {
     /// Every byte of the entry was processed.
     Done,
+    /// The entry failed and the job went on without it (`keep_going`).
+    Failed,
 }
 
 /// Final counters of a completed job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub input: u64,
     pub output: u64,
@@ -82,7 +88,8 @@ pub struct Summary {
 
 /// A named stage of a job. Phases that run inside an external helper
 /// report no live byte counts; see [`Phase::is_external`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Phase {
     /// Finding inputs; totals are not known yet.
@@ -225,11 +232,20 @@ impl Progress {
 
     /// The current entry has been read completely.
     pub fn file_done(&self) {
+        self.entry_finished(EntryOutcome::Done);
+    }
+
+    /// The current entry failed and the job goes on without it.
+    pub fn file_failed(&self) {
+        self.entry_finished(EntryOutcome::Failed);
+    }
+
+    fn entry_finished(&self, outcome: EntryOutcome) {
         self.with(|s| {
             let entries_done = s.entries_done.fetch_add(1, Ordering::Relaxed) + 1;
             s.observer.event(Event::EntryFinished {
                 id: s.current_entry.load(Ordering::Relaxed),
-                outcome: EntryOutcome::Done,
+                outcome,
                 entries_done,
             });
         });

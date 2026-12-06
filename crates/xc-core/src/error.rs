@@ -15,6 +15,7 @@
 //! `docs/errors.md` is the contract for consumers.
 
 use crate::cancel::Cancelled;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,8 +23,10 @@ use std::path::{Path, PathBuf};
 /// The engine's result type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What went wrong, in terms a caller can act on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What went wrong, in terms a caller can act on. In JSON the variant is
+/// the `code` field, with the parameters beside it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// The input is not an archive or compressed stream xc recognizes.
@@ -59,7 +62,8 @@ pub enum ErrorKind {
     /// such as "opening"; `os_error` is the operating system's error code.
     Io {
         path: Option<PathBuf>,
-        op: Option<&'static str>,
+        #[serde(default, deserialize_with = "crate::interned::option")]
+        op: Option<crate::interned::Name>,
         os_error: Option<i32>,
     },
     /// The destination's file system is full.
@@ -68,9 +72,15 @@ pub enum ErrorKind {
     PermissionDenied,
     /// An external program or system component the operation needs, such
     /// as RARLAB `rar` or a UTF-8 locale, is missing or failed to start.
-    HelperMissing { helper: &'static str },
+    HelperMissing {
+        #[serde(deserialize_with = "crate::interned::deserialize")]
+        helper: crate::interned::Name,
+    },
     /// An external program ran and reported failure.
-    HelperFailed { helper: &'static str },
+    HelperFailed {
+        #[serde(deserialize_with = "crate::interned::deserialize")]
+        helper: crate::interned::Name,
+    },
     /// The job was cancelled. Not a failure.
     Cancelled,
     /// An error the engine has not classified yet. Seeing it is a bug.
@@ -139,6 +149,52 @@ impl ErrorKind {
                 os_error: error.raw_os_error(),
             },
         }
+    }
+}
+
+/// An [`Error`] as plain data, for a job's result or a message from a
+/// worker process. [`ErrorReport::to_error`] turns it back into an error
+/// with the same kind, message and paths; the chain of underlying error
+/// values is not kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorReport {
+    pub kind: ErrorKind,
+    /// The English message with its context, as `{:#}` displays it.
+    pub message: String,
+    pub suggestion: Option<String>,
+    pub archive: Option<PathBuf>,
+    pub member: Option<PathBuf>,
+}
+
+impl From<&Error> for ErrorReport {
+    fn from(error: &Error) -> Self {
+        Self {
+            kind: error.kind().clone(),
+            message: format!("{error:#}"),
+            suggestion: error.suggestion().map(str::to_owned),
+            archive: error.archive().map(Path::to_owned),
+            member: error.member().map(Path::to_owned),
+        }
+    }
+}
+
+impl ErrorReport {
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    /// The error this report describes.
+    pub fn to_error(&self) -> Error {
+        let mut error = Error::new(self.kind.clone(), self.message.clone());
+        error.0.archive.clone_from(&self.archive);
+        error.0.member.clone_from(&self.member);
+        error
+    }
+}
+
+impl fmt::Display for ErrorReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 

@@ -15,6 +15,7 @@ pub mod codec;
 pub mod diagnostics;
 pub mod entry;
 pub mod error;
+mod interned;
 pub mod job;
 pub mod mutation;
 #[cfg(feature = "libarchive")]
@@ -22,7 +23,7 @@ mod native;
 pub mod progress;
 pub mod tarball;
 
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, ErrorReport, Result};
 
 use crate::error::{Context, fail};
 use std::fs::{self, File};

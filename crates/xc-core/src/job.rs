@@ -12,20 +12,25 @@
 
 use crate::archive::{self, Format};
 use crate::cancel::{self, CancelToken};
+use crate::capabilities::Attribute;
 use crate::capabilities::{self, Support};
 use crate::codec::Filter;
 use crate::diagnostics;
+use crate::diagnostics::Warning;
 use crate::entry::{self, EntryContent, Extractor, Kind, Restore};
 use crate::error::Context;
 use crate::progress::{self, Phase, Progress};
-use crate::{Error, ErrorKind, Result, Sink, tarball};
+use crate::progress::{Event, Observer};
+use crate::{Error, ErrorKind, ErrorReport, Result, Sink, tarball};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Something for the engine to do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +75,15 @@ pub struct Extract {
     /// Leading path components to remove from each member's name.
     #[serde(default)]
     pub strip_components: usize,
+    /// Extract only these members, and what is below them, by their names
+    /// in the archive. Empty extracts everything.
+    #[serde(default)]
+    pub members: Vec<PathBuf>,
+    /// Go on past a member that cannot be extracted, recording it in the
+    /// result's `failed` list, so that the job ends [`Status::Partial`]
+    /// rather than failed. Damage to the archive itself still ends the job.
+    #[serde(default)]
+    pub keep_going: bool,
 }
 
 /// Create an archive from files and directories.
@@ -307,8 +321,38 @@ fn sink<'s>(stdout: &'s mut Option<&mut Stdout<'_>>, path: &'s Path) -> Result<S
 /// `run` validates the request first.
 pub fn run(
     request: &Request,
+    stdout: Option<&mut Stdout<'_>>,
+    progress: &Progress,
+) -> Result<Outcome> {
+    let mut ledger = Ledger::default();
+    let outcome = run_recording(request, stdout, progress, &mut ledger)?;
+    if !ledger.failed.is_empty() {
+        return Err(partial_error(&ledger.failed));
+    }
+    Ok(outcome)
+}
+
+/// What a job records about its entries and outputs as it runs.
+#[derive(Default)]
+struct Ledger {
+    written: Vec<PathBuf>,
+    skipped: Vec<EntryReport>,
+    failed: Vec<EntryReport>,
+}
+
+impl Ledger {
+    fn wrote(&mut self, path: &Path) {
+        if path != Path::new("-") {
+            self.written.push(path.to_owned());
+        }
+    }
+}
+
+fn run_recording(
+    request: &Request,
     mut stdout: Option<&mut Stdout<'_>>,
     progress: &Progress,
+    ledger: &mut Ledger,
 ) -> Result<Outcome> {
     request.validate()?;
     match request {
@@ -352,9 +396,14 @@ pub fn run(
             let entries = extract_into(
                 &extract.archive,
                 &extract.destination,
-                extract.overwrite,
-                extract.strip_components,
+                Selection {
+                    overwrite: extract.overwrite,
+                    strip: extract.strip_components,
+                    members: &extract.members,
+                    keep_going: extract.keep_going,
+                },
                 progress,
+                ledger,
             )?;
             Ok(Outcome::Extracted { entries })
         }
@@ -375,6 +424,7 @@ pub fn run(
                 create.overwrite,
                 progress,
             )?;
+            ledger.wrote(&create.archive);
             Ok(Outcome::Created { format })
         }
         Request::Convert(convert) => {
@@ -385,9 +435,9 @@ pub fn run(
             let entries = extract_into(
                 &convert.archive,
                 staging.path(),
-                false,
-                0,
+                Selection::default(),
                 &Progress::default(),
+                &mut Ledger::default(),
             )?;
             let mut tops = fs::read_dir(staging.path())?
                 .map(|entry| Ok(entry?.path()))
@@ -410,15 +460,18 @@ pub fn run(
                 convert.overwrite,
                 progress,
             )?;
+            ledger.wrote(&convert.output);
             Ok(Outcome::Converted { format, entries })
         }
         Request::Compress(compress) => {
             let format = stream_format(compress.format, &compress.output)?;
             compress_stream(compress, format, &mut stdout, progress)?;
+            ledger.wrote(&compress.output);
             Ok(Outcome::Compressed { format })
         }
         Request::Decompress(decompress) => {
             let format = decompress_stream(decompress, &mut stdout, progress)?;
+            ledger.wrote(&decompress.output);
             Ok(Outcome::Decompressed { format })
         }
         Request::Edit(_) => unreachable!("validation refuses edits"),
@@ -445,25 +498,75 @@ fn read_members(
     Ok(entries)
 }
 
+/// Which members to extract, and how.
+#[derive(Default)]
+struct Selection<'a> {
+    overwrite: bool,
+    strip: usize,
+    members: &'a [PathBuf],
+    keep_going: bool,
+}
+
+impl Selection<'_> {
+    fn includes(&self, member: &Path) -> bool {
+        self.members.is_empty() || self.members.iter().any(|name| member.starts_with(name))
+    }
+}
+
+/// Whether a failure extracting one member must end the job even when it
+/// was asked to keep going: the archive itself is damaged, the job was
+/// cancelled, or every later member would fail the same way.
+fn ends_the_job(error: &Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Cancelled
+            | ErrorKind::Corrupt { .. }
+            | ErrorKind::Truncated
+            | ErrorKind::NotAnArchive
+            | ErrorKind::NoSpace
+            | ErrorKind::Other
+    )
+}
+
+/// Extract the selected members of `archive` into `destination`. Returns the
+/// number extracted.
 fn extract_into(
     archive: &Path,
     destination: &Path,
-    overwrite: bool,
-    strip: usize,
+    selection: Selection<'_>,
     progress: &Progress,
+    ledger: &mut Ledger,
 ) -> Result<u64> {
     fs::create_dir_all(destination)?;
-    let mut extractor = Extractor::new(destination, overwrite, false, strip)?;
+    let mut extractor = Extractor::new(destination, selection.overwrite, false, selection.strip)?;
     progress.begin(None, Phase::Extracting);
     let mut entries = 0;
     archive::visit(archive, |entry, data| {
+        if !selection.includes(&entry.path) {
+            return Ok(());
+        }
         progress.file(&entry.path, Some(entry.size));
-        extractor.entry_with(entry, data, Restore::default())?;
-        progress.file_done();
-        entries += 1;
+        match extractor.entry_with(entry, data, Restore::default()) {
+            Ok(()) => {
+                entries += 1;
+                progress.file_done();
+            }
+            Err(error) if selection.keep_going && !ends_the_job(&error) => {
+                let error = error.at_member(&entry.path);
+                ledger.failed.push(EntryReport {
+                    path: entry.path.clone(),
+                    reason: ErrorReport::from(&error),
+                });
+                progress.file_failed();
+            }
+            Err(error) => return Err(error.at_member(&entry.path)),
+        }
         Ok(())
     })?;
     extractor.finish()?;
+    if entries > 0 {
+        ledger.wrote(destination);
+    }
     progress.finish();
     Ok(entries)
 }
@@ -601,12 +704,20 @@ impl Engine {
         let thread = thread::Builder::new()
             .name(format!("xc-job-{}", id.0))
             .spawn(move || {
-                let progress = Progress::new(Arc::new(sender));
+                let started = Instant::now();
+                let recorder = Arc::new(Recorder::new(Arc::new(sender)));
+                let progress = Progress::new(recorder.clone());
                 let warnings = progress.clone();
-                diagnostics::scope(
+                let mut ledger = Ledger::default();
+                let outcome = diagnostics::scope(
                     move |warning: &diagnostics::Warning| warnings.warn(warning.clone()),
-                    || cancel::scope(&job_token, || run(&request, None, &progress)),
-                )
+                    || {
+                        cancel::scope(&job_token, || {
+                            run_recording(&request, None, &progress, &mut ledger)
+                        })
+                    },
+                );
+                JobResult::new(&request, outcome, ledger, &recorder, started.elapsed())
             })
             .context("starting a job thread")?;
         Ok(JobHandle {
@@ -617,10 +728,20 @@ impl Engine {
         })
     }
 
-    /// Start `request` and wait for it: the blocking form of
-    /// [`start`](Self::start).
-    pub fn run(&self, request: Request) -> Result<Outcome> {
-        self.start(request)?.wait()
+    /// Start `request` and wait for its result: the blocking form of
+    /// [`start`](Self::start). A request that cannot start is a failed
+    /// result.
+    pub fn run(&self, request: Request) -> JobResult {
+        match self.start(request.clone()) {
+            Ok(job) => job.wait(),
+            Err(error) => JobResult::new(
+                &request,
+                Err(error),
+                Ledger::default(),
+                &Recorder::new(Arc::new(|_| {})),
+                Duration::ZERO,
+            ),
+        }
     }
 }
 
@@ -629,7 +750,7 @@ pub struct JobHandle {
     id: JobId,
     token: CancelToken,
     events: progress::Receiver,
-    thread: thread::JoinHandle<Result<Outcome>>,
+    thread: thread::JoinHandle<JobResult>,
 }
 
 impl JobHandle {
@@ -643,8 +764,8 @@ impl JobHandle {
         &self.events
     }
 
-    /// Ask the job to stop. It stops within 250 ms and its result is an
-    /// error of kind `Cancelled`.
+    /// Ask the job to stop. It stops within 250 ms and its result's status
+    /// is [`Status::Cancelled`].
     pub fn cancel(&self) {
         self.token.cancel();
     }
@@ -654,10 +775,268 @@ impl JobHandle {
         self.thread.is_finished()
     }
 
-    /// Wait for the job to end and take its outcome.
-    pub fn wait(self) -> Result<Outcome> {
-        self.thread
-            .join()
-            .unwrap_or_else(|_| Err(Error::new(ErrorKind::Other, "the job panicked")))
+    /// Wait for the job to end and take its result.
+    pub fn wait(self) -> JobResult {
+        self.thread.join().unwrap_or_else(|_| JobResult {
+            error: Some(ErrorReport::from(&Error::new(
+                ErrorKind::Other,
+                "the job panicked",
+            ))),
+            ..JobResult::empty(Status::Failed)
+        })
+    }
+}
+
+/// How a job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Everything asked for was done.
+    Succeeded,
+    /// The job ran to the end but some entries failed; see
+    /// [`JobResult::failed`]. Never a success.
+    Partial,
+    /// The job was cancelled.
+    Cancelled,
+    /// The job stopped on an error; see [`JobResult::error`].
+    Failed,
+}
+
+/// An entry the job left out or could not process, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryReport {
+    /// The member's name in the archive, or the source path.
+    pub path: PathBuf,
+    pub reason: ErrorReport,
+}
+
+/// Something the format could not keep, so the result differs from its
+/// source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "limitation", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Limitation {
+    /// The archive format does not store this kind of metadata.
+    NotStored {
+        attribute: Attribute,
+        format: Format,
+    },
+}
+
+/// Everything a job did, for a summary, a history list, "show in folder" or
+/// "retry failed". Serializable, so a worker can send it and a GUI can keep
+/// it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobResult {
+    pub status: Status,
+    /// What the job did; present unless it failed or was cancelled.
+    pub outcome: Option<Outcome>,
+    /// Why it failed or stopped; present when it failed or was cancelled.
+    pub error: Option<ErrorReport>,
+    /// Entries done: files archived, members read or extracted. Failed
+    /// entries are not counted.
+    pub entries: u64,
+    /// Payload bytes read: source files when creating or compressing, the
+    /// compressed stream when decompressing. Zero for jobs that read an
+    /// archive's members, which do not count bytes yet.
+    pub bytes_in: u64,
+    /// Archive or stream bytes written.
+    pub bytes_out: u64,
+    /// `bytes_out / bytes_in`, when both are known.
+    pub ratio: Option<f64>,
+    pub duration: Duration,
+    /// Files and directories the job published: the archive or stream it
+    /// wrote, or the destination it extracted into. Standard output is not
+    /// listed.
+    pub written: Vec<PathBuf>,
+    /// Entries the job left out by choice, such as an existing file kept
+    /// in answer to a question.
+    pub skipped: Vec<EntryReport>,
+    /// Entries that failed while the job went on (`keep_going`).
+    pub failed: Vec<EntryReport>,
+    pub warnings: Vec<Warning>,
+    /// What the output format could not keep.
+    pub limitations: Vec<Limitation>,
+}
+
+impl JobResult {
+    fn empty(status: Status) -> Self {
+        Self {
+            status,
+            outcome: None,
+            error: None,
+            entries: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            ratio: None,
+            duration: Duration::ZERO,
+            written: Vec::new(),
+            skipped: Vec::new(),
+            failed: Vec::new(),
+            warnings: Vec::new(),
+            limitations: Vec::new(),
+        }
+    }
+
+    fn new(
+        request: &Request,
+        outcome: Result<Outcome>,
+        ledger: Ledger,
+        recorder: &Recorder,
+        duration: Duration,
+    ) -> Self {
+        let tally = recorder.tally();
+        let (status, outcome, error) = match outcome {
+            Ok(outcome) if ledger.failed.is_empty() => (Status::Succeeded, Some(outcome), None),
+            Ok(outcome) => (Status::Partial, Some(outcome), None),
+            Err(error) if error.is_cancelled() => {
+                (Status::Cancelled, None, Some(ErrorReport::from(&error)))
+            }
+            Err(error) => (Status::Failed, None, Some(ErrorReport::from(&error))),
+        };
+        let limitations = match (&outcome, request) {
+            (Some(Outcome::Created { format } | Outcome::Converted { format, .. }), _) => {
+                let kept = format
+                    .support_with(&capabilities::Build::compiled())
+                    .write_metadata;
+                [
+                    Attribute::Mode,
+                    Attribute::ModifiedTime,
+                    Attribute::Owner,
+                    Attribute::Symlinks,
+                    Attribute::Hardlinks,
+                ]
+                .into_iter()
+                .filter(|attribute| !kept.contains(attribute))
+                .map(|attribute| Limitation::NotStored {
+                    attribute,
+                    format: *format,
+                })
+                .collect()
+            }
+            _ => Vec::new(),
+        };
+        Self {
+            status,
+            outcome,
+            error,
+            entries: tally.entries,
+            bytes_in: tally.input,
+            bytes_out: tally.output,
+            ratio: (tally.input != 0 && tally.output != 0)
+                .then(|| tally.output as f64 / tally.input as f64),
+            duration,
+            written: ledger.written,
+            skipped: ledger.skipped,
+            failed: ledger.failed,
+            warnings: tally.warnings,
+            limitations,
+        }
+    }
+
+    /// Whether everything asked for was done.
+    pub fn succeeded(&self) -> bool {
+        self.status == Status::Succeeded
+    }
+
+    /// The outcome of a job that succeeded, or an error: the job's own,
+    /// or for a partial result one of the kind of its first failed entry.
+    pub fn into_outcome(self) -> Result<Outcome> {
+        match (self.status, self.outcome, self.error) {
+            (Status::Succeeded, Some(outcome), _) => Ok(outcome),
+            (Status::Partial, _, _) => Err(partial_error(&self.failed)),
+            (_, _, Some(error)) => Err(error.to_error()),
+            (status, ..) => Err(Error::new(
+                ErrorKind::Other,
+                format!("a {status:?} job result without its details"),
+            )),
+        }
+    }
+
+    /// A request that does what `request`, the request that produced this
+    /// result, left undone: the failed members again for a partial
+    /// extraction, or the whole request again after a failure or
+    /// cancellation. None when the job succeeded.
+    pub fn retry(&self, request: &Request) -> Option<Request> {
+        match (self.status, request) {
+            (Status::Succeeded, _) => None,
+            (Status::Partial, Request::Extract(extract)) => Some(Request::Extract(Extract {
+                members: self.failed.iter().map(|entry| entry.path.clone()).collect(),
+                ..extract.clone()
+            })),
+            _ => Some(request.clone()),
+        }
+    }
+}
+
+/// The error a partial job amounts to.
+fn partial_error(failed: &[EntryReport]) -> Error {
+    let first = &failed[0];
+    Error::new(
+        first.reason.kind.clone(),
+        format!(
+            "{} {} could not be processed; the first, {}: {}",
+            failed.len(),
+            if failed.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            },
+            first.path.display(),
+            first.reason.message
+        ),
+    )
+}
+
+/// Counters a job's result needs, taken from its events on the way to the
+/// caller's observer.
+#[derive(Default)]
+struct Tally {
+    entries: u64,
+    input: u64,
+    output: u64,
+    warnings: Vec<Warning>,
+}
+
+struct Recorder {
+    forward: Arc<dyn Observer>,
+    tally: Mutex<Tally>,
+}
+
+impl Recorder {
+    fn new(forward: Arc<dyn Observer>) -> Self {
+        Self {
+            forward,
+            tally: Mutex::default(),
+        }
+    }
+
+    fn tally(&self) -> Tally {
+        std::mem::take(&mut *self.tally.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+impl Observer for Recorder {
+    fn event(&self, event: Event) {
+        {
+            let mut tally = self.tally.lock().unwrap_or_else(|p| p.into_inner());
+            match &event {
+                Event::EntryFinished {
+                    outcome: progress::EntryOutcome::Done,
+                    ..
+                } => tally.entries += 1,
+                Event::Bytes { input, output } => {
+                    tally.input = *input;
+                    tally.output = *output;
+                }
+                Event::Warning(warning) => tally.warnings.push(warning.clone()),
+                Event::Finished(summary) => {
+                    tally.input = summary.input;
+                    tally.output = summary.output;
+                }
+                _ => {}
+            }
+        }
+        self.forward.event(event);
     }
 }

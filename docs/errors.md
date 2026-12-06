@@ -80,6 +80,22 @@ Input that does not start like a tar archive and carries no `ustar` magic is
   successfully where the damage hit unchecked payload bytes; never `Io`,
   `Other` or a panic. Empty, text and random input are `NotAnArchive`.
 
+## Reports
+
+An `ErrorReport` is an error as plain data, for a job's result or a message
+from another process: `kind`, `message` (the whole chain), `suggestion`,
+`archive` and `member`. `ErrorReport::from(&error)` makes one and
+`to_error()` turns it back into an `Error` with the same kind, message and
+paths; the underlying error values (`is`, `downcast_ref`) are not kept.
+
+In JSON the kind is tagged by its code, with its parameters beside it:
+
+```json
+{"kind": {"code": "corrupt", "entry": "a.txt", "offset": null},
+ "message": "header checksum mismatch", "suggestion": "The archive is damaged. …",
+ "archive": "a.tar", "member": "a.txt"}
+```
+
 ## For frontends that use `anyhow`
 
 `xc_core::Error` implements `std::error::Error`, so `?` turns it into an

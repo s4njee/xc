@@ -333,6 +333,26 @@ becomes one consumer of these events in `xc-cli`.
 - A fake slow consumer can never block or slow a job by more than 1%.
 - The event schema is documented with an example sequence for each operation.
 
+**Progress (2026-12-06).** `xc_core::progress` now reports a typed `Event`
+stream: `Totals`, `Phase(Phase)`, `EntryStarted`, `Bytes`, `EntryFinished`,
+`Warning` and `Finished(Summary)`. Phases are a `Phase` enum, with the
+CLI's English labels. `Observer` has one method, `event`; closures are
+observers. `progress::channel()` is the non-blocking queue: byte events
+replace each other, entry and byte events are dropped past 1024 waiting
+(their counters are cumulative), and totals, phases, warnings and
+`Finished` are never dropped. `progress::Meter` holds the rate, percent,
+ETA and ratio arithmetic that used to live in the CLI; the `indicatif`
+display in `xc-cli` is now an observer that feeds a `Meter`, and the
+pseudo-terminal tests pass unchanged. `crates/xc-core/tests/progress_events.rs`
+checks the PROG guarantees on complete and coalesced streams for tar, gz,
+bz2, xz, zst, ZIP and 7z: exact unchanging totals, monotonic counters, entry
+pairing, a finalizing phase after the last entry, and no invented 7z output
+while it buffers. A consumer sleeping 2 ms per event costs a 2,000-file job
+under 1% of its time. [docs/events.md](docs/events.md) documents the schema
+and example sequences. Remaining: `Scanning` progress during the walk and
+`Totals.entries` are not reported yet; list, extract and decompress gain
+events with their API-1 jobs; `Question` arrives with API-6.
+
 ### API-5 — Typed errors and diagnostics · P0 · M
 
 **Why:** each failure needs a different dialog. "Enter password", "This

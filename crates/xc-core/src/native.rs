@@ -489,7 +489,7 @@ fn write_archive(
         // SAFETY: This entry is open and all payload bytes have been written.
         status(a, unsafe { archive_write_finish_entry(a.as_ptr()) })?;
     }
-    progress.phase("Finalizing archive");
+    progress.phase(crate::progress::Phase::FinalizingArchive);
     // SAFETY: The output callback remains valid while close writes the footer.
     status(a, unsafe { archive_write_close(a.as_ptr()) })?;
     Ok(())
@@ -512,7 +512,7 @@ pub fn rar_create(
     let stage = workspace.path().join("input");
     let archive = workspace.path().join("archive.rar");
     fs::create_dir(&stage)?;
-    progress.external("Staging inputs for rar");
+    progress.phase(crate::progress::Phase::StagingForRar);
     let mut bytes = 0u64;
     let mut directories = Vec::new();
     for source in sources {
@@ -554,7 +554,7 @@ pub fn rar_create(
             filetime::set_file_mtime(&path, mtime)?;
         }
     }
-    progress.phase("Compressing with rar");
+    progress.phase(crate::progress::Phase::CompressingWithRar);
     let mut rar = Command::new(&program);
     rar.current_dir(&stage)
         .env("LC_ALL", locale.name)
@@ -564,7 +564,7 @@ pub fn rar_create(
     }
     rar.arg("--").arg(&archive).arg(".");
     run_rar(rar)?;
-    progress.phase("Verifying RAR archive");
+    progress.phase(crate::progress::Phase::VerifyingRar);
     let mut verify = Command::new(&program);
     verify
         .env("LC_ALL", locale.name)
@@ -572,7 +572,7 @@ pub fn rar_create(
         .arg(&archive);
     run_rar(verify)?;
     progress.external_input(bytes);
-    progress.phase("Finalizing archive");
+    progress.phase(crate::progress::Phase::FinalizingArchive);
     crate::copy(&mut File::open(archive)?, output)?;
     Ok(())
 }

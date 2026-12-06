@@ -4,16 +4,14 @@
 use console::{Term, measure_text_width, style, truncate_str};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use xc_core::progress::{Observer, Progress};
+use xc_core::progress::{Event, Meter, Observer, Phase, Progress};
 
 const LABEL: usize = 6; // "File  " or "Total "
 const MIN_BAR: usize = 12;
 const FRAME: Duration = Duration::from_millis(80);
 const LOG_INTERVAL: Duration = Duration::from_millis(750);
-const SAMPLE: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 pub enum Mode {
@@ -112,99 +110,13 @@ impl Bars {
 
 struct State {
     bars: Option<Bars>,
-    counters: Counters,
-    start: Instant,
+    meter: Meter,
     drawn_at: Instant,
-    phase: &'static str,
-    external: bool,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         self.clear();
-    }
-}
-
-struct ActiveFile {
-    name: String,
-    read: u64,
-    expected: Option<u64>,
-    verified: bool,
-}
-
-struct Counters {
-    output: u64,
-    input: u64,
-    expected: Option<u64>,
-    file: Option<ActiveFile>,
-    sampled_at: Instant,
-    sampled_bytes: u64,
-    rate: Option<f64>,
-}
-
-impl Counters {
-    fn new(now: Instant) -> Self {
-        Self {
-            output: 0,
-            input: 0,
-            expected: None,
-            file: None,
-            sampled_at: now,
-            sampled_bytes: 0,
-            rate: None,
-        }
-    }
-
-    fn file(&mut self, name: String, expected: Option<u64>) {
-        self.file = Some(ActiveFile {
-            name,
-            read: 0,
-            expected,
-            verified: false,
-        });
-    }
-
-    fn input(&mut self, n: u64) {
-        self.input += n;
-        if let Some(file) = &mut self.file {
-            file.read += n;
-        }
-    }
-
-    fn verified(&mut self) {
-        if let Some(file) = &mut self.file {
-            debug_assert!(file.expected.is_none_or(|expected| expected == file.read));
-            file.verified = true;
-        }
-    }
-
-    fn sample(&mut self, now: Instant) {
-        let elapsed = now.duration_since(self.sampled_at);
-        if elapsed >= SAMPLE && self.input != self.sampled_bytes {
-            let sample = (self.input - self.sampled_bytes) as f64 / elapsed.as_secs_f64();
-            self.rate = Some(self.rate.map_or(sample, |old| old * 0.7 + sample * 0.3));
-            self.sampled_bytes = self.input;
-            self.sampled_at = now;
-        }
-    }
-
-    fn percent(&self) -> Option<String> {
-        self.expected
-            .filter(|&expected| expected > 0)
-            .map(|expected| {
-                format!(
-                    "{}%",
-                    (u128::from(self.input) * 100 / u128::from(expected)).min(100)
-                )
-            })
-    }
-
-    fn live_ratio(&self) -> String {
-        if self.input == 0 || self.output == 0 {
-            "—".into()
-        } else {
-            format!("~{}", ratio(self.input, self.output))
-        }
     }
 }
 
@@ -221,11 +133,8 @@ pub fn terminal(mode: Mode) -> Progress {
     let now = Instant::now();
     let mut state = State {
         bars,
-        counters: Counters::new(now),
-        start: now,
+        meter: Meter::new(now),
         drawn_at: now,
-        phase: "Scanning",
-        external: false,
     };
     state.draw(true);
     Progress::new(Arc::new(Terminal(Mutex::new(state))))
@@ -242,116 +151,69 @@ impl Terminal {
 }
 
 impl Observer for Terminal {
-    fn start(&self, total: Option<u64>) {
+    fn event(&self, event: Event) {
         self.with(|s| {
-            s.counters.expected = total;
-            s.phase = "Compressing";
-            s.start = Instant::now();
-            s.counters.sampled_at = s.start;
-        });
-    }
-
-    fn file(&self, path: &Path, size: Option<u64>) {
-        self.with(|s| {
-            let first = s.counters.file.is_none();
-            let name = path
-                .to_string_lossy()
-                .chars()
-                .flat_map(char::escape_debug)
-                .collect();
-            s.counters.file(name, size);
-            s.draw(first);
-        });
-    }
-
-    fn file_done(&self) {
-        self.with(|s| {
-            s.counters.verified();
-            s.draw(false);
-        });
-    }
-
-    fn input(&self, bytes: u64) {
-        self.with(|s| {
-            s.counters.input(bytes);
-            s.draw(false);
-        });
-    }
-
-    fn external_input(&self, bytes: u64) {
-        self.with(|s| {
-            debug_assert!(s.external);
-            s.counters.input = bytes;
-        });
-    }
-
-    fn output(&self, bytes: u64) {
-        self.with(|s| s.counters.output += bytes);
-    }
-
-    fn phase(&self, phase: &'static str) {
-        self.with(|s| s.phase(phase));
-    }
-
-    fn external(&self, phase: &'static str) {
-        self.with(|s| {
-            s.external = true;
-            s.phase(phase);
-        });
-    }
-
-    fn finish(&self) {
-        self.with(|s| {
-            let counters = &s.counters;
-            let rate = if s.external {
-                None
-            } else {
-                Some(counters.input as f64 / s.start.elapsed().as_secs_f64().max(0.001))
-            };
-            let summary = format!(
-                "{} in → {} out  {}  ratio {}",
-                amount(counters.input),
-                amount(counters.output),
-                rate_text(rate, false),
-                ratio(counters.input, counters.output),
-            );
-            let width = s.bars.as_ref().map(|bars| columns(&bars.terminal));
-            s.clear();
-            let mut stderr = io::stderr().lock();
-            if let Some(width) = width.filter(|&width| width >= 16) {
-                // Keep the final byte counts and ratio on terminals where
-                // the full summary is wider than one row. Never truncate data.
-                let mut line = String::new();
-                for field in [
-                    format!("{} in", amount(s.counters.input)),
-                    format!("{} out", amount(s.counters.output)),
-                    rate_text(rate, false),
-                    format!("ratio {}", ratio(s.counters.input, s.counters.output)),
-                ] {
-                    if !line.is_empty()
-                        && measure_text_width(&line) + 2 + measure_text_width(&field) > width
-                    {
-                        let _ = writeln!(stderr, "{line}");
-                        line.clear();
-                    }
-                    if !line.is_empty() {
-                        line.push_str("  ");
-                    }
-                    line.push_str(&field);
+            let first_entry = s.meter.entry.is_none();
+            let input = s.meter.input;
+            s.meter.apply(&event, Instant::now());
+            match event {
+                Event::EntryStarted { .. } => s.draw(first_entry),
+                Event::EntryFinished { .. } => s.draw(false),
+                // Output alone and an external helper's final count wait for
+                // the next frame.
+                Event::Bytes { .. } if s.meter.input != input && !s.meter.external => {
+                    s.draw(false);
                 }
-                let _ = writeln!(stderr, "{line}");
-            } else {
-                let _ = writeln!(stderr, "{summary}");
+                // Reading starts right after the totals; the first entry draws.
+                Event::Phase(Phase::Compressing) => {}
+                Event::Phase(_) => s.draw(true),
+                Event::Finished(_) => s.summary(),
+                _ => {}
             }
         });
     }
 }
 
 impl State {
-    fn phase(&mut self, phase: &'static str) {
-        self.counters.file = None;
-        self.phase = phase;
-        self.draw(true);
+    fn summary(&mut self) {
+        let meter = &self.meter;
+        let rate = meter.average_rate(Instant::now());
+        let summary = format!(
+            "{} in → {} out  {}  ratio {}",
+            amount(meter.input),
+            amount(meter.output),
+            rate_text(rate, false),
+            ratio(meter.input, meter.output),
+        );
+        let width = self.bars.as_ref().map(|bars| columns(&bars.terminal));
+        let (input, output) = (meter.input, meter.output);
+        self.clear();
+        let mut stderr = io::stderr().lock();
+        if let Some(width) = width.filter(|&width| width >= 16) {
+            // Keep the final byte counts and ratio on terminals where
+            // the full summary is wider than one row. Never truncate data.
+            let mut line = String::new();
+            for field in [
+                format!("{} in", amount(input)),
+                format!("{} out", amount(output)),
+                rate_text(rate, false),
+                format!("ratio {}", ratio(input, output)),
+            ] {
+                if !line.is_empty()
+                    && measure_text_width(&line) + 2 + measure_text_width(&field) > width
+                {
+                    let _ = writeln!(stderr, "{line}");
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str("  ");
+                }
+                line.push_str(&field);
+            }
+            let _ = writeln!(stderr, "{line}");
+        } else {
+            let _ = writeln!(stderr, "{summary}");
+        }
     }
 
     fn clear(&mut self) {
@@ -371,23 +233,22 @@ impl State {
             return;
         }
         self.drawn_at = now;
-        if !self.external {
-            self.counters.sample(now);
-        }
+        self.meter.sample(now);
+        let phase = self.meter.phase.label();
 
         if let Some(bars) = &self.bars {
             let width = columns(&bars.terminal).saturating_sub(LABEL);
-            let file = file_row(&self.counters, self.phase, width);
-            let total = total_row(&self.counters, self.external, width);
+            let file = file_row(&self.meter, width);
+            let total = total_row(&self.meter, width);
             bars.draw(file, total, width, force);
         } else {
-            let file = file_row(&self.counters, self.phase, 100);
-            let total = total_row(&self.counters, self.external, 100);
+            let file = file_row(&self.meter, 100);
+            let total = total_row(&self.meter, 100);
             let _ = writeln!(
                 io::stderr().lock(),
                 "File {}\nTotal {}  {}",
                 file.message,
-                self.phase,
+                phase,
                 total.message
             );
         }
@@ -399,9 +260,9 @@ fn columns(terminal: &Term) -> usize {
     usize::from(terminal.size().1).saturating_sub(1)
 }
 
-fn file_row(counters: &Counters, phase: &str, width: usize) -> Row {
-    let Some(file) = &counters.file else {
-        let mut row = Row::text(truncate_str(phase, width, "…").into_owned());
+fn file_row(meter: &Meter, width: usize) -> Row {
+    let Some(file) = &meter.entry else {
+        let mut row = Row::text(truncate_str(meter.phase.label(), width, "…").into_owned());
         if measure_text_width(&row.message) + 2 <= width {
             row.layout = Layout::Indeterminate;
         }
@@ -420,18 +281,24 @@ fn file_row(counters: &Counters, phase: &str, width: usize) -> Row {
         } else {
             (Layout::Text, compact, width)
         };
-    let status = if file.verified && measure_text_width(&bytes) + 12 <= message_width {
+    let status = if file.done && measure_text_width(&bytes) + 12 <= message_width {
         " ✓"
     } else {
         ""
     };
     let name_width =
         message_width.saturating_sub(measure_text_width(&bytes) + measure_text_width(status) + 2);
-    let name = if measure_text_width(&file.name) > name_width {
-        let leaf = file.name.rsplit('/').next().unwrap_or(&file.name);
+    let full_name: String = file
+        .path
+        .to_string_lossy()
+        .chars()
+        .flat_map(char::escape_debug)
+        .collect();
+    let name = if measure_text_width(&full_name) > name_width {
+        let leaf = full_name.rsplit('/').next().unwrap_or(&full_name);
         truncate_str(leaf, name_width, "…")
     } else {
-        file.name.as_str().into()
+        full_name.as_str().into()
     };
     let message = if name.is_empty() {
         truncate_str(&bytes, message_width, "…").into_owned()
@@ -446,8 +313,8 @@ fn file_row(counters: &Counters, phase: &str, width: usize) -> Row {
     }
 }
 
-fn total_row(counters: &Counters, external: bool, width: usize) -> Row {
-    if external {
+fn total_row(meter: &Meter, width: usize) -> Row {
+    if meter.external {
         let message = if width >= 32 {
             "live rate and ratio unavailable"
         } else {
@@ -460,19 +327,19 @@ fn total_row(counters: &Counters, external: bool, width: usize) -> Row {
         return row;
     }
 
-    let percent = counters
+    let percent = meter
         .percent()
-        .map_or_else(String::new, |p| format!("{p}  "));
-    let provisional = counters.live_ratio();
-    let bytes = size_progress(counters.input, counters.expected);
-    let rate = rate_text(counters.rate, false);
-    let compact_rate = rate_text(counters.rate, true);
+        .map_or_else(String::new, |p| format!("{p}%  "));
+    let provisional = live_ratio(meter);
+    let bytes = size_progress(meter.input, meter.expected);
+    let rate = rate_text(meter.rate, false);
+    let compact_rate = rate_text(meter.rate, true);
     let full = format!("{bytes}  {percent}{rate}  ratio {provisional}");
-    let compact_bytes = compact_progress(counters.input, counters.expected);
+    let compact_bytes = compact_progress(meter.input, meter.expected);
     let compact = format!("{compact_bytes} {percent}{compact_rate} {provisional}");
     let minimum = format!("{percent}{compact_rate}  {provisional}");
     let essentials = format!("{compact_rate}  {provisional}");
-    let possible_bar = counters.expected.is_some();
+    let possible_bar = meter.expected.is_some();
     for (message, layout) in [
         (&full, Layout::Bar),
         (&compact, Layout::Bar),
@@ -489,8 +356,8 @@ fn total_row(counters: &Counters, external: bool, width: usize) -> Row {
             return Row {
                 message: message.to_owned(),
                 layout,
-                done: counters.input,
-                expected: counters.expected,
+                done: meter.input,
+                expected: meter.expected,
             };
         }
     }
@@ -540,6 +407,15 @@ fn rate_text(bytes: Option<f64>, compact: bool) -> String {
     }
 }
 
+/// The provisional ratio while encoders may still buffer output.
+fn live_ratio(meter: &Meter) -> String {
+    if meter.live_ratio().is_some() {
+        format!("~{}", ratio(meter.input, meter.output))
+    } else {
+        "—".into()
+    }
+}
+
 fn ratio(input: u64, output: u64) -> String {
     if input == 0 {
         "—".into()
@@ -551,57 +427,79 @@ fn ratio(input: u64, output: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use xc_core::progress::{EntryOutcome, SAMPLE};
+
+    fn meter(events: &[Event]) -> Meter {
+        let start = Instant::now();
+        let mut meter = Meter::new(start);
+        for event in events {
+            meter.apply(event, start);
+        }
+        meter
+    }
+
+    fn entry(id: u64, path: &str, size: u64) -> Event {
+        Event::EntryStarted {
+            id,
+            path: PathBuf::from(path),
+            size: Some(size),
+        }
+    }
 
     #[test]
-    fn input_file_and_output_counters_have_separate_lifetimes() {
-        let start = Instant::now();
-        let mut progress = Counters::new(start);
-        progress.expected = Some(1_000);
-        progress.file("empty".into(), Some(0));
-        progress.verified();
-        assert!(progress.file.as_ref().unwrap().verified);
-        assert_eq!(progress.percent().as_deref(), Some("0%"));
-        assert_eq!(progress.live_ratio(), "—");
-
-        progress.file("first".into(), Some(999));
-        progress.input(333);
-        progress.sample(start + SAMPLE);
-        assert!((progress.rate.unwrap() - 2_775.0).abs() < 0.001);
-        progress.input(666);
-        progress.sample(start + SAMPLE * 2);
-        assert!((progress.rate.unwrap() - 3_607.5).abs() < 0.001);
-        assert_eq!(progress.percent().as_deref(), Some("99%"));
-        assert!(!progress.file.as_ref().unwrap().verified);
-        progress.verified();
-
-        progress.file("last".into(), Some(1));
-        assert_eq!(progress.file.as_ref().unwrap().read, 0);
-        assert_eq!(progress.input, 999);
-        progress.input(1);
-        progress.output = 55;
-        assert_eq!(progress.percent().as_deref(), Some("100%"));
-        assert!(!progress.file.as_ref().unwrap().verified);
-        assert_eq!(progress.live_ratio(), "~5.5%");
-        progress.verified();
-        progress.output += 5;
-        assert_eq!(ratio(progress.input, progress.output), "6.0%");
+    fn percent_and_ratios_render_as_before() {
+        let totals = Event::Totals {
+            entries: None,
+            bytes: Some(1_000),
+        };
+        let mut meter = meter(&[totals, entry(1, "empty", 0)]);
+        assert!(total_row(&meter, 100).message.contains("0%"));
+        assert_eq!(live_ratio(&meter), "—");
+        let now = meter.started;
+        meter.apply(&entry(2, "last", 1_000), now);
+        meter.apply(
+            &Event::Bytes {
+                input: 1_000,
+                output: 55,
+            },
+            now,
+        );
+        meter.sample(now + SAMPLE);
+        assert_eq!(live_ratio(&meter), "~5.5%");
+        let row = total_row(&meter, 100).message;
+        assert!(row.contains("100%") && row.contains("MiB/s"), "{row}");
+        meter.apply(
+            &Event::EntryFinished {
+                id: 2,
+                outcome: EntryOutcome::Done,
+                entries_done: 2,
+            },
+            now,
+        );
+        assert!(file_row(&meter, 100).message.ends_with(" ✓"));
+        assert_eq!(ratio(1_000, 60), "6.0%");
     }
 
     #[test]
     fn narrow_frames_preserve_rate_and_ratio_without_wrapping() {
-        let mut progress = Counters::new(Instant::now());
-        progress.expected = Some(6 * 1024 * 1024);
-        progress.file(
-            "nesting/deep/nested/漢字-emoji-👋-payload".into(),
-            progress.expected,
-        );
-        progress.input(3 * 1024 * 1024);
-        progress.output = 2 * 1024 * 1024;
-        progress.rate = Some(24.7 * 1024.0 * 1024.0);
+        let expected = 6 * 1024 * 1024;
+        let mut meter = meter(&[
+            Event::Totals {
+                entries: None,
+                bytes: Some(expected),
+            },
+            entry(1, "nesting/deep/nested/漢字-emoji-👋-payload", expected),
+            Event::Bytes {
+                input: 3 * 1024 * 1024,
+                output: 2 * 1024 * 1024,
+            },
+        ]);
+        meter.rate = Some(24.7 * 1024.0 * 1024.0);
         for columns in [36, 50, 80, 104] {
             let width = columns - LABEL - 1;
-            let one = file_row(&progress, "Compressing", width).render("File  ", width);
-            let two = total_row(&progress, false, width).render("Total ", width);
+            let one = file_row(&meter, width).render("File  ", width);
+            let two = total_row(&meter, width).render("Total ", width);
             assert!(measure_text_width(&one) < columns, "{one}");
             assert!(measure_text_width(&two) < columns, "{two}");
             assert!(

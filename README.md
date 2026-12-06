@@ -339,7 +339,7 @@ bench/            progress and streaming benchmarks
 ## Documentation
 
 - **[Format matrix](docs/formats.md)** and **[container backends](docs/container-backends.md)**
-- **[Shared archive interface](docs/archive-engine.md)**
+- **[Shared archive interface](docs/archive-engine.md)** and **[progress events](docs/events.md)**
 - **[Architecture decisions](docs/adr/README.md)** for the embeddable engine and the GUI
 - **[Installation](docs/install.md)**
 - **[Interoperability matrix](docs/interoperability.md)** and **[performance](docs/performance.md)**

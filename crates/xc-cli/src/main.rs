@@ -269,7 +269,7 @@ fn run(cli: Cli) -> Result<()> {
                             progress.file_done();
                             Ok(())
                         },
-                        || progress.phase("Finishing compression"),
+                        || progress.phase(xc_core::progress::Phase::FinishingCompression),
                     )
                 })
             })?;

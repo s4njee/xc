@@ -15,7 +15,7 @@ use xc_core::cancel::{self, CancelToken};
 use xc_core::codec::Filter;
 use xc_core::diagnostics;
 use xc_core::entry::{Extractor, Restore};
-use xc_core::progress::{Observer, Progress};
+use xc_core::progress::{Event, Observer, Progress};
 
 const JOBS: usize = 32;
 
@@ -81,17 +81,11 @@ fn read_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 struct Counter(AtomicU64);
 
 impl Observer for Counter {
-    fn start(&self, _total: Option<u64>) {}
-    fn file(&self, _path: &Path, _size: Option<u64>) {}
-    fn file_done(&self) {}
-    fn input(&self, bytes: u64) {
-        self.0.fetch_add(bytes, Ordering::Relaxed);
+    fn event(&self, event: Event) {
+        if let Event::Bytes { input, .. } = event {
+            self.0.fetch_max(input, Ordering::Relaxed);
+        }
     }
-    fn external_input(&self, _bytes: u64) {}
-    fn output(&self, _bytes: u64) {}
-    fn phase(&self, _phase: &'static str) {}
-    fn external(&self, _phase: &'static str) {}
-    fn finish(&self) {}
 }
 
 fn job(scratch: &Path, index: usize, format: Format, suffix: &str) -> Result<()> {

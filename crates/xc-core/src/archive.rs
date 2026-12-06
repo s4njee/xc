@@ -241,7 +241,7 @@ impl Format {
                 output,
                 level,
                 |writer| tarball::create(writer, sources, Style::Gnu, progress, None, None),
-                || progress.phase("Finishing compression"),
+                || progress.phase(crate::progress::Phase::FinishingCompression),
             ),
             #[cfg(feature = "libarchive")]
             Self::Zip => native::create(output, Container::Zip, level, sources, progress),

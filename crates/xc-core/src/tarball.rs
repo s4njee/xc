@@ -486,7 +486,7 @@ pub fn create_streaming<S: Borrow<Source>>(
         if let Some((mut file, opened)) = file.take() {
             let is_sparse = sparse.is_some();
             let failure = if let Some((sparse, prefix)) = sparse.zip(prefix) {
-                progress.phase("Writing sparse member");
+                progress.phase(crate::progress::Phase::WritingSparseMember);
                 let stored = header
                     .entry_size()?
                     .checked_add(if header.entry_type() == EntryType::GNUSparse {
@@ -551,7 +551,7 @@ pub fn create_streaming<S: Borrow<Source>>(
             completed(index);
         }
     }
-    progress.phase("Finalizing archive");
+    progress.phase(crate::progress::Phase::FinalizingArchive);
     archive.finish()?;
     drop(archive);
     if let Some(record) = record_size {

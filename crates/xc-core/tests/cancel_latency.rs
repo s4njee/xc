@@ -13,7 +13,7 @@ use xc_core::archive::{self, Format};
 use xc_core::cancel::{self, CancelToken};
 use xc_core::codec::Filter;
 use xc_core::entry::{Extractor, Restore};
-use xc_core::progress::{Observer, Progress};
+use xc_core::progress::{Event, Observer, Progress};
 
 const BUDGET: Duration = Duration::from_millis(250);
 
@@ -92,7 +92,6 @@ enum Point {
 /// Records each callback as a `Point` and cancels the job at one of them.
 struct Trigger {
     seen: Mutex<Vec<Point>>,
-    files: AtomicUsize,
     reads: AtomicUsize,
     at: Option<Point>,
     token: CancelToken,
@@ -115,33 +114,22 @@ impl Trigger {
 }
 
 impl Observer for Trigger {
-    fn start(&self, _total: Option<u64>) {
-        self.hit(Point::Start);
-    }
-    fn file(&self, _path: &Path, _size: Option<u64>) {
-        let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
-        self.hit(Point::File(files));
-    }
-    fn file_done(&self) {
-        self.hit(Point::FileDone(self.files.load(Ordering::Relaxed)));
-    }
-    fn input(&self, _bytes: u64) {
-        let reads = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
-        // Sample long reads rather than recording every buffer.
-        if reads % 64 == 0 {
-            self.hit(Point::Bytes(reads));
+    fn event(&self, event: Event) {
+        match event {
+            Event::Totals { .. } => self.hit(Point::Start),
+            Event::EntryStarted { id, .. } => self.hit(Point::File(id as usize)),
+            Event::EntryFinished { id, .. } => self.hit(Point::FileDone(id as usize)),
+            Event::Bytes { .. } => {
+                let reads = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+                // Sample long reads rather than recording every buffer.
+                if reads % 64 == 0 {
+                    self.hit(Point::Bytes(reads));
+                }
+            }
+            Event::Phase(phase) => self.hit(Point::Phase(phase.label())),
+            Event::Finished(_) => self.hit(Point::Finish),
+            _ => {}
         }
-    }
-    fn external_input(&self, _bytes: u64) {}
-    fn output(&self, _bytes: u64) {}
-    fn phase(&self, phase: &'static str) {
-        self.hit(Point::Phase(phase));
-    }
-    fn external(&self, phase: &'static str) {
-        self.hit(Point::Phase(phase));
-    }
-    fn finish(&self) {
-        self.hit(Point::Finish);
     }
 }
 
@@ -154,7 +142,6 @@ fn create(
     let token = CancelToken::new();
     let trigger = Arc::new(Trigger {
         seen: Mutex::default(),
-        files: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
         at,
         token: token.clone(),
@@ -370,19 +357,34 @@ fn one_gigabyte_xz_member_read_stops_within_budget() {
     }
     drop(file);
     let archive = scratch.path().join("big.tar.xz");
-    let (result, _) = create(
-        Format::Tar(Filter::Xz),
-        &[(tree, PathBuf::from("big"))],
-        &archive,
-        None,
-    );
-    result.unwrap();
-    for delay_ms in [50, 500, 2000] {
-        let destination = scratch.path().join(format!("out-{delay_ms}"));
-        let latency =
-            extract_cancelled_after(&archive, &destination, Duration::from_millis(delay_ms))
-                .expect("a 1 GiB read outlasts the delay");
-        assert!(latency <= BUDGET, "{latency:?} after {delay_ms} ms");
+    // Level 0 keeps setup short; decoding cost per byte is what matters.
+    Format::Tar(Filter::Xz)
+        .create(
+            Sink::File(&archive),
+            Some(0),
+            [(tree, PathBuf::from("big"))],
+            true,
+            &Progress::default(),
+        )
+        .unwrap();
+    // Cancel early, midway and late in the read, whatever this machine's speed.
+    let full = Instant::now();
+    let whole = scratch.path().join("full");
+    fs::create_dir(&whole).unwrap();
+    let mut extractor = Extractor::new(&whole, true, false, 0).unwrap();
+    archive::visit(&archive, |entry, data| {
+        extractor.entry_with(entry, data, Restore::default())
+    })
+    .unwrap();
+    extractor.finish().unwrap();
+    let full = full.elapsed();
+    fs::remove_dir_all(scratch.path().join("full")).unwrap();
+    for fraction in [0.1, 0.5, 0.9] {
+        let delay = full.mul_f64(fraction);
+        let destination = scratch.path().join(format!("out-{fraction}"));
+        let latency = extract_cancelled_after(&archive, &destination, delay)
+            .unwrap_or_else(|| panic!("finished before {delay:?} of {full:?}"));
+        assert!(latency <= BUDGET, "{latency:?} at {delay:?} of {full:?}");
         fs::remove_dir_all(&destination).ok();
     }
 }

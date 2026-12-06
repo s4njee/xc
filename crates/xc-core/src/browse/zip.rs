@@ -438,7 +438,7 @@ pub(crate) fn scan<R: Read + Seek>(
             _ => name,
         };
         // Directory names keep no trailing slash in the index.
-        let mut record = builder.record(super::trim_slash(stored_name), kind)?;
+        let mut record = builder.record(super::scan::trim_slash(stored_name), kind)?;
         if utf8 || extra.unicode_name.is_some() {
             record.flags |= flag::UTF8;
         }
@@ -508,21 +508,21 @@ pub(crate) fn scan<R: Read + Seek>(
     Ok(facts)
 }
 
-/// Where a member's data starts, from its local header at `record.header`.
-pub(crate) fn data_start<R: Read + Seek>(input: &mut R, record: &Record) -> Result<u64> {
+/// Read past the local header that `input` starts at, so that it is at
+/// the member's data, and return the header's length.
+pub(crate) fn skip_local_header(input: &mut impl Read) -> Result<u64> {
     let mut local = [0u8; 30];
-    input.seek(SeekFrom::Start(record.header))?;
     input
         .read_exact(&mut local)
         .map_err(|_| Error::truncated("ZIP local header is cut short"))?;
     if le32(&local, 0) != LOCAL {
         return Err(Error::corrupt("ZIP local header signature is wrong"));
     }
-    let skip = 30 + u64::from(le16(&local, 26)) + u64::from(le16(&local, 28));
-    record
-        .header
-        .checked_add(skip)
-        .context("ZIP member offset overflow")
+    let rest = u64::from(le16(&local, 26)) + u64::from(le16(&local, 28));
+    if std::io::copy(&mut input.take(rest), &mut std::io::sink())? != rest {
+        return Err(Error::truncated("ZIP local header is cut short"));
+    }
+    Ok(30 + rest)
 }
 
 /// The name of the program and system that made the ZIP, from "version
@@ -558,9 +558,9 @@ pub(crate) fn creator(made_by: u16) -> String {
 /// A reader of a member's uncompressed bytes, from `input` positioned at
 /// its data. None when this reader cannot decode the method.
 pub(crate) fn decoder<'a>(
-    input: Box<dyn Read + 'a>,
+    input: Box<dyn Read + Send + 'a>,
     record: &Record,
-) -> Result<Option<Box<dyn Read + 'a>>> {
+) -> Result<Option<Box<dyn Read + Send + 'a>>> {
     if record.has(flag::ENCRYPTED) {
         return Err(Error::new(
             ErrorKind::PasswordRequired,

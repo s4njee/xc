@@ -1,16 +1,18 @@
 //! Browsing archives (backlog E2): the metadata each format stores
-//! (BRW-1).
+//! (BRW-1), and reading members, the cache and opening as a job (BRW-2).
 
 #[path = "support/zip.rs"]
 mod zip;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use xc_core::ErrorKind;
 use xc_core::archive::Format;
-use xc_core::browse::{ArchiveIndex, EntryInfo, EntryKind, Method};
+use xc_core::browse::{ArchiveIndex, EntryInfo, EntryKind, IndexCache, Method, OpenOptions};
 use xc_core::codec::Filter;
 use xc_core::job::{Create, Engine, Request};
+use xc_core::progress::{Event, Phase};
 use xc_core::questions::Timestamp;
 
 fn at(seconds: i64, nanoseconds: u32) -> Option<Timestamp> {
@@ -419,4 +421,248 @@ fn entries_round_trip_through_json() {
     let plain = serde_json::to_value(index.entry(xc_core::browse::EntryId(0)).unwrap()).unwrap();
     assert_eq!(plain["method"], serde_json::json!({"method": "deflate"}));
     assert_eq!(plain["kind"], "file");
+}
+
+// BRW-2: reading members, the cache, and opening as a job.
+
+fn read_all(index: &ArchiveIndex, name: &str) -> Vec<u8> {
+    let entry = index
+        .entries()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("no {name}"));
+    let mut contents = Vec::new();
+    std::io::Read::read_to_end(&mut index.read(entry.id).unwrap(), &mut contents)
+        .unwrap_or_else(|error| panic!("reading {name}: {error}"));
+    contents
+}
+
+#[test]
+fn zip_members_read_back_and_check_their_crc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rich.zip");
+    fs::write(&path, rich_zip()).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    assert_eq!(
+        read_all(&index, "dir/plain.txt"),
+        b"hello hello hello hello"
+    );
+    assert_eq!(read_all(&index, "ntfs.bin"), b"\0\x01\x02");
+    assert_eq!(read_all(&index, "zip64.bin"), b"0123456789");
+    let locked = index.entries().find(|e| e.name == "locked.txt").unwrap();
+    assert_eq!(
+        index.read(locked.id).unwrap_err().kind(),
+        &ErrorKind::PasswordRequired
+    );
+    let directory = index.entries().find(|e| e.name == "dir").unwrap();
+    assert_eq!(
+        index.read(directory.id).unwrap_err().kind(),
+        &ErrorKind::InvalidRequest
+    );
+
+    // A member whose bytes do not match its CRC fails at the end.
+    let mut damaged = rich_zip();
+    let at = damaged
+        .windows(4)
+        .position(|window| window == b"\0\x01\x02P")
+        .unwrap();
+    damaged[at + 1] = 9;
+    fs::write(&path, &damaged).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    let ntfs = index.entries().find(|e| e.name == "ntfs.bin").unwrap();
+    let mut out = Vec::new();
+    let error =
+        std::io::Read::read_to_end(&mut index.read(ntfs.id).unwrap(), &mut out).unwrap_err();
+    assert!(error.to_string().contains("CRC"), "{error}");
+}
+
+#[test]
+fn tar_members_read_back_including_links_and_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("rich.tar");
+    fs::write(&plain, rich_tar()).unwrap();
+    let gz = dir.path().join("rich.tar.gz");
+    let mut encoder = Filter::Gzip.encoder(Vec::new(), None).unwrap();
+    std::io::Write::write_all(&mut encoder, &rich_tar()).unwrap();
+    fs::write(&gz, encoder.finish().unwrap()).unwrap();
+    for path in [plain, gz] {
+        let index = ArchiveIndex::open(&path).unwrap();
+        assert_eq!(read_all(&index, "docs/readme.txt"), b"hello");
+        // A hard link reads what it links to.
+        assert_eq!(read_all(&index, "docs/hard"), b"hello");
+        let holes = read_all(&index, "holes.img");
+        assert_eq!(holes.len(), 10000);
+        assert_eq!(&holes[8192..8196], b"DATA");
+        assert!(holes[..8192].iter().all(|&byte| byte == 0));
+    }
+}
+
+#[test]
+fn seven_zip_and_rar_members_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src");
+    fs::create_dir(&source).unwrap();
+    let payload: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    fs::write(source.join("a.bin"), &payload).unwrap();
+    fs::write(source.join("b.txt"), "second").unwrap();
+    let archive = dir.path().join("a.7z");
+    Engine::new()
+        .run(Request::Create(Create {
+            archive: archive.clone(),
+            sources: vec![source],
+            format: None,
+            level: None,
+            overwrite: false,
+        }))
+        .into_outcome()
+        .unwrap();
+    let index = ArchiveIndex::open(&archive).unwrap();
+    let name = |suffix: &str| {
+        index
+            .entries()
+            .find(|entry| entry.name.ends_with(suffix))
+            .unwrap()
+            .name
+    };
+    assert_eq!(read_all(&index, &name("b.txt")), b"second");
+    assert_eq!(read_all(&index, &name("a.bin")), payload);
+
+    let index = ArchiveIndex::open(rar_fixture("rar5.rar")).unwrap();
+    assert_eq!(read_all(&index, "test.bin").len(), 1200);
+    let index = ArchiveIndex::open(rar_fixture("rar4.rar")).unwrap();
+    assert_eq!(read_all(&index, "testdir/test.txt").len(), 20);
+    let index = ArchiveIndex::open(rar_fixture("rar4-encrypted.rar")).unwrap();
+    let foo = index.entries().next().unwrap();
+    assert_eq!(
+        index.read(foo.id).unwrap_err().kind(),
+        &ErrorKind::PasswordRequired
+    );
+}
+
+#[test]
+fn dropping_a_member_reader_early_is_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.tar.gz");
+    let mut builder = tar::Builder::new(Vec::new());
+    let data = vec![7u8; 4 << 20];
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "big", data.as_slice())
+        .unwrap();
+    let mut encoder = Filter::Gzip.encoder(Vec::new(), None).unwrap();
+    std::io::Write::write_all(&mut encoder, &builder.into_inner().unwrap()).unwrap();
+    fs::write(&path, encoder.finish().unwrap()).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    for _ in 0..20 {
+        let mut reader = index.read(xc_core::browse::EntryId(0)).unwrap();
+        let mut head = [0u8; 100];
+        std::io::Read::read_exact(&mut reader, &mut head).unwrap();
+        assert_eq!(head, [7; 100]);
+    }
+}
+
+#[test]
+fn reading_a_changed_archive_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rich.zip");
+    fs::write(&path, rich_zip()).unwrap();
+    let index = ArchiveIndex::open(&path).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"appended")
+        .unwrap();
+    let error = index.read(xc_core::browse::EntryId(0)).unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::SourceChanged);
+}
+
+#[test]
+fn the_cache_returns_the_same_index_until_the_archive_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rich.tar");
+    fs::write(&path, rich_tar()).unwrap();
+    let cache = IndexCache::new(dir.path().join("cache"));
+    let options = OpenOptions::new().cache(cache.clone());
+    let first = ArchiveIndex::open_with(&path, &options).unwrap();
+    assert!(!first.is_cached());
+    let second = ArchiveIndex::open_with(&path, &options).unwrap();
+    assert!(second.is_cached());
+    assert_eq!(
+        first.entries().collect::<Vec<_>>(),
+        second.entries().collect::<Vec<_>>()
+    );
+    assert_eq!(read_all(&second, "holes.img")[8192..8196], *b"DATA");
+
+    // Any change to the archive's size or time sends the next open back
+    // to the archive.
+    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    let third = ArchiveIndex::open_with(&path, &options).unwrap();
+    assert!(!third.is_cached());
+    assert!(
+        ArchiveIndex::open_with(&path, &options)
+            .unwrap()
+            .is_cached()
+    );
+
+    // A damaged cache file is ignored, not trusted.
+    for entry in fs::read_dir(cache.dir()).unwrap() {
+        let file = entry.unwrap().path();
+        let mut bytes = fs::read(&file).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        fs::write(&file, bytes).unwrap();
+    }
+    let fourth = ArchiveIndex::open_with(&path, &options).unwrap();
+    assert!(!fourth.is_cached());
+    assert_eq!(fourth.len(), 5);
+}
+
+#[test]
+fn opening_as_a_job_reports_scanning_and_can_be_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rich.zip");
+    fs::write(&path, rich_zip()).unwrap();
+    let opening = Engine::new().open(&path, OpenOptions::new()).unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = opening.events().recv() {
+        events.push(event);
+    }
+    let index = opening.wait().unwrap();
+    assert_eq!(index.len(), 7);
+    assert!(
+        matches!(events.first(), Some(Event::Totals { .. })),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&Event::Phase(Phase::Scanning)),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(Event::Finished(_))),
+        "{events:?}"
+    );
+
+    // A compressed tar of many members takes long enough to cancel.
+    let big = dir.path().join("many.tar.gz");
+    let mut builder = tar::Builder::new(Vec::new());
+    for n in 0..20_000 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("file{n}"), std::io::empty())
+            .unwrap();
+    }
+    let mut encoder = Filter::Gzip.encoder(Vec::new(), None).unwrap();
+    std::io::Write::write_all(&mut encoder, &builder.into_inner().unwrap()).unwrap();
+    fs::write(&big, encoder.finish().unwrap()).unwrap();
+    let opening = Engine::new().open(&big, OpenOptions::new()).unwrap();
+    let cancelled = std::time::Instant::now();
+    opening.cancel();
+    let error = opening.wait().unwrap_err();
+    assert!(error.is_cancelled(), "{error:#}");
+    assert!(cancelled.elapsed() < std::time::Duration::from_millis(250));
 }

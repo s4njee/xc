@@ -1,5 +1,6 @@
 //! Thin libarchive adapter for ZIP, 7z, and RAR. Disk extraction stays in Rust.
-use crate::entry::{Entry, Kind, Source};
+use crate::browse::Source;
+use crate::entry::{Entry, Kind, Source as InputSource};
 use crate::error::{Context, Result, fail, require};
 use crate::progress::Progress;
 use crate::{Error, ErrorKind};
@@ -35,6 +36,9 @@ struct ArchiveEntry {
 
 type SimpleCb = unsafe extern "C" fn(*mut Archive, *mut c_void) -> c_int;
 type WriteCb = unsafe extern "C" fn(*mut Archive, *mut c_void, *const c_void, usize) -> isize;
+type ReadCb = unsafe extern "C" fn(*mut Archive, *mut c_void, *mut *const c_void) -> isize;
+type SkipCb = unsafe extern "C" fn(*mut Archive, *mut c_void, i64) -> i64;
+type SeekCb = unsafe extern "C" fn(*mut Archive, *mut c_void, i64, c_int) -> i64;
 
 #[link(name = "archive")]
 unsafe extern "C" {
@@ -101,6 +105,11 @@ unsafe extern "C" {
     fn archive_entry_set_gid(e: *mut ArchiveEntry, id: i64);
     fn archive_entry_set_mtime(e: *mut ArchiveEntry, seconds: time_t, nanoseconds: c_long);
     fn archive_read_support_format_zip_seekable(a: *mut Archive) -> c_int;
+    fn archive_read_set_callback_data(a: *mut Archive, data: *mut c_void) -> c_int;
+    fn archive_read_set_read_callback(a: *mut Archive, callback: ReadCb) -> c_int;
+    fn archive_read_set_skip_callback(a: *mut Archive, callback: SkipCb) -> c_int;
+    fn archive_read_set_seek_callback(a: *mut Archive, callback: SeekCb) -> c_int;
+    fn archive_read_open1(a: *mut Archive) -> c_int;
     fn archive_format_name(a: *mut Archive) -> *const c_char;
     fn archive_entry_uid(e: *mut ArchiveEntry) -> i64;
     fn archive_entry_gid(e: *mut ArchiveEntry) -> i64;
@@ -273,6 +282,27 @@ unsafe fn path(ptr: *const c_char) -> Option<PathBuf> {
         .then(|| unsafe { PathBuf::from(OsStr::from_bytes(CStr::from_ptr(ptr).to_bytes())) })
 }
 
+/// The current entry's data, from a source reader.
+struct SourceData<'r, 'a>(&'r mut SourceReader<'a>);
+
+impl Read for SourceData<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let a = self.0.reader.0;
+        // SAFETY: The reader is borrowed for this entry and buf is writable for its stated size.
+        let n = unsafe { archive_read_data(a.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(self
+                .0
+                .client
+                .error
+                .take()
+                .unwrap_or_else(|| read_failure(a)))
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
 struct EntryData<'a>(&'a mut Reader);
 impl Read for EntryData<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -311,13 +341,112 @@ pub(crate) struct ScanFacts {
     pub format_name: Option<String>,
 }
 
-fn open_reader(file: &File, format: Format, seekable_zip: bool) -> Result<Reader> {
+/// What libarchive's callbacks read from: a browse source, through
+/// positioned reads, so that readers never share a file offset.
+struct Client<'a> {
+    source: &'a dyn Source,
+    position: u64,
+    buffer: Vec<u8>,
+    /// Why a callback failed: libarchive only learns that it did.
+    error: Option<io::Error>,
+}
+
+unsafe extern "C" fn read_source(
+    _: *mut Archive,
+    client: *mut c_void,
+    buffer: *mut *const c_void,
+) -> isize {
+    // SAFETY: client is the Client this reader was opened with, alive
+    // until the reader is freed.
+    let client = unsafe { &mut *client.cast::<Client<'_>>() };
+    if let Err(error) = crate::check_interrupt() {
+        client.error = Some(error);
+        return -1;
+    }
+    match client.source.read_at(&mut client.buffer, client.position) {
+        Ok(n) => {
+            client.position += n as u64;
+            // SAFETY: libarchive gave a valid out pointer.
+            unsafe { *buffer = client.buffer.as_ptr().cast() };
+            n as isize
+        }
+        Err(error) => {
+            client.error = Some(error);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn skip_source(_: *mut Archive, client: *mut c_void, request: i64) -> i64 {
+    // SAFETY: as in read_source.
+    let client = unsafe { &mut *client.cast::<Client<'_>>() };
+    let room = client.source.len().saturating_sub(client.position);
+    let skipped = (request.max(0) as u64).min(room);
+    client.position += skipped;
+    skipped as i64
+}
+
+unsafe extern "C" fn seek_source(
+    _: *mut Archive,
+    client: *mut c_void,
+    offset: i64,
+    whence: c_int,
+) -> i64 {
+    // SAFETY: as in read_source.
+    let client = unsafe { &mut *client.cast::<Client<'_>>() };
+    let base = match whence {
+        libc::SEEK_SET => 0,
+        libc::SEEK_CUR => client.position as i64,
+        libc::SEEK_END => client.source.len() as i64,
+        _ => return -30,
+    };
+    match base.checked_add(offset) {
+        Some(position) if position >= 0 => {
+            client.position = position as u64;
+            position
+        }
+        _ => -30, // ARCHIVE_FATAL
+    }
+}
+
+/// A libarchive reader over a browse source. The reader is freed before
+/// the client it reads through.
+struct SourceReader<'a> {
+    reader: Reader,
+    client: Box<Client<'a>>,
+}
+
+impl SourceReader<'_> {
+    /// The error behind a failed libarchive call: a callback's own, such as
+    /// a cancellation, before libarchive's message.
+    fn failure(&mut self, code: c_int) -> Result<()> {
+        if code == 0 {
+            return Ok(());
+        }
+        if let Some(error) = self.client.error.take() {
+            return Err(error.into());
+        }
+        read_status(self.reader.0, code).map_err(Into::into)
+    }
+}
+
+fn open_source(
+    source: &dyn Source,
+    format: Format,
+    seekable_zip: bool,
+) -> Result<SourceReader<'_>> {
     // SAFETY: The handle is checked for null, then uniquely owned by the wrapper.
     let reader =
         Reader(NonNull::new(unsafe { archive_read_new() }).context("allocating archive reader")?);
+    let mut client = Box::new(Client {
+        source,
+        position: 0,
+        buffer: vec![0; 64 * 1024],
+        error: None,
+    });
     let a = reader.0;
-    // SAFETY: Read configuration precedes opening, and the caller keeps
-    // file open until after the reader is freed.
+    // SAFETY: Configuration precedes opening. The client is boxed, so its
+    // address is stable, and SourceReader frees the reader before it.
     unsafe {
         match format {
             Format::Zip if seekable_zip => {
@@ -330,12 +459,17 @@ fn open_reader(file: &File, format: Format, seekable_zip: bool) -> Result<Reader
                 status(a, archive_read_support_format_rar5(a.as_ptr()))?;
             }
         }
-        read_status(
-            a,
-            archive_read_open_fd(a.as_ptr(), file.as_raw_fd(), 64 * 1024),
-        )?;
+        let data: *mut Client<'_> = &mut *client;
+        status(a, archive_read_set_callback_data(a.as_ptr(), data.cast()))?;
+        status(a, archive_read_set_read_callback(a.as_ptr(), read_source))?;
+        status(a, archive_read_set_skip_callback(a.as_ptr(), skip_source))?;
+        status(a, archive_read_set_seek_callback(a.as_ptr(), seek_source))?;
     }
-    Ok(reader)
+    let mut opened = SourceReader { reader, client };
+    // SAFETY: A configured handle.
+    let code = unsafe { archive_read_open1(a.as_ptr()) };
+    opened.failure(code)?;
+    Ok(opened)
 }
 
 /// # Safety
@@ -348,13 +482,13 @@ unsafe fn bytes<'a>(ptr: *const c_char) -> Option<&'a [u8]> {
 /// List the entries of `file` without reading their data, so that
 /// libarchive can skip over it, solid blocks included.
 pub(crate) fn scan(
-    file: &File,
+    source: &dyn Source,
     format: Format,
-    mut visit: impl FnMut(Scanned<'_>) -> Result<()>,
+    mut visit: impl FnMut(Scanned<'_>, u64) -> Result<()>,
 ) -> Result<ScanFacts> {
     let _locale = Utf8Locale::select()?;
-    let reader = open_reader(file, format, false)?;
-    let a = reader.0;
+    let mut reader = open_source(source, format, false)?;
+    let a = reader.reader.0;
     let mut format_name = None;
     loop {
         crate::check_interrupt()?;
@@ -366,7 +500,7 @@ pub(crate) fn scan(
             if result == 1 {
                 break;
             }
-            read_status(a, result)?;
+            reader.failure(result)?;
             if format_name.is_none() {
                 format_name = bytes(archive_format_name(a.as_ptr()))
                     .map(|name| String::from_utf8_lossy(name).into_owned());
@@ -396,62 +530,65 @@ pub(crate) fn scan(
             let user = bytes(archive_entry_uname_utf8(raw)).filter(|name| !name.is_empty());
             let group = bytes(archive_entry_gname_utf8(raw)).filter(|name| !name.is_empty());
             let id = |id: i64, named: bool| u32::try_from(id).ok().filter(|&id| id != 0 || named);
-            visit(Scanned {
-                name,
-                kind,
-                size: (archive_entry_size_is_set(raw) != 0)
-                    .then(|| u64::try_from(archive_entry_size(raw)).unwrap_or(0)),
-                mode: archive_entry_perm(raw) as u32,
-                uid: id(archive_entry_uid(raw), user.is_some()),
-                gid: id(archive_entry_gid(raw), group.is_some()),
-                user,
-                group,
-                times: [
-                    time(
-                        archive_entry_mtime_is_set(raw),
-                        archive_entry_mtime(raw),
-                        archive_entry_mtime_nsec(raw),
-                    ),
-                    time(
-                        archive_entry_atime_is_set(raw),
-                        archive_entry_atime(raw),
-                        archive_entry_atime_nsec(raw),
-                    ),
-                    time(
-                        archive_entry_ctime_is_set(raw),
-                        archive_entry_ctime(raw),
-                        archive_entry_ctime_nsec(raw),
-                    ),
-                    time(
-                        archive_entry_birthtime_is_set(raw),
-                        archive_entry_birthtime(raw),
-                        archive_entry_birthtime_nsec(raw),
-                    ),
-                ],
-                encrypted: archive_entry_is_data_encrypted(raw) != 0,
-                encrypted_metadata: archive_entry_is_metadata_encrypted(raw) != 0,
-                sparse: archive_entry_sparse_count(raw) > 0,
-            })?;
+            visit(
+                Scanned {
+                    name,
+                    kind,
+                    size: (archive_entry_size_is_set(raw) != 0)
+                        .then(|| u64::try_from(archive_entry_size(raw)).unwrap_or(0)),
+                    mode: archive_entry_perm(raw) as u32,
+                    uid: id(archive_entry_uid(raw), user.is_some()),
+                    gid: id(archive_entry_gid(raw), group.is_some()),
+                    user,
+                    group,
+                    times: [
+                        time(
+                            archive_entry_mtime_is_set(raw),
+                            archive_entry_mtime(raw),
+                            archive_entry_mtime_nsec(raw),
+                        ),
+                        time(
+                            archive_entry_atime_is_set(raw),
+                            archive_entry_atime(raw),
+                            archive_entry_atime_nsec(raw),
+                        ),
+                        time(
+                            archive_entry_ctime_is_set(raw),
+                            archive_entry_ctime(raw),
+                            archive_entry_ctime_nsec(raw),
+                        ),
+                        time(
+                            archive_entry_birthtime_is_set(raw),
+                            archive_entry_birthtime(raw),
+                            archive_entry_birthtime_nsec(raw),
+                        ),
+                    ],
+                    encrypted: archive_entry_is_data_encrypted(raw) != 0,
+                    encrypted_metadata: archive_entry_is_metadata_encrypted(raw) != 0,
+                    sparse: archive_entry_sparse_count(raw) > 0,
+                },
+                reader.client.position,
+            )?;
         }
     }
     // SAFETY: a live handle, finished reading.
-    read_status(a, unsafe { archive_read_close(a.as_ptr()) })?;
+    let code = unsafe { archive_read_close(a.as_ptr()) };
+    reader.failure(code)?;
     Ok(ScanFacts { format_name })
 }
 
 /// Read the data of entry number `index` (counting from zero, in archive
 /// order) of `file`, handing it to `read`. Reaching it may mean decoding
 /// every entry before it in the same solid block.
-#[allow(dead_code)] // for reading members (BRW-4)
 pub(crate) fn read_entry(
-    file: &File,
+    source: &dyn Source,
     format: Format,
     index: u32,
     read: impl FnOnce(&mut dyn Read) -> Result<()>,
 ) -> Result<()> {
     let _locale = Utf8Locale::select()?;
-    let mut reader = open_reader(file, format, true)?;
-    let a = reader.0;
+    let mut reader = open_source(source, format, true)?;
+    let a = reader.reader.0;
     let mut at = 0u32;
     loop {
         crate::check_interrupt()?;
@@ -463,7 +600,7 @@ pub(crate) fn read_entry(
                 "archive has no entry number {index}"
             )));
         }
-        read_status(a, result)?;
+        reader.failure(result)?;
         if at == index {
             // SAFETY: the current entry's flag, read before its data.
             if unsafe { archive_entry_is_data_encrypted(raw) } != 0 {
@@ -472,8 +609,8 @@ pub(crate) fn read_entry(
                     "this member is encrypted",
                 ));
             }
-            read(&mut EntryData(&mut reader))?;
-            return Ok(());
+            let mut data = SourceData(&mut reader);
+            return read(&mut data);
         }
         at += 1;
     }
@@ -629,7 +766,7 @@ pub fn create(
     output: &mut dyn Write,
     format: Format,
     level: Option<u32>,
-    sources: &[Source],
+    sources: &[InputSource],
     progress: &Progress,
 ) -> Result<()> {
     let _locale = Utf8Locale::select()?;
@@ -649,7 +786,7 @@ fn write_archive(
     sink: &mut Sink<'_>,
     format: Format,
     level: Option<u32>,
-    sources: &[Source],
+    sources: &[InputSource],
     progress: &Progress,
 ) -> Result<()> {
     // SAFETY: The allocated archive handle is uniquely owned and the sink outlives it.
@@ -785,7 +922,7 @@ fn write_archive(
 pub fn rar_create(
     output: &mut dyn Write,
     level: Option<u32>,
-    sources: &[Source],
+    sources: &[InputSource],
     progress: &Progress,
 ) -> Result<()> {
     require!(
@@ -941,7 +1078,7 @@ mod tests {
         // Directory headers exercise the ZIP64 central-directory threshold
         // without allocating or reading 65,536 real inputs.
         let sources = (0..count)
-            .map(|index| Source {
+            .map(|index| InputSource {
                 follow_symlinks: false,
                 disk: scratch.path().into(),
                 metadata: reference.clone(),

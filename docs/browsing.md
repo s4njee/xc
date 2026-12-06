@@ -59,12 +59,6 @@ ZIP names have extra handling:
 
 Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
 
-## Opening
-
-`ArchiveIndex::open` runs on the calling thread. Run it inside
-`cancel::scope` to cancel it. `open_with` also reports to a `Progress`: a
-`Scanning` phase, then the bytes of the archive read so far.
-
 `EntryInfo` serializes to JSON like every other engine type:
 
 ```json
@@ -75,3 +69,67 @@ Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
  "accessed": null, "changed": null, "created": null, "link_target": null,
  "sparse": false, "comment": null}
 ```
+
+## Opening
+
+`ArchiveIndex::open` runs on the calling thread. Run it inside
+`cancel::scope` to cancel it. `open_with` takes `OpenOptions`:
+
+- `progress(..)` reports a `Scanning` phase, then the bytes of the archive
+  read so far.
+- `cache(IndexCache::new(dir))` keeps the index on disk (below).
+
+`Engine::open(path, options)` builds an index on its own thread, the way
+`Engine::start` runs a job. It returns an `Opening`:
+
+- `events()` gives `Totals`, `Phase(Scanning)`, `Bytes` and `Finished`.
+- `cancel()` ends it within 250 ms.
+- `wait()` returns the `ArchiveIndex`, or the error. A cancelled open
+  fails with `Cancelled`.
+
+The index keeps the archive file open. If the file changes, by size,
+modification time or inode, reads fail with `SourceChanged`, and the
+archive has to be opened again.
+
+## Size
+
+An index holds one 128-byte record per entry, plus the names, link
+targets and owner names, each stored once. `memory_bytes()` reports what it
+holds. Measured in `crates/xc-core/tests/index_memory.rs`: an index of a
+1,000,000-entry ZIP holds 128 bytes per entry plus its names.
+
+## The cache
+
+An `IndexCache` is a directory of saved indexes, one file per archive.
+Each file is keyed by the archive's canonical path, size, modification time,
+device and inode. A cached index is used only while all of them match;
+otherwise the archive is read again and the cache file replaced. A damaged
+cache file is ignored. `IndexCache::default_location()` is
+`$XDG_CACHE_HOME/xc/index` or `~/.cache/xc/index`. Nothing removes old
+entries, so clear the directory now and then.
+
+The 1,000,000-entry index above loads from the cache in about 30 ms in a
+release build. `is_cached()` says whether an index came from the cache.
+
+## Reading a member
+
+`index.read(id)` returns a `MemberReader` for one entry's contents. It
+checks the member's size, and its CRC-32 where the archive stores one, so a
+damaged member fails instead of returning wrong bytes. It stops when the
+job reading it is cancelled. A hard link reads the entry it links to.
+
+| Format | How a member is reached |
+|---|---|
+| ZIP | Straight from its local header. Nothing before it is read. Deflate, bzip2, LZMA, xz and Zstandard are decoded by xc. Other methods, such as Deflate64 and PPMd, go through libarchive. |
+| tar | An uncompressed tar reads a member straight from its data. Nothing before it is read. A sparse member is read from its headers. |
+| Compressed tar | The stream is decoded from its start, up to the member. |
+| 7z, RAR | Through libarchive. In a solid archive, the members before it in the same block are decoded too. |
+
+Members that are decoded through libarchive, or from a compressed stream,
+are decoded on a producer thread. Dropping the reader stops that thread. A
+unit test in `browse.rs` records every byte that reading member 35 of a ZIP
+and of a tar touches. None of it lies before the member, and all of it is
+one contiguous run.
+
+Reading an encrypted member fails with `PasswordRequired` until passwords
+are supported (ENC-1).

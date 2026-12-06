@@ -664,6 +664,26 @@ path, size, mtime and inode, invalidated when any of them change.
 - Reading member N of a ZIP or uncompressed tar does not read the members
   before it.
 
+**Progress (2026-12-06).** `ArchiveIndex` keeps one 128-byte record per
+entry, with the header and data offsets of tar and ZIP members, and names in
+an arena. `Engine::open` builds it on a thread with `Totals`, `Scanning`,
+`Bytes` and `Finished` events, and `cancel()` ends it within 250 ms (tested
+on a 20,000-member `.tar.gz`). `index.read(id)` reads a ZIP member from its
+local header, and an uncompressed tar member from its data. A unit test
+records every byte such a read touches: none lies before the member, and
+the reads are one contiguous run. Sparse and compressed-tar members, 7z,
+RAR and ZIP methods xc does not decode stream from a producer thread. Reads
+check size and CRC-32, and fail with `SourceChanged` once the archive
+changes. `IndexCache` saves indexes keyed by canonical path, size, mtime,
+device and inode. Measured in `tests/index_memory.rs` with a counting
+allocator: 128 bytes per entry plus names on a 1,000,000-entry ZIP (release
+build, `--ignored`), and 30 ms to open its cached index. The default test
+does 100,000 entries in a debug build in under 50 ms. Remaining: no
+compressed-tar restart points. Reaching a member of a `.tar.gz` and the
+like decodes the stream from its start, as the scope allows when this is
+documented ([docs/browsing.md](docs/browsing.md)). The cache never evicts
+old entries.
+
 ### BRW-3 — Directory tree model · P0 · M
 
 **Why:** archives store a flat list, often without directory entries,

@@ -388,7 +388,6 @@ pub(crate) fn scan_members<R: Read>(
 
 /// Read the one member whose headers start at the beginning of `input`,
 /// handing its logical contents to `read`.
-#[allow(dead_code)] // for reading members (BRW-2)
 pub(crate) fn read_member(
     input: impl Read,
     read: impl FnOnce(&Entry, &mut dyn Read) -> Result<()>,

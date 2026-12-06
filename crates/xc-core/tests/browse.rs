@@ -1,7 +1,8 @@
 //! Browsing archives (backlog E2): the metadata each format stores
 //! (BRW-1); reading members, the cache and opening as a job (BRW-2); the
 //! directory tree (BRW-3); previews, seeking and temporary copies (BRW-4);
-//! archive information (BRW-5); and name encodings (BRW-6).
+//! archive information (BRW-5); name encodings (BRW-6); and probing
+//! (BRW-7).
 
 #[path = "support/zip.rs"]
 mod zip;
@@ -1430,4 +1431,188 @@ fn legacy_names_are_guessed_and_can_be_overridden() {
     assert_eq!(index.name_encoding().confidence, 1.0);
     assert_eq!(index.entry(EntryId(0)).unwrap().name, "naïve café.txt");
     assert_eq!(Encoding::ALL.len(), 5);
+}
+
+#[test]
+fn probing_tells_archives_compressed_files_and_disk_images_apart() {
+    use xc_core::browse::{FormatInfo, ProbeKind, probe};
+    use xc_core::job::Compress;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("src");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("a.txt"), b"hello ".repeat(2000)).unwrap();
+    let engine = Engine::new();
+    for name in [
+        "x.tar",
+        "x.tar.gz",
+        "x.tar.xz",
+        "x.tar.zst",
+        "x.tar.bz2",
+        "x.zip",
+        "x.7z",
+    ] {
+        engine
+            .run(Request::Create(Create {
+                archive: root.join(name),
+                sources: vec![source.clone()],
+                format: None,
+                level: None,
+                overwrite: false,
+            }))
+            .into_outcome()
+            .unwrap();
+    }
+    for name in ["a.txt.gz", "a.txt.xz", "a.txt.zst", "a.txt.bz2"] {
+        engine
+            .run(Request::Compress(Compress {
+                input: source.join("a.txt"),
+                output: root.join(name),
+                format: None,
+                level: None,
+                overwrite: false,
+            }))
+            .into_outcome()
+            .unwrap();
+    }
+    // bzip2 decodes nothing until a whole block is in: with 4 KiB of an
+    // incompressible tar, only the name can say it is a tar.
+    let noise = root.join("noise");
+    fs::create_dir(&noise).unwrap();
+    let mut state = 1u32;
+    let random: Vec<u8> = (0..50_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(noise.join("random.bin"), random).unwrap();
+    engine
+        .run(Request::Create(Create {
+            archive: root.join("big.tar.bz2"),
+            sources: vec![noise],
+            format: None,
+            level: None,
+            overwrite: false,
+        }))
+        .into_outcome()
+        .unwrap();
+    fs::copy(root.join("big.tar.bz2"), root.join("mystery.bz2")).unwrap();
+    let stub = b"MZ"
+        .iter()
+        .copied()
+        .chain([0x90; 5000])
+        .collect::<Vec<_>>();
+    fs::write(
+        root.join("setup.exe"),
+        zip::build(&[zip::Member::file("a", b"a")], b"", &stub),
+    )
+    .unwrap();
+    let mut iso = vec![0; 64 * 1024];
+    iso[32 * 1024 + 1..32 * 1024 + 6].copy_from_slice(b"CD001");
+    fs::write(root.join("disc.iso"), iso).unwrap();
+    fs::write(root.join("vm.qcow2"), b"QFI\xfb\0\0\0\x03 and the rest").unwrap();
+    let mut dmg = vec![0; 10_000];
+    dmg[10_000 - 512..10_000 - 508].copy_from_slice(b"koly");
+    fs::write(root.join("app.dmg"), dmg).unwrap();
+    fs::write(root.join("notes.txt"), "just some text\n".repeat(500)).unwrap();
+    fs::write(root.join("empty"), b"").unwrap();
+
+    let summary = |info: Option<FormatInfo>| {
+        info.map(|info| (info.kind, info.name, info.format, info.filter, info.by_name))
+    };
+    let archive = |name: &str, format| {
+        Some((
+            ProbeKind::Archive,
+            name.to_owned(),
+            Some(format),
+            None,
+            false,
+        ))
+    };
+    let single = |name: &str, filter| {
+        Some((
+            ProbeKind::Compressed,
+            name.to_owned(),
+            None,
+            Some(filter),
+            false,
+        ))
+    };
+    let disk = |name: &str| Some((ProbeKind::DiskImage, name.to_owned(), None, None, false));
+    let cases = [
+        ("x.tar", archive("tar", Format::Tar(Filter::None))),
+        ("x.tar.gz", archive("tar.gz", Format::Tar(Filter::Gzip))),
+        ("x.tar.xz", archive("tar.xz", Format::Tar(Filter::Xz))),
+        ("x.tar.zst", archive("tar.zst", Format::Tar(Filter::Zstd))),
+        ("x.tar.bz2", archive("tar.bz2", Format::Tar(Filter::Bzip2))),
+        (
+            "big.tar.bz2",
+            Some((
+                ProbeKind::Archive,
+                "tar.bz2".to_owned(),
+                Some(Format::Tar(Filter::Bzip2)),
+                None,
+                true,
+            )),
+        ),
+        ("x.zip", archive("ZIP", Format::Zip)),
+        ("x.7z", archive("7z", Format::SevenZip)),
+        ("a.txt.gz", single("gzip", Filter::Gzip)),
+        ("a.txt.xz", single("xz", Filter::Xz)),
+        ("a.txt.zst", single("Zstandard", Filter::Zstd)),
+        ("a.txt.bz2", single("bzip2", Filter::Bzip2)),
+        (
+            "mystery.bz2",
+            Some((
+                ProbeKind::Compressed,
+                "bzip2".to_owned(),
+                None,
+                Some(Filter::Bzip2),
+                true,
+            )),
+        ),
+        ("setup.exe", archive("ZIP", Format::Zip)),
+        ("disc.iso", disk("ISO 9660")),
+        ("vm.qcow2", disk("QCOW")),
+        ("app.dmg", disk("Apple disk image")),
+        ("notes.txt", None),
+        ("empty", None),
+        ("src", None),
+        ("missing", None),
+    ];
+    for (name, expected) in &cases {
+        assert_eq!(summary(probe(root.join(name))), *expected, "{name}");
+    }
+    let sfx = probe(root.join("setup.exe")).unwrap();
+    assert_eq!(sfx.prefix, stub.len() as u64);
+    assert_eq!(sfx.mime, "application/zip");
+    assert_eq!(sfx.icon, "package-x-generic");
+    let tgz = probe(root.join("x.tar.gz")).unwrap();
+    assert_eq!(tgz.mime, "application/x-compressed-tar");
+    let json = serde_json::to_value(&tgz).unwrap();
+    assert_eq!(json["kind"], "archive");
+
+    // 10,000 files, a mix of all of the above, in under a second.
+    let many = root.join("many");
+    fs::create_dir(&many).unwrap();
+    let files: Vec<_> = cases
+        .iter()
+        .filter(|(name, _)| root.join(name).is_file())
+        .collect();
+    let mut paths = Vec::new();
+    for n in 0..10_000 {
+        let (name, _) = files[n % files.len()];
+        let path = many.join(format!("{n:05}-{name}"));
+        fs::copy(root.join(name), &path).unwrap();
+        paths.push(path);
+    }
+    let started = std::time::Instant::now();
+    let found = paths.iter().filter_map(probe).count();
+    let elapsed = started.elapsed();
+    assert!(found > 7_000, "{found}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "probing 10,000 files took {elapsed:?}"
+    );
 }

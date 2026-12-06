@@ -106,6 +106,37 @@ Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
  "sparse": false, "comment": null}
 ```
 
+## Probing a file
+
+`browse::probe(path)` says whether a file is an archive, and costs little
+enough to run for every file in a listing. It returns a `FormatInfo`, or
+`None` for any other file, a directory or a file it cannot read. It reads
+the first 4 KiB, and at most one more 4 KiB block at one of two places:
+
+- the end of the file, for a ZIP's end of central directory, which finds a
+  self-extracting ZIP behind its program, and the trailers of DMG and VHD
+  images
+- 32 KiB in, for an ISO 9660 or UDF volume descriptor, when the start looks
+  like a disk's system area
+
+| `kind` | Formats |
+|---|---|
+| `archive` | tar, tar.gz, tar.bz2, tar.bz3, tar.xz, tar.zst, ZIP, self-extracting ZIP, 7z, RAR. xc opens these, and `format` says which. Also ar, Debian packages, cpio, Cabinet and RPM, which xc only names. |
+| `compressed` | gzip, bzip2, bzip3, xz and Zstandard files that hold one file. `filter` says which. |
+| `disk_image` | ISO 9660, UDF, VHD, VHDX, QCOW, VMDK, SquashFS, WIM, Apple disk images, and raw disk images with an MBR or GPT. |
+
+`mime` is the MIME type and `icon` a freedesktop icon name, for example
+`application/x-compressed-tar` and `package-x-generic`.
+
+To tell a compressed tar from a compressed file, xc decodes the 4 KiB it
+read and looks for a tar header. bzip2, and Zstandard with large blocks,
+decode nothing until a whole block has been read. Then the name decides:
+`.tar.bz2` and `.tbz` count as tars, and `by_name` is set.
+
+A unit test records every read: two at most, each at most 4 KiB. A test in
+`crates/xc-core/tests/browse.rs` probes 10,000 mixed files in under a
+second in a debug build.
+
 ## Archive information
 
 `index.info()` returns an `ArchiveInfo`, for a Properties dialog or a status

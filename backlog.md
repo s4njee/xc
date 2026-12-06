@@ -831,6 +831,18 @@ image", and exposes a MIME type and an icon hint.
 **Done when:** probing 10,000 mixed files takes under 1 s and never reads past
 the limit.
 
+**Progress (2026-12-06).** `browse::probe(path) -> Option<FormatInfo>`
+reads the first 4 KiB, plus one more 4 KiB block. That block is either the
+file's end (ZIP end of central directory, self-extracting prefix, DMG and
+VHD trailers) or the ISO 9660 and UDF descriptor at 32 KiB, when the start
+looks like a system area. It reports archive, compressed or disk image,
+with a name, MIME type, freedesktop icon name and the format or filter xc
+opens it with. Compressed files are decoded from the 4 KiB at hand to find
+a tar header. When a bzip2 or Zstandard block is too large for that, the
+file name decides, and the result says so (`by_name`). A unit test records
+at most two reads of at most 4 KiB each. 10,000 mixed files probe in
+under 1 s in a debug build.
+
 ### BRW-8 — Nested archives · P2 · M
 
 **Why:** users open a `.tar.gz` inside a `.zip`, or a `.zip` attached inside

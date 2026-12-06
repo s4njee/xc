@@ -17,6 +17,7 @@
 
 mod cache;
 mod encoding;
+mod probe;
 mod read;
 mod scan;
 mod sevenzip;
@@ -28,6 +29,7 @@ mod zip;
 
 pub use cache::IndexCache;
 pub use encoding::{Encoding, NameEncoding};
+pub use probe::{FormatInfo, PROBE_BLOCK, ProbeKind, probe};
 pub use read::MemberReader;
 pub(crate) use source::Source;
 pub use temp::{TempArea, TempMember};

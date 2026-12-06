@@ -1,0 +1,152 @@
+.TH XC 1 "" "xc" "User Commands"
+.SH NAME
+xc \- create, inspect, and extract archives with live compression progress
+.SH SYNOPSIS
+.SY xc
+.B create
+.RI [ options ]
+.I archive path
+.RI [ path \|...]
+.YS
+.SY xc
+.B list
+.I archive
+.YS
+.SY xc
+.B extract
+.RI [ options ]
+.I archive
+.YS
+.SY xc
+.B compress
+.RI [ options ]
+.I input output
+.YS
+.SY xc
+.B decompress
+.RI [ options ]
+.I input output
+.YS
+.SH DESCRIPTION
+.B xc
+creates, lists, and extracts tar, ZIP, 7z, and RAR archives.
+Use
+.B compress
+or
+.B decompress
+for individual gzip, bzip2, xz, and Zstandard streams without a tar container.
+Experimental bzip3 streams and tar archives require a build with the
+.B experimental-bzip3
+Cargo feature and shared libbzip3 1.5.5 or newer.
+.PP
+Creation selects the format from the output suffix unless
+.B \-\-format
+is supplied.
+Listing and extraction detect the format from the input bytes.
+Use a path of
+.B \-
+for streaming tar or raw compressor input or output.
+ZIP, 7z, and RAR archives require a named input file.
+When creating a non-tar archive on stdout, specify its format explicitly.
+Such writers can use temporary storage before sending bytes to stdout.
+.SH OPTIONS
+.TP
+.BR \-f ", " \-\-format =\fIFORMAT\fP
+Choose a format for
+.B create
+or
+.BR compress .
+Archive format names are
+.BR tar ,
+.BR tar.gz ,
+.BR tar.bz2 ,
+.BR tar.bz3 " (experimental),"
+.BR tar.xz ,
+.BR tar.zst ,
+.BR zip ,
+.BR 7z ,
+and
+.BR rar .
+Single-stream format names are
+.BR gz ,
+.BR bz2 ,
+.BR bz3 " (experimental),"
+.BR xz ,
+and
+.BR zst .
+.TP
+.BI \-\-level= LEVEL
+Set the compression level for
+.B create
+or
+.BR compress .
+Supported ranges are 0\(en9 for gzip, xz, ZIP, and 7z, 1\(en9 for bzip2,
+0\(en22 for Zstandard, and 0\(en5 for RAR.
+Plain tar has no level.
+ZIP level zero stores entries without compression.
+For experimental bzip3 the level is the block size in MiB (1\(en32,
+default 16). Reading bzip3 streams with blocks larger than 32 MiB is unsupported.
+.TP
+.BR \-C ", " \-\-directory =\fIDIR\fP
+Extract into
+.IR DIR .
+The default is the current directory.
+.TP
+.BI \-\-strip-components= N
+During extraction, strip
+.I N
+leading path components.
+.TP
+.B \-\-overwrite
+Allow replacement of existing outputs.
+Named archives and single-stream files are published only after successful
+completion. Extraction without this option does not replace existing files.
+.TP
+.BI \-\-progress= MODE
+Control progress output to stderr.
+.B auto
+uses a terminal progress display when available.
+.B always
+also emits text progress to redirected stderr.
+.B never
+disables progress.
+The display tracks the current member and all input payload bytes.
+The rate is payload MiB/s; the ratio is archive bytes divided by input
+payload bytes.
+The final summary appears after archive finalization.
+.TP
+.BR \-h ", " \-\-help
+Show help. Use a subcommand followed by
+.B \-\-help
+to see its argument syntax.
+.TP
+.BR \-V ", " \-\-version
+Show the program version.
+.SH FORMAT LIMITS
+.B xc
+uses libarchive for ZIP and 7z and for reading RAR.
+These formats require an installed UTF-8 locale.
+RAR creation requires the separate RARLAB
+.B rar
+executable on PATH; RAR reading does not.
+The RAR writer stages ordinary files and directories and does not accept
+symlinks. The external encoder does not provide live per-file byte rates.
+Encrypted, split, and self-extracting archives are not supported.
+.SH EXIT STATUS
+Zero indicates success.
+A nonzero status indicates an error.
+Bytes already delivered on stdout cannot be recalled after an error.
+.SH EXAMPLES
+.EX
+xc create backup.tar.zst project/
+xc list backup.tar.zst
+xc extract backup.tar.zst \-C restored
+xc compress trace.log trace.log.xz
+xc create \- \-\-format tar.gz project/ | xc list \-
+.EE
+.SH SEE ALSO
+.BR xct (1),
+.BR tar (1),
+.BR gzip (1),
+.BR xz (1),
+.BR zstd (1)

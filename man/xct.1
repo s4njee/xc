@@ -1,0 +1,316 @@
+.TH XCT 1 "" "xct" "User Commands"
+.SH NAME
+xct \- archive files with a GNU tar-compatible command-line preview
+.SH SYNOPSIS
+.SY xct
+.RI [ options ]
+.I operation
+.RI [ file \|...]
+.YS
+.SY xct
+.I old-style-letters
+.RI [ arguments \|...]
+.YS
+.SH DESCRIPTION
+.B xct
+reads and writes tar archives without running GNU tar.
+It accepts long options, grouped short options, and old-style commands
+such as
+.BR "xct cvf archive.tar directory" .
+GNU tar 1.35 is the compatibility reference.
+This version is a preview; some modes, media, metadata, and diagnostics
+are not yet equivalent.
+.SH OPERATIONS
+.TP
+.BR \-c ", " \-\-create
+Create a tar archive.
+.TP
+.BR \-t ", " \-\-list
+List archive members.
+.TP
+.BR \-x ", " \-\-extract ", " \-\-get
+Extract selected members or, without operands, all members.
+.TP
+.BR \-d ", " \-\-diff ", " \-\-compare
+Compare archive members to the filesystem.
+.TP
+.BR \-r ", " \-\-append
+Append files to a named uncompressed archive.
+.TP
+.BR \-u ", " \-\-update
+Append new or changed files to a named uncompressed archive.
+.TP
+.BR \-A ", " \-\-concatenate
+Append records from other uncompressed tar files.
+The input files' end markers are retained. Use
+.B \-i
+to read beyond those markers when listing or extracting.
+.TP
+.B \-\-delete
+Remove selected members from an uncompressed archive.
+With
+.BR "\-f \-" ,
+read from stdin and write the rewritten records to stdout.
+As with GNU tar 1.35, no match on this stream path can produce empty
+output. For a safe no-op on an existing archive, use a named file.
+Deletion supports checkpoints and totals for input, rewritten, and deleted
+archive bytes. On direct tape, the staging reads precede the write
+checkpoints.
+.PP
+For single-volume mutation on a named Linux tape device, position the
+drive at the start of the tape file and use the archive's blocking factor.
+Append, update, and concatenate require record backspacing.
+Deletion and verification require the drive to report the starting file
+number and return to it after rewinding. Deletion also needs enough
+temporary space to copy the archive through its end markers.
+Rewriting a tape file can discard subsequent tape files on the medium.
+.TP
+.B \-\-test-label
+Print or match the first volume label.
+.SH COMMON OPTIONS
+.TP
+.BR \-f ", " \-\-file =\fIARCHIVE\fP
+Name the archive.
+.B \-
+selects stdin for reads or stdout for creation.
+.TP
+.BR \-C ", " \-\-directory =\fIDIR\fP
+Change the directory for following operands.
+.TP
+.BR \-T ", " \-\-files-from =\fIFILE\fP
+Take member names from a file.
+.B \-\-null
+reads NUL-delimited names literally.
+.B \-\-no-verbatim-files-from
+re-enables escape and directive handling without changing the delimiter.
+.B \-\-no-null
+restores the defaults for newline-delimited lists.
+.TP
+.BR \-s ", " \-\-same-order ", " \-\-preserve-order
+Match operands in archive order when listing, extracting, or comparing.
+This does not sort names.
+File lists are read as needed unless
+.B \-\-index-file
+is used.
+.TP
+.BR \-v ", " \-\-verbose
+List members as they are processed. Repeat for more detail.
+.TP
+.BI \-\-quoting-style= STYLE
+Select how names appear in reports. Styles are literal, shell, shell-always,
+shell-escape, shell-escape-always, c, c-maybe, escape (the default), locale,
+and clocale. This does not change stored or selected names.
+.TP
+.BI \-\-quote-chars= STRING
+Request additional quoting for characters in
+.IR STRING .
+.B \-\-no-quote-chars
+takes them off the extra list without changing the style's default escapes.
+.TP
+.B \-o
+Select v7 format when creating an archive or skip restoration of ownership
+when extracting.
+.TP
+.B \-\-show-snapshot-field-ranges
+Print accepted numeric ranges for incremental snapshot fields and exit.
+.TP
+.BR \-\-atime-preserve "[=" \fIMETHOD\fP "]"
+Preserve source access times when archiving or comparing.
+.B replace
+is the default method when no argument is supplied. It restores the access
+time, which can change the inode's status-change time.
+.B system
+uses Linux's no-atime open flag.
+.TP
+.BR \-R ", " \-\-block-number
+Display 512-byte archive block positions.
+.TP
+.BI "\-b " BLOCKS ", \-\-blocking-factor=" BLOCKS
+Use this many 512-byte blocks per I/O record. The default is 20.
+.TP
+.BI \-\-record-size= SIZE
+Set the I/O record size in bytes. It must be a multiple of 512.
+Use a single GNU tar size suffix if needed, for example
+.BR 2k .
+The last record-size or blocking-factor option wins.
+.TP
+.BR \-B ", " \-\-read-full-records
+Combine short reads into full records when reading an archive from a stream.
+.TP
+.BI \-\-index-file= FILE
+Send listing and report text to
+.IR FILE .
+Archive bytes, extracted data, warnings, and errors stay on their respective
+streams.
+.TP
+.BR \-w ", " \-\-interactive
+Ask for confirmation before adding or extracting a member.
+With an archive on stdin, replies come from the controlling terminal.
+Neither
+.B xct
+nor GNU tar 1.35 prompts for
+.BR "\-\-delete \-w" .
+.TP
+.BR \-O ", " \-\-to-stdout
+Write extracted file data to stdout.
+On a pipe, multiple members are concatenated in archive order.
+When stdout is redirected to a regular file, each sparse member seeks
+relative to the beginning of that file.
+.TP
+.BR \-k ", " \-\-keep-old-files
+Do not replace existing files during extraction. Report conflicts.
+.TP
+.BI \-\-exclude= GLOB
+Exclude members that match
+.IR GLOB .
+In ordinary create mode the exclusion applies to subsequent operands.
+.TP
+.BR \-\-no-recursion ", " \-\-recursion
+Disable or re-enable directory descent.
+Ordinary create uses the setting in effect at each operand.
+Append, update, and incremental create use the final setting when writing.
+Update can still visit the immediate children of an existing archive directory.
+.TP
+.BR \-P ", " \-\-absolute-names
+Preserve absolute member names and parent components on creation and extraction.
+When extracting, members and links may resolve outside the destination.
+Use only with trusted archives.
+Cannot be combined with
+.BR \-\-one-top-level .
+.TP
+.BI \-\-strip-components= N
+Strip leading components from member paths on extraction.
+Select members by their stored names. Selected members with too few
+components are skipped.
+.TP
+.BR \-\-selinux ", " \-\-no-selinux
+Enable or disable handling of SELinux file contexts.
+When creating an archive, enabling contexts selects POSIX/PAX format.
+Extraction requires a destination that supports the recorded context and
+permits relabeling. Contexts are disabled by default.
+.TP
+.BR \-W ", " \-\-verify
+Verify after writing a named, uncompressed single-volume archive.
+As in GNU tar, verification is rejected with multi-volume mode.
+Use a separate compare operation to check a multi-volume archive.
+For remote archives, the check uses the same RMT session as the write.
+.TP
+.BR \-g ", " \-\-listed-incremental =\fIFILE\fP
+Create an incremental backup using
+.I FILE
+as a snapshot.
+Use
+.B \-G
+to restore GNU or POSIX/PAX incremental archives.
+Incremental restore can remove files absent from the backed-up directories.
+.TP
+.BR \-M ", " \-\-multi-volume
+Use multiple named local or remote files as volumes.
+Remote reads advance after a nonfatal ENOSPC response.
+Writes advance after a block-aligned short count or a recoverable
+end-of-media error, replaying only the unwritten blocks.
+Named Linux tape devices use physical-record I/O.
+Append, update, and concatenate scan to the first end block and then
+rewrite its record. You can start an edit on the last volume alone when
+its continuation and end marker can be identified. Update cannot compare
+timestamps for member headers on volumes that were not supplied.
+Deletion and verification require a single volume.
+With \fB\-\-backup\fR, existing local volumes are saved before their
+replacement opens. Tape devices and remote volumes are not backed up.
+Incremental backups can span multiple named volumes. Restore each
+volume set in backup order using \fB-xGM\fR.
+.TP
+.B \-\-restrict
+Disable the subshell choice at the volume-change prompt.
+An explicitly configured new-volume script remains enabled.
+.TP
+.BI \-\-rsh-command= PROGRAM
+Select the transport for a remote archive named
+.IR [USER@]HOST:PATH .
+The default is
+.BR ssh .
+.TP
+.BI \-\-rmt-command= COMMAND
+Select the remote tape server command. The default is
+.BR /usr/libexec/rmt .
+.TP
+.B \-\-force-local
+Treat archive names containing colons as local paths.
+.SH COMPRESSION
+.B \-z
+uses gzip;
+.B \-j
+uses bzip2;
+.B \-J
+uses xz;
+.B \-\-zstd
+uses Zstandard.
+On creation,
+.B \-a
+selects compression from the case-sensitive filename suffix.
+.B \-\-no-auto-compress
+cancels suffix selection without clearing an explicit filter. Named
+archive reads still detect their format. Archive edits ignore
+.BR \-a .
+If used with
+.BR \-M ,
+only the first volume is compressed. Decompress it before reading the
+set. With
+.BR \-W ,
+an inferred compressor prevents verification and a seek warning is issued.
+Compressed named pipes are reblocked to the configured record size and
+can be read without reopening the pipe. A pipe cannot be verified.
+.BI \-I " COMMAND"
+uses an external filter, including for remote archives. The command
+receives an extra
+.B \-d
+when reading. Legacy filters including
+.BR \-Z ,
+.BR \-\-lzip ,
+.BR \-\-lzma ,
+and
+.B \-\-lzop
+require appropriate programs on PATH.
+.SH RECORD REPORTING
+.TP
+.BI \-\-checkpoint[= N ]
+Run checkpoint actions before every Nth archive record request.
+The same sequence continues across volume changes.
+The default interval is ten records.
+.TP
+.BI \-\-checkpoint-action= ACTION
+Add a checkpoint action. An executable action sees the current volume in
+.BR TAR_ARCHIVE .
+.TP
+.BI \-\-totals[= SIGNAL ]
+Report archive byte counts on completion or on the requested signal.
+Multi-volume input totals omit the first full record fetched as part of
+a volume switch, as in GNU tar 1.35.
+.SH ENVIRONMENT
+.TP
+.B TAR_OPTIONS
+Default options applied before command-line options.
+.TP
+.B TAPE
+Default archive name when no
+.B \-f
+is supplied. If unset, the default is
+.BR \- .
+.SH EXIT STATUS
+Zero indicates success.
+One can indicate comparison or verification differences.
+Two indicates a failed or unsupported operation.
+.SH EXAMPLES
+.EX
+xct cvf backup.tar project/
+xct \-tvf backup.tar
+xct \-xf backup.tar \-C restored
+xct \-\-delete \-f \- old.txt < backup.tar > filtered.tar
+xct \-czf \- project/ | xct \-tzf \-
+.EE
+.SH SEE ALSO
+.BR xc (1),
+.BR tar (1)
+.PP
+The shipped documentation contains the GNU tar option inventory and its
+known compatibility limits.

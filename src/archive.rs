@@ -1,0 +1,366 @@
+//! Container selection and shared entry I/O for the archive frontends.
+//!
+//! A tar container may wrap a byte-stream filter. ZIP, 7z, and RAR
+//! choose their entry codecs inside the container instead.
+
+use crate::codec::Filter;
+use crate::entry::{self, Entry, EntryContent, Source, WalkDecision, WalkSettings};
+use crate::native::{self, Format as Native};
+use crate::progress::Progress;
+use crate::tarball::{self, Style};
+use anyhow::{Context, Result, ensure};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Tar(Filter),
+    Zip,
+    SevenZip,
+    Rar,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadAccess {
+    Stream,
+    SeekableFile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteAccess {
+    /// Writes directly to a byte sink, which can be stdout.
+    Stream,
+    /// Takes a byte sink but may stage compressed data before writing it.
+    BufferedStream,
+    /// Runs a helper in a temporary workspace, then copies to the sink.
+    Staged { helper: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Metadata {
+    /// Tar modes, timestamps and links, with extensions controlled by the tar dialect.
+    TarRecords,
+    /// Container modes, timestamps and symlinks. No tar-specific restore metadata.
+    UnixBasics,
+    /// Only regular files and directories. Staging copies a subset of attributes.
+    StagedFilesAndDirectories,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputProgress {
+    /// Counts bytes consumed from each file, even when output is buffered.
+    PerFile,
+    /// Can report phases and a final count, but no live per-file counts.
+    Phases,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Capabilities {
+    pub read: ReadAccess,
+    pub write: WriteAccess,
+    /// Can skip unread payload by seeking over raw tar records when the
+    /// source supports it. Not the same as requiring a seekable input.
+    pub seek_records: bool,
+    pub read_metadata: Metadata,
+    pub write_metadata: Metadata,
+    pub input_progress: InputProgress,
+}
+
+impl Format {
+    pub const fn capabilities(self) -> Capabilities {
+        use {InputProgress::*, Metadata::*, ReadAccess::SeekableFile, WriteAccess::*};
+        match self {
+            Self::Tar(filter) => Capabilities {
+                read: ReadAccess::Stream,
+                write: Stream,
+                seek_records: matches!(filter, Filter::None),
+                read_metadata: TarRecords,
+                write_metadata: TarRecords,
+                input_progress: PerFile,
+            },
+            Self::Zip | Self::SevenZip => Capabilities {
+                read: SeekableFile,
+                write: if matches!(self, Self::Zip) {
+                    Stream
+                } else {
+                    BufferedStream
+                },
+                seek_records: false,
+                read_metadata: UnixBasics,
+                write_metadata: UnixBasics,
+                input_progress: PerFile,
+            },
+            Self::Rar => Capabilities {
+                read: SeekableFile,
+                write: Staged { helper: "rar" },
+                seek_records: false,
+                read_metadata: UnixBasics,
+                write_metadata: StagedFilesAndDirectories,
+                input_progress: Phases,
+            },
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let suffix = |extensions: &[&str]| extensions.iter().any(|ext| name.ends_with(ext));
+        Some(if path == Path::new("-") || suffix(&[".tar"]) {
+            Self::Tar(Filter::None)
+        } else if suffix(&[".tar.gz", ".tgz"]) {
+            Self::Tar(Filter::Gzip)
+        } else if suffix(&[".tar.bz2", ".tbz2", ".tbz"]) {
+            Self::Tar(Filter::Bzip2)
+        } else if suffix(&[".tar.bz3", ".tbz3"]) {
+            Self::Tar(Filter::Bzip3)
+        } else if suffix(&[".tar.xz", ".txz"]) {
+            Self::Tar(Filter::Xz)
+        } else if suffix(&[".tar.zst", ".tar.zstd", ".tzst"]) {
+            Self::Tar(Filter::Zstd)
+        } else if suffix(&[".zip"]) {
+            Self::Zip
+        } else if suffix(&[".7z"]) {
+            Self::SevenZip
+        } else if suffix(&[".rar"]) {
+            Self::Rar
+        } else {
+            return None;
+        })
+    }
+
+    fn detect(prefix: &[u8]) -> Self {
+        match Native::detect(prefix) {
+            Some(Native::Zip) => Self::Zip,
+            Some(Native::SevenZip) => Self::SevenZip,
+            Some(Native::Rar) => Self::Rar,
+            None => Self::Tar(Filter::detect(prefix)),
+        }
+    }
+
+    fn payload_total(self, sources: &[Source]) -> Result<Option<u64>> {
+        if self.capabilities().input_progress == InputProgress::Phases {
+            // RARLAB does not expose a trustworthy live count. Measure the
+            // exact byte total while staging, not by assuming every input
+            // path will turn into a regular file.
+            return Ok(None);
+        }
+        if matches!(self, Self::Tar(_)) {
+            return tarball::total(sources).map(Some);
+        }
+        sources
+            .iter()
+            .try_fold(0u64, |sum, source| {
+                sum.checked_add(source.entry.size)
+                    .context("input size overflow")
+            })
+            .map(Some)
+    }
+
+    /// Create using XC's atomic publication policy for named destinations.
+    /// All current writers accept stdout, but staged writers may emit late.
+    pub fn create(
+        self,
+        destination: &Path,
+        level: Option<u32>,
+        roots: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+        overwrite: bool,
+        progress: &Progress,
+    ) -> Result<()> {
+        let output = crate::canonical_output(destination)?;
+        let outputs = output.as_deref().into_iter().collect::<Vec<_>>();
+        let sources = entry::walk_sources(
+            roots,
+            &outputs,
+            WalkSettings {
+                depth_limit: usize::MAX,
+                archive_inode: (destination == Path::new("-"))
+                    .then(crate::redirected_stdout_inode)
+                    .flatten(),
+                ..WalkSettings::default()
+            },
+            |_| Ok(WalkDecision::Include),
+            |_, _, _| true,
+        )?;
+        ensure!(!sources.is_empty(), "no archive inputs");
+        progress.start(self.payload_total(&sources)?);
+        crate::write_output(destination, overwrite, |output| {
+            self.encode(&mut progress.writer(output), level, &sources, progress)
+        })?;
+        progress.finish();
+        Ok(())
+    }
+
+    fn encode(
+        self,
+        output: &mut dyn Write,
+        level: Option<u32>,
+        sources: &[Source],
+        progress: &Progress,
+    ) -> Result<()> {
+        match self {
+            Self::Tar(filter) => filter.encode(
+                output,
+                level,
+                |writer| tarball::create(writer, sources, Style::Gnu, progress, None, None),
+                || progress.phase("Finishing compression"),
+            ),
+            Self::Zip => native::create(output, Native::Zip, level, sources, progress),
+            Self::SevenZip => native::create(output, Native::SevenZip, level, sources, progress),
+            Self::Rar => native::rar_create(output, level, sources, progress),
+        }
+    }
+}
+
+/// Detect an archive by content and visit entries without materializing
+/// their payloads. The adapter drains and validates any unread data.
+pub fn visit(
+    path: &Path,
+    mut visitor: impl FnMut(&Entry, &mut dyn EntryContent) -> Result<()>,
+) -> Result<()> {
+    if path == Path::new("-") {
+        let (prefix, input) = crate::probe(crate::open_input(path)?)?;
+        ensure!(!prefix.is_empty(), "empty archive input");
+        let format = Format::detect(&prefix);
+        ensure!(
+            format.capabilities().read == ReadAccess::Stream,
+            "ZIP, 7z and RAR input needs an archive file"
+        );
+        let Format::Tar(filter) = format else {
+            unreachable!("only tar accepts nonseekable sources")
+        };
+        return visit_tar(filter, input, visitor);
+    }
+
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut input = BufReader::new(file);
+    // A named path can be a FIFO. A single read can return fewer bytes
+    // than the file signature, so fill the probe before selecting a reader.
+    let (prefix, _) = crate::probe(&mut input)?;
+    ensure!(!prefix.is_empty(), "empty archive input");
+    let native = match Format::detect(&prefix) {
+        Format::Tar(filter) => return visit_tar(filter, Cursor::new(prefix).chain(input), visitor),
+        Format::Zip => Native::Zip,
+        Format::SevenZip => Native::SevenZip,
+        Format::Rar => Native::Rar,
+    };
+    let mut file = input.into_inner();
+    file.rewind()
+        .context("archive format needs a seekable file")?;
+    native::visit(file, native, |entry, mut data| visitor(entry, &mut data))
+}
+
+fn visit_tar(
+    filter: Filter,
+    input: impl Read + 'static,
+    mut visitor: impl FnMut(&Entry, &mut dyn EntryContent) -> Result<()>,
+) -> Result<()> {
+    tarball::visit_metadata(filter.reader(input)?, false, |entry, header, _, data| {
+        if header.entry_type().as_byte() == b'V' {
+            return Ok(());
+        }
+        visitor(entry, data)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::{Kind, scan};
+    use std::fs;
+
+    #[test]
+    fn format_capabilities_distinguish_seeking_staging_and_progress() {
+        for filter in [
+            Filter::None,
+            Filter::Gzip,
+            Filter::Bzip2,
+            Filter::Bzip3,
+            Filter::Xz,
+            Filter::Zstd,
+        ] {
+            let tar = Format::Tar(filter).capabilities();
+            assert_eq!(tar.read, ReadAccess::Stream);
+            assert_eq!(tar.write, WriteAccess::Stream);
+            assert_eq!(tar.seek_records, filter == Filter::None);
+            assert_eq!(tar.read_metadata, Metadata::TarRecords);
+            assert_eq!(tar.write_metadata, Metadata::TarRecords);
+            assert_eq!(tar.input_progress, InputProgress::PerFile);
+        }
+        for (format, write, metadata, progress) in [
+            (
+                Format::Zip,
+                WriteAccess::Stream,
+                Metadata::UnixBasics,
+                InputProgress::PerFile,
+            ),
+            (
+                Format::SevenZip,
+                WriteAccess::BufferedStream,
+                Metadata::UnixBasics,
+                InputProgress::PerFile,
+            ),
+            (
+                Format::Rar,
+                WriteAccess::Staged { helper: "rar" },
+                Metadata::StagedFilesAndDirectories,
+                InputProgress::Phases,
+            ),
+        ] {
+            let got = format.capabilities();
+            assert_eq!(got.read, ReadAccess::SeekableFile);
+            assert!(!got.seek_records);
+            assert_eq!(got.write, write);
+            assert_eq!(got.read_metadata, Metadata::UnixBasics);
+            assert_eq!(got.write_metadata, metadata);
+            assert_eq!(got.input_progress, progress);
+        }
+    }
+
+    #[test]
+    fn shared_writer_counts_payloads_and_reader_yields_partial_streams() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("one");
+        let alias = root.path().join("two");
+        fs::write(&source, b"contents")?;
+        fs::hard_link(&source, &alias)?;
+        let roots = [
+            (source, PathBuf::from("one")),
+            (alias, PathBuf::from("two")),
+        ];
+        let sources = scan(roots.clone(), None, |_| false)?;
+        let tar = Format::Tar(Filter::Zstd);
+        assert_eq!(tar.payload_total(&sources)?, Some(8));
+        assert_eq!(Format::Zip.payload_total(&sources)?, Some(16));
+        assert_eq!(Format::Rar.payload_total(&sources)?, None);
+
+        // Neither the input suffix nor the test reader supplies the format.
+        // Read only a single byte from each body and let the adapter drain it.
+        for format in [tar, Format::Zip, Format::SevenZip] {
+            let output = root.path().join("extensionless");
+            format.create(&output, None, roots.clone(), false, &Progress::default())?;
+            let mut names = Vec::new();
+            let mut links = Vec::new();
+            visit(&output, |entry, content| {
+                names.push(entry.path.clone());
+                match &entry.kind {
+                    Kind::Hardlink(target) => links.push(target.clone()),
+                    Kind::File => {
+                        let mut first = [0; 1];
+                        content.read_exact(&mut first)?;
+                        assert_eq!(first, *b"c");
+                    }
+                    other => panic!("unexpected entry type {other:?}"),
+                }
+                Ok(())
+            })?;
+            assert_eq!(names, [PathBuf::from("one"), PathBuf::from("two")]);
+            if format == tar {
+                assert_eq!(links, [PathBuf::from("one")]);
+            } else {
+                assert!(links.is_empty());
+            }
+            fs::remove_file(output)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,68 @@
+name: Rust CI
+on: [push, pull_request]
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        rust: [stable, '1.85.1']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install archive libraries and interoperability tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libarchive-dev libarchive-tools tar gzip bzip2 xz-utils zstd \
+            ncompress lzip lzop 7zip python3 groff-base
+          tar --version | grep -Fx 'tar (GNU tar) 1.35'
+          for tool in gzip bzip2 xz zstd compress lzip lzma lzop bsdtar python3; do
+            command -v "$tool"
+          done
+          command -v 7zz || command -v 7z
+          if ! command -v rar >/dev/null; then
+            echo '::notice::RARLAB is not installed. Live RAR5 exchange is skipped, but bundled RAR read fixtures still run.'
+          fi
+      - name: Install Rust
+        run: rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt,clippy
+      - name: Format
+        run: cargo +${{ matrix.rust }} fmt --all -- --check
+      - name: Lint
+        run: cargo +${{ matrix.rust }} clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo +${{ matrix.rust }} test --locked --all-targets -- --nocapture
+      - name: Test the experimental bzip3 codec against upstream
+        if: matrix.rust == 'stable'
+        run: |
+          prefix="$RUNNER_TEMP/bzip3"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/bzip3-1.5.5.tar.gz" \
+            https://github.com/iczelia/bzip3/releases/download/1.5.5/bzip3-1.5.5.tar.gz
+          echo "dc3bd8237178e1a2b99d8dcf1f4aeb3593c723788a9863606e121b40784e596d  $RUNNER_TEMP/bzip3-1.5.5.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/bzip3-1.5.5.tar.gz" -C "$RUNNER_TEMP"
+          (
+            cd "$RUNNER_TEMP/bzip3-1.5.5"
+            ./configure --prefix="$prefix" --disable-static
+            make -j2
+            make install
+          )
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
+          export PATH="$prefix/bin:$PATH"
+          cargo +stable clippy --locked --all-targets --features experimental-bzip3 -- -D warnings
+          cargo +stable test --locked --all-targets --features experimental-bzip3 bzip3 -- --nocapture
+      - name: Package and smoke-test the installed commands
+        if: matrix.rust == 'stable'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          archive=$(scripts/package-linux.sh)
+          scripts/smoke-linux-package.sh "$archive"
+      - name: Save the tested Linux bundle
+        if: matrix.rust == 'stable'
+        uses: actions/upload-artifact@v7
+        with:
+          name: xc-ubuntu-24.04-x86_64
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error

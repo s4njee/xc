@@ -1211,3 +1211,94 @@ fn temporary_copies_are_removed_on_drop_on_cancel_and_after_a_crash() {
     assert!(!session.exists());
     assert!(live.exists());
 }
+
+#[test]
+fn archive_info_for_every_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    fs::write(source.join("a.txt"), vec![b'a'; 30_000]).unwrap();
+    fs::write(source.join("sub/b.txt"), b"bee").unwrap();
+    let create = |name: &str, sources: Vec<PathBuf>| {
+        let archive = dir.path().join(name);
+        Engine::new()
+            .run(Request::Create(Create {
+                archive: archive.clone(),
+                sources,
+                format: None,
+                level: None,
+                overwrite: false,
+            }))
+            .into_outcome()
+            .unwrap();
+        ArchiveIndex::open(&archive).unwrap().info()
+    };
+    for (name, format_name, solid) in [
+        ("x.tar", "tar", Some(false)),
+        ("x.tar.gz", "tar.gz", Some(true)),
+        ("x.zip", "ZIP", Some(false)),
+        ("x.7z", "7z", Some(true)),
+    ] {
+        let info = create(name, vec![source.clone()]);
+        assert_eq!(info.format_name, format_name);
+        assert_eq!(info.solid, solid, "{name}");
+        assert_eq!(
+            (info.entries, info.files, info.directories),
+            (4, 2, 2),
+            "{name}"
+        );
+        assert_eq!(info.unpacked_size, 30_003, "{name}");
+        assert_eq!(info.archive_size, fs::metadata(&info.path).unwrap().len());
+        let ratio = info.ratio.unwrap();
+        assert!((ratio - info.archive_size as f64 / 30_003.0).abs() < 1e-12);
+        assert_eq!(info.packed_size.is_some(), name.ends_with(".zip"), "{name}");
+        assert!(!info.encrypted_headers && info.encrypted_entries == 0);
+        assert!(!info.multi_volume);
+    }
+    // One file in a 7z is one folder: not solid.
+    assert_eq!(
+        create("one.7z", vec![source.join("a.txt")]).solid,
+        Some(false)
+    );
+
+    // A ZIP's comment and creator, and a self-extractor's stub.
+    let path = dir.path().join("rich.zip");
+    fs::write(&path, rich_zip()).unwrap();
+    let info = ArchiveIndex::open(&path).unwrap().info();
+    assert_eq!(info.comment.as_deref(), Some("archive comment"));
+    assert_eq!(info.creator.as_deref(), Some("Unix, ZIP 3.0"));
+    assert_eq!(info.encrypted_entries, 1);
+    assert_eq!(info.prefix, 0);
+    let stub = b"MZ self-extractor stub".repeat(10);
+    let path = dir.path().join("sfx.exe");
+    fs::write(
+        &path,
+        zip::build(&[zip::Member::file("a", b"a")], b"", &stub),
+    )
+    .unwrap();
+    let info = ArchiveIndex::open(&path).unwrap().info();
+    assert_eq!(info.prefix, stub.len() as u64);
+    assert_eq!(info.format_name, "ZIP (self-extracting)");
+
+    for (name, format_name, encrypted) in [
+        ("rar4.rar", "RAR", 0),
+        ("rar5.rar", "RAR5", 0),
+        ("rar4-encrypted.rar", "RAR", 2),
+    ] {
+        let info = ArchiveIndex::open(rar_fixture(name)).unwrap().info();
+        assert_eq!(info.format_name, format_name);
+        assert_eq!(info.solid, Some(false), "{name}");
+        assert_eq!(info.encrypted_entries, encrypted, "{name}");
+    }
+
+    // Archive facts survive the cache.
+    let options = OpenOptions::new().cache(IndexCache::new(dir.path().join("cache")));
+    let archive = dir.path().join("x.7z");
+    let first = ArchiveIndex::open_with(&archive, &options).unwrap();
+    let again = ArchiveIndex::open_with(&archive, &options).unwrap();
+    assert!(again.is_cached());
+    assert_eq!(first.info(), again.info());
+    let json = serde_json::to_value(again.info()).unwrap();
+    assert_eq!(json["solid"], true);
+    assert_eq!(json["format_name"], "7z");
+}

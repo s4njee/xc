@@ -14136,7 +14136,7 @@ exec "$4"
         .unwrap()
         .lines()
         .count();
-    let count = fs::read_to_string(root.join("count"))
+    let count: usize = fs::read_to_string(root.join("count"))
         .unwrap()
         .trim()
         .parse()
@@ -15101,4 +15101,61 @@ fn gnu_tar_simple_and_numbered_backups_and_failure_rollback() {
         b"previous file"
     );
     assert!(!root.join("damaged/file~").exists());
+}
+
+#[test]
+fn info_describes_every_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::write(root.join("src/a.txt"), vec![b'a'; 30_000]).unwrap();
+    fs::write(root.join("src/sub/b.txt"), b"bee").unwrap();
+    for (name, format) in [
+        ("x.tar", "tar"),
+        ("x.tar.zst", "tar.zst, solid"),
+        ("x.zip", "ZIP"),
+        ("x.7z", "7z, solid"),
+    ] {
+        ok(root, XC, &["create", name, "src"], None);
+        let text = String::from_utf8(ok(root, XC, &["info", name], None).stdout).unwrap();
+        assert!(
+            text.contains(&format!("Format:       {format}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Entries:      4 (2 files, 2 directories)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Unpacked:     30003 bytes (29.3 KiB)\n"),
+            "{text}"
+        );
+        assert!(text.contains("Encrypted:    no\n"), "{text}");
+        assert_eq!(text.contains("Packed:"), name == "x.zip", "{text}");
+
+        let json = ok(root, XC, &["info", "--json", name], None).stdout;
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["files"], 2);
+        assert_eq!(value["unpacked_size"], 30_003);
+    }
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (name, format, encrypted) in [
+        ("rar4.rar", "RAR", "no"),
+        ("rar5.rar", "RAR5", "no"),
+        ("rar4-encrypted.rar", "RAR", "2 entries"),
+    ] {
+        let path = fixtures.join(name);
+        let text = String::from_utf8(ok(root, XC, &["info", path.to_str().unwrap()], None).stdout)
+            .unwrap();
+        assert!(
+            text.contains(&format!("Format:       {format}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Encrypted:    {encrypted}\n")),
+            "{text}"
+        );
+    }
+    let missing = cmd(root, XC, &["info", "missing.zip"], None);
+    assert!(!missing.status.success());
 }

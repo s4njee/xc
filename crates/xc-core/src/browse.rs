@@ -18,6 +18,7 @@
 mod cache;
 mod read;
 mod scan;
+mod sevenzip;
 mod source;
 mod store;
 mod temp;
@@ -45,6 +46,52 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use store::{Record, Store, Time, flag, kind};
+
+/// Facts about a whole archive, for a Properties dialog or a status bar,
+/// from [`ArchiveIndex::info`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ArchiveInfo {
+    /// The archive's path.
+    pub path: PathBuf,
+    /// Its format, and for a tar its compression.
+    pub format: Format,
+    /// The format's name for display, such as `tar.zst`, `ZIP` or `RAR5`.
+    pub format_name: String,
+    /// Whether members are compressed together, so that reaching one
+    /// decodes those before it: a compressed tar, or a solid 7z or RAR.
+    /// None when xc cannot tell.
+    pub solid: Option<bool>,
+    /// How many entries have encrypted contents.
+    pub encrypted_entries: u64,
+    /// Whether the list of entries itself is encrypted.
+    pub encrypted_headers: bool,
+    /// The archive's comment, as text.
+    pub comment: Option<String>,
+    /// Whether the archive says it is one volume of several.
+    pub multi_volume: bool,
+    /// Bytes before the archive proper, such as a self-extractor's
+    /// program; zero for most archives.
+    pub prefix: u64,
+    /// The number of entries.
+    pub entries: u64,
+    /// The number of regular files.
+    pub files: u64,
+    /// The number of directories the archive stores.
+    pub directories: u64,
+    /// The total size of the files' contents.
+    pub unpacked_size: u64,
+    /// The total size of the files' contents inside the archive, when the
+    /// format records it for every file (ZIP).
+    pub packed_size: Option<u64>,
+    /// The archive file's size.
+    pub archive_size: u64,
+    /// `archive_size` divided by `unpacked_size`; None when nothing is
+    /// unpacked.
+    pub ratio: Option<f64>,
+    /// The program or system that made the archive, where it says.
+    pub creator: Option<String>,
+}
 
 /// What reading one member costs, from [`ArchiveIndex::access`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,14 +254,27 @@ pub struct EntryInfo {
 }
 
 /// Facts about the whole archive, gathered while indexing.
-#[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // for archive information (BRW-5)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub comment: Option<Vec<u8>>,
     pub creator: Option<String>,
     pub encrypted_headers: bool,
     /// libarchive's name for the format, such as "RAR5".
     pub format_name: Option<String>,
+    pub solid: Option<bool>,
+    pub multi_volume: bool,
+    /// Bytes before the archive proper, such as a self-extractor's program.
+    pub prefix: u64,
+}
+
+impl Facts {
+    /// These facts, with what the 7z or RAR headers say.
+    fn with(mut self, headers: sevenzip::Headers) -> Self {
+        self.solid = headers.solid;
+        self.encrypted_headers |= headers.encrypted_headers;
+        self.multi_volume |= headers.multi_volume;
+        self
+    }
 }
 
 /// How to open an index.
@@ -296,7 +356,6 @@ pub struct ArchiveIndex {
     format: Format,
     source: Arc<dyn Source>,
     store: Store,
-    #[allow(dead_code)] // for archive information (BRW-5)
     facts: Facts,
     cached: bool,
     /// Built on first use.
@@ -398,7 +457,7 @@ impl ArchiveIndex {
     /// The entry `id`, or None when there is no such entry.
     pub fn entry(&self, id: EntryId) -> Option<EntryInfo> {
         let record = self.store.records.get(id.0 as usize)?;
-        Some(self.info(id, record))
+        Some(self.entry_info(id, record))
     }
 
     /// Every entry, in archive order.
@@ -407,7 +466,76 @@ impl ArchiveIndex {
             .records
             .iter()
             .enumerate()
-            .map(|(at, record)| self.info(EntryId(at as u32), record))
+            .map(|(at, record)| self.entry_info(EntryId(at as u32), record))
+    }
+
+    /// Facts about the whole archive. Counting walks the index once.
+    pub fn info(&self) -> ArchiveInfo {
+        let mut info = ArchiveInfo {
+            path: self.path.clone(),
+            format: self.format,
+            format_name: self.format_name(),
+            solid: self.facts.solid,
+            encrypted_entries: 0,
+            encrypted_headers: self.facts.encrypted_headers,
+            comment: self
+                .facts
+                .comment
+                .as_deref()
+                .map(|comment| self.text(comment, None)),
+            multi_volume: self.facts.multi_volume,
+            prefix: self.facts.prefix,
+            entries: self.len() as u64,
+            files: 0,
+            directories: 0,
+            unpacked_size: 0,
+            packed_size: Some(0),
+            archive_size: self.source.len(),
+            ratio: None,
+            creator: self.facts.creator.clone(),
+        };
+        for record in &self.store.records {
+            info.encrypted_entries += u64::from(record.has(flag::ENCRYPTED));
+            match record.kind {
+                kind::FILE => {
+                    info.files += 1;
+                    info.unpacked_size = info.unpacked_size.saturating_add(record.size);
+                    info.packed_size = info
+                        .packed_size
+                        .filter(|_| record.has(flag::PACKED))
+                        .map(|sum| sum.saturating_add(record.packed));
+                }
+                kind::DIRECTORY => info.directories += 1,
+                _ => {}
+            }
+        }
+        if info.files == 0 && self.format != Format::Zip {
+            info.packed_size = None;
+        }
+        info.ratio =
+            (info.unpacked_size > 0).then(|| info.archive_size as f64 / info.unpacked_size as f64);
+        info
+    }
+
+    fn format_name(&self) -> String {
+        match self.format {
+            Format::Tar(filter) => match filter {
+                Filter::None => "tar",
+                Filter::Gzip => "tar.gz",
+                Filter::Bzip2 => "tar.bz2",
+                Filter::Bzip3 => "tar.bz3",
+                Filter::Xz => "tar.xz",
+                Filter::Zstd => "tar.zst",
+            }
+            .into(),
+            Format::Zip if self.facts.prefix > 0 => "ZIP (self-extracting)".into(),
+            Format::Zip => "ZIP".into(),
+            Format::SevenZip => "7z".into(),
+            Format::Rar => match self.facts.format_name.as_deref() {
+                Some(name) if name.contains('5') => "RAR5".into(),
+                _ => "RAR".into(),
+            },
+        }
     }
 
     /// The heap memory the index holds, in bytes, its tree included once
@@ -598,7 +726,7 @@ impl ArchiveIndex {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
-    fn info(&self, id: EntryId, record: &Record) -> EntryInfo {
+    fn entry_info(&self, id: EntryId, record: &Record) -> EntryInfo {
         let raw_name = self.store.name(record).to_vec();
         let time = |which| {
             record.time(which).map(|(seconds, nanoseconds)| Timestamp {

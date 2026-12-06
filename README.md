@@ -142,6 +142,7 @@ ZIP level 0 stores entries without compression.
 
 ```bash
 xc list backup.7z                          # detected by content, not by name
+xc info backup.7z                          # format, solid, sizes, encryption, comment
 xc extract backup.7z -C restored           # into a directory
 xc extract backup.tar.gz --strip-components 1 -C src
 xc extract backup.zip --overwrite          # replace existing files

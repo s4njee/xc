@@ -31,7 +31,6 @@ pub(crate) const AES: u16 = 99;
 
 /// Facts about the whole ZIP.
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // `prefix` and `disks` are for archive information (BRW-5)
 pub(crate) struct Facts {
     pub comment: Vec<u8>,
     /// "version made by" of the first member: the creating system and

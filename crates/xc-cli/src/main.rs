@@ -8,6 +8,7 @@ use xc_core::job::{self, Request};
 use xc_core::progress::Progress;
 use xc_core::questions::OnConflict;
 
+mod info;
 mod progress;
 mod stdout;
 
@@ -22,6 +23,7 @@ use progress::Mode;
   xc create backup.tar.zst project/
   xc extract backup.tar.zst -C restored/
   xc create - --format tar.gz project/ | xc list -
+  xc info backup.zip
   xc compress input.log output.log.xz"
 )]
 struct Cli {
@@ -50,6 +52,14 @@ enum Action {
     },
     /// List entries in an archive, detecting the format from its contents.
     List { archive: PathBuf },
+    /// Show facts about a whole archive: format, entries, sizes,
+    /// encryption, comment.
+    Info {
+        archive: PathBuf,
+        /// Print JSON, as the engine reports it.
+        #[arg(long)]
+        json: bool,
+    },
     /// Extract into a directory without replacing files by default.
     Extract {
         archive: PathBuf,
@@ -192,6 +202,7 @@ fn run(cli: Cli) -> Result<()> {
             }),
             Some(cli.progress),
         ),
+        Action::Info { archive, json } => return info::run(&archive, json),
         Action::List { archive } => (
             Request::List(job::List {
                 archive,

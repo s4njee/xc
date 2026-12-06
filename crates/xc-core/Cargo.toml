@@ -28,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 xz2.workspace = true
+lzma-sys.workspace = true
 xattr.workspace = true
 zstd.workspace = true
 

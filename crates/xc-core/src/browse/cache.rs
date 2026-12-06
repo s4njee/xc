@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"xcindex\0";
 /// Raised whenever the layout below changes.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Records are stored in this machine's byte order.
 const ORDER: u32 = 0x0102_0304;
 
@@ -166,7 +166,18 @@ fn write(
     ] {
         out.write_all(&value.to_le_bytes())?;
     }
-    out.write_all(&[format_code(format), u8::from(facts.encrypted_headers)])?;
+    let solid = match facts.solid {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    out.write_all(&[
+        format_code(format),
+        u8::from(facts.encrypted_headers),
+        solid,
+        u8::from(facts.multi_volume),
+    ])?;
+    out.write_all(&facts.prefix.to_le_bytes())?;
     put_bytes(out, facts.comment.as_deref())?;
     put_bytes(out, facts.creator.as_deref().map(str::as_bytes))?;
     put_bytes(out, facts.format_name.as_deref().map(str::as_bytes))?;
@@ -246,15 +257,23 @@ fn read(
     if stored != *identity {
         return Ok(None);
     }
-    let mut codes = [0u8; 2];
+    let mut codes = [0u8; 4];
     input.read_exact(&mut codes)?;
     let Some(format) = format_of(codes[0]) else {
         return Ok(None);
     };
+    let prefix = get_u64(input)?;
     let text =
         |bytes: Option<Vec<u8>>| bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let facts = Facts {
         encrypted_headers: codes[1] != 0,
+        solid: match codes[2] {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
+        multi_volume: codes[3] != 0,
+        prefix,
         comment: get_bytes(input)?,
         creator: text(get_bytes(input)?),
         format_name: text(get_bytes(input)?),

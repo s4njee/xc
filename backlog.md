@@ -768,6 +768,21 @@ passed since the archive last changed.
 **Done when:** `xc info` prints it and the reference client shows it, for
 every format.
 
+**Progress (2026-12-06).** `index.info()` returns an `ArchiveInfo`. It holds
+the format and its display name, and whether the archive is solid. It
+counts encrypted entries and says whether headers are encrypted. It has the
+comment, the multi-volume flag, the self-extractor prefix, entry, file and
+directory counts, unpacked and packed totals, the archive size and ratio,
+and the creator. `xc info` prints it, and `--json` prints it as JSON.
+Solidity is exact for tar and ZIP. RAR 4 and RAR 5 main headers are read
+natively. For 7z, xc decodes the header block itself, LZMA or LZMA2,
+through liblzma's raw decoder, and checks whether any folder holds more
+than one file. Archive facts are part of the index cache, now format 2.
+Tested for tar, tar.gz, tar.zst, ZIP, a self-extracting ZIP, 7z (solid and
+single-file) and the three RAR fixtures, in the engine and through `xc
+info`. Remaining: the tested state waits for VER-1, and the reference
+client for INT-1.
+
 ### BRW-6 — Filename encodings · P1 · M
 
 **Why:** ZIPs from Windows and older Japanese, Chinese and Russian systems

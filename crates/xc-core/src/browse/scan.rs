@@ -1,9 +1,9 @@
 //! Reading an archive's list of entries into an index.
 
-use super::Facts;
 use super::source::{Cursor, Source, read_at_most};
 use super::store::{Builder, Store, Time, flag, kind};
 use super::zip;
+use super::{Facts, sevenzip};
 use crate::archive::{Container, Format};
 use crate::codec::Filter;
 use crate::entry::Kind;
@@ -61,16 +61,24 @@ pub(super) fn build(
         }
         Format::Tar(filter) => {
             scan_tar(source, filter, &mut builder, progress)?;
-            (detected, Facts::default())
+            let facts = Facts {
+                // A compressed tar is one stream: reaching any member
+                // decodes those before it.
+                solid: Some(filter != Filter::None),
+                ..Facts::default()
+            };
+            (detected, facts)
         }
         Format::Zip => (Format::Zip, scan_zip(source, &mut builder, progress)?),
         Format::SevenZip => (
             detected,
-            scan_native(&**source, Container::SevenZip, &mut builder, progress)?,
+            scan_native(&**source, Container::SevenZip, &mut builder, progress)?
+                .with(sevenzip::seven_zip(&**source)),
         ),
         Format::Rar => (
             detected,
-            scan_native(&**source, Container::Rar, &mut builder, progress)?,
+            scan_native(&**source, Container::Rar, &mut builder, progress)?
+                .with(sevenzip::rar(&**source)),
         ),
     };
     let mut store = builder.finish();
@@ -121,6 +129,9 @@ fn scan_zip(source: &Arc<dyn Source>, builder: &mut Builder, progress: &Progress
         creator: facts.made_by.map(zip::creator),
         encrypted_headers: facts.encrypted_directory,
         format_name: None,
+        solid: Some(false),
+        multi_volume: facts.disks > 1,
+        prefix: facts.prefix,
     })
 }
 

@@ -70,6 +70,33 @@ Fixtures for each format pin the table in `crates/xc-core/tests/browse.rs`.
  "sparse": false, "comment": null}
 ```
 
+## Archive information
+
+`index.info()` returns an `ArchiveInfo`, for a Properties dialog or a status
+bar. `xc info archive` prints it, and `xc info --json archive` prints it as
+JSON.
+
+| Field | Meaning |
+|---|---|
+| `format`, `format_name` | The format and, for a tar, its compression. `format_name` is for display: `tar.zst`, `ZIP`, `ZIP (self-extracting)`, `7z`, `RAR` or `RAR5`. |
+| `solid` | Members compressed together, so reaching one decodes those before it. Always for a compressed tar, never for ZIP or a plain tar. For 7z and RAR, xc reads it from the archive's headers, which libarchive does not report. `None` when xc cannot tell, such as a 7z whose headers are encrypted. |
+| `encrypted_entries`, `encrypted_headers` | How many entries have encrypted contents, and whether the list of entries is encrypted too. |
+| `comment` | The archive's comment: ZIP stores one. |
+| `multi_volume` | The archive says it is one volume of several (RAR). |
+| `prefix` | Bytes before the archive, such as a self-extractor's program. |
+| `entries`, `files`, `directories` | Counts. Directories are those the archive stores. |
+| `unpacked_size` | The total size of the files. |
+| `packed_size` | Their total size inside the archive, where every entry records it (ZIP). |
+| `archive_size`, `ratio` | The archive file's size, and that divided by `unpacked_size`. |
+| `creator` | The system and program version, where the archive records them, such as `Unix, ZIP 3.0`. |
+
+For 7z, xc reads the header block itself. Unless it is encrypted, it is
+usually compressed with LZMA or LZMA2, which xc decodes. A header larger
+than 64 MiB is not decoded, and `solid` is then `None`.
+
+Whether a test has passed since the archive last changed is not part of
+`ArchiveInfo` yet: testing archives is VER-1.
+
 ## The tree
 
 `index.tree()` shows the archive as directories, the way a file pane needs

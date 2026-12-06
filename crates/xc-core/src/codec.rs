@@ -1,4 +1,6 @@
-use anyhow::{Result, bail};
+use crate::ErrorKind;
+use crate::error::{Result, fail};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -18,6 +20,53 @@ pub enum Filter {
     Bzip3,
     Xz,
     Zstd,
+}
+
+/// Marks an error reading the compressed input, so that [`Decoded`] can tell
+/// it from an error the decoder raised about the data.
+#[derive(Debug)]
+struct FromSource(io::Error);
+
+impl fmt::Display for FromSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for FromSource {}
+
+/// The compressed input of a decoder.
+struct Source<R>(R);
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .map_err(|error| io::Error::new(error.kind(), FromSource(error)))
+    }
+}
+
+/// A decoder's output, with its errors sorted into input and data errors.
+struct Decoded<D>(D);
+
+impl<D: Read> Read for Decoded<D> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<FromSource>())
+            {
+                let inner = error.into_inner().expect("checked above");
+                return inner.downcast::<FromSource>().expect("checked above").0;
+            }
+            match error.kind() {
+                io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::Interrupted => error,
+                _ => io::Error::new(io::ErrorKind::InvalidData, error),
+            }
+        })
+    }
 }
 
 impl Filter {
@@ -58,7 +107,17 @@ impl Filter {
         }
     }
 
+    /// A reader of the decompressed stream. An error reading `reader` comes
+    /// back unchanged; an error the decoder raises about the data is
+    /// `InvalidData`, or `UnexpectedEof` when the stream ends early.
     pub fn reader<'a, R: Read + 'a>(self, reader: R) -> Result<Box<dyn Read + 'a>> {
+        if self == Self::None {
+            return Ok(Box::new(reader));
+        }
+        Ok(Box::new(Decoded(self.decoder(Source(reader))?)))
+    }
+
+    fn decoder<'a, R: Read + 'a>(self, reader: R) -> Result<Box<dyn Read + 'a>> {
         Ok(match self {
             Self::None => Box::new(reader),
             Self::Gzip => Box::new(flate2::read::MultiGzDecoder::new(reader)),
@@ -69,7 +128,7 @@ impl Filter {
                     Box::new(bzip3::Reader::new(reader)?)
                 }
                 #[cfg(not(feature = "experimental-bzip3"))]
-                bail!("{BZIP3_DISABLED}")
+                fail!(ErrorKind::UnsupportedFormat, "{BZIP3_DISABLED}")
             }
             Self::Xz => {
                 let stream = xz2::stream::Stream::new_stream_decoder(
@@ -110,7 +169,10 @@ impl Filter {
         if let Some(level) = level {
             if (matches!(self, Self::Bzip2 | Self::Bzip3) && level == 0) || level > max || max == 0
             {
-                bail!("invalid compression level {level} for {self:?}");
+                fail!(
+                    ErrorKind::InvalidRequest,
+                    "invalid compression level {level} for {self:?}"
+                );
             }
         }
         Ok(match self {
@@ -129,7 +191,7 @@ impl Filter {
                     Encoder::Bzip3(bzip3::Writer::new(output, level.unwrap_or(16))?)
                 }
                 #[cfg(not(feature = "experimental-bzip3"))]
-                bail!("{BZIP3_DISABLED}")
+                fail!(ErrorKind::UnsupportedFormat, "{BZIP3_DISABLED}")
             }
             Self::Xz => Encoder::Xz(xz2::write::XzEncoder::new(output, level.unwrap_or(6))),
             Self::Zstd => Encoder::Zstd(zstd::stream::write::Encoder::new(

@@ -231,7 +231,7 @@ impl Compression {
                 || Box::new(io::stdout().lock()) as Box<dyn Write>,
                 |file| Box::new(file),
             );
-            filter.encode(out, None, payload, || {})?;
+            filter.encode(out, None, |out| payload(out).map_err(Into::into), || {})?;
             return Ok(output);
         }
         let mut child = Running::new(self.spawn(false, false, || {
@@ -252,10 +252,7 @@ impl Compression {
         match result {
             Ok(()) => check_status(child.wait()?).map(|()| output),
             Err(error) => {
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|cause| cause.kind() == io::ErrorKind::BrokenPipe)
-                {
+                if io_cause(&error).is_some_and(|cause| cause.kind() == io::ErrorKind::BrokenPipe) {
                     check_status(child.wait()?)?;
                 }
                 Err(error)
@@ -287,10 +284,7 @@ impl Compression {
         let mut encoder = self.encoder(records)?;
         if let Err(error) = payload(&mut encoder) {
             if let Encoder::External(pump, child, _) = encoder {
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
-                {
+                if io_cause(&error).is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
                     // Drain outstanding bytes before checking an early exit.
                     let drained = pump.finish();
                     check_status(child.wait()?)?;
@@ -396,10 +390,8 @@ impl Compression {
             {
                 Ok(connection) => connection,
                 Err(error) => {
-                    let stopped = error
-                        .downcast_ref::<io::Error>()
-                        .and_then(io::Error::get_ref)
-                        .is_some_and(|cause| cause.is::<pipeline::Cancelled>());
+                    let stopped = xc_core::error::causes(&error)
+                        .any(|cause| cause.is::<pipeline::Cancelled>());
                     if !stopped {
                         return Err(error);
                     }
@@ -904,4 +896,10 @@ fn open_reader<T>(
             })
         }
     }
+}
+
+/// The first `io::Error` in `error`'s chain, including one that came back
+/// through the engine.
+fn io_cause(error: &anyhow::Error) -> Option<&io::Error> {
+    xc_core::error::causes(error).find_map(|cause| cause.downcast_ref::<io::Error>())
 }

@@ -1,7 +1,7 @@
 //! Discover filesystem holes and encode GNU and POSIX/PAX sparse maps.
 use super::Style;
 use super::metadata::Fields;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -220,7 +220,7 @@ impl SparseMap {
                 }
                 map.resize(map.len().next_multiple_of(BLOCK), 0);
             }
-            (major, minor) => anyhow::bail!("unsupported PAX sparse version {major}.{minor}"),
+            (major, minor) => bail!("unsupported PAX sparse version {major}.{minor}"),
         }
         header.set_size(
             bytes

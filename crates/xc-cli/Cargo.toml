@@ -23,7 +23,6 @@ tape = ["xct/tape"]
 [dependencies]
 xc-core.workspace = true
 xct.workspace = true
-anyhow.workspace = true
 clap.workspace = true
 console.workspace = true
 indicatif.workspace = true

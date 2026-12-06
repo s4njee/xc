@@ -1,7 +1,8 @@
 //! Thin libarchive adapter for ZIP, 7z, and RAR. Disk extraction stays in Rust.
 use crate::entry::{Entry, Kind, Source};
+use crate::error::{Context, Result, fail, require};
 use crate::progress::Progress;
-use anyhow::{Context, Result, bail, ensure};
+use crate::{Error, ErrorKind};
 use filetime::FileTime;
 use libc::{c_char, c_int, c_long, c_uint, c_void, mode_t, time_t};
 use std::ffi::{CStr, CString, OsStr};
@@ -38,6 +39,7 @@ type WriteCb = unsafe extern "C" fn(*mut Archive, *mut c_void, *const c_void, us
 #[link(name = "archive")]
 unsafe extern "C" {
     fn archive_error_string(a: *mut Archive) -> *const c_char;
+    fn archive_errno(a: *mut Archive) -> c_int;
     fn archive_read_new() -> *mut Archive;
     fn archive_read_free(a: *mut Archive) -> c_int;
     fn archive_read_close(a: *mut Archive) -> c_int;
@@ -138,7 +140,12 @@ impl Utf8Locale {
                 unsafe { libc::freelocale(selected) };
             }
         }
-        bail!("ZIP, 7z and RAR require an installed UTF-8 locale")
+        fail!(
+            ErrorKind::HelperMissing {
+                helper: "UTF-8 locale"
+            },
+            "ZIP, 7z and RAR require an installed UTF-8 locale"
+        )
     }
 }
 
@@ -178,21 +185,67 @@ impl Drop for OwnedEntry {
     }
 }
 
-fn failure(a: NonNull<Archive>) -> io::Error {
+fn message(a: NonNull<Archive>) -> String {
     // SAFETY: Borrow the error string from a live handle and copy it immediately.
-    let message = unsafe {
+    unsafe {
         let ptr = archive_error_string(a.as_ptr());
         if ptr.is_null() {
             "libarchive error".into()
         } else {
             CStr::from_ptr(ptr).to_string_lossy().into_owned()
         }
+    }
+}
+
+fn failure(a: NonNull<Archive>) -> io::Error {
+    io::Error::other(message(a))
+}
+
+/// Error numbers with which libarchive reports a failed read of the file
+/// itself. It reports problems with the archive's contents with its own
+/// codes, which vary between builds.
+const IO_ERRNOS: [c_int; 13] = [
+    libc::EIO,
+    libc::EINTR,
+    libc::ENOSPC,
+    libc::EDQUOT,
+    libc::EACCES,
+    libc::EPERM,
+    libc::ENOENT,
+    libc::EISDIR,
+    libc::EBADF,
+    libc::ENXIO,
+    libc::ENODEV,
+    libc::ESTALE,
+    libc::ENOMEM,
+];
+
+/// A failure while reading an archive: an I/O error when libarchive's read
+/// of the file failed, otherwise a problem with the archive's contents.
+fn read_failure(a: NonNull<Archive>) -> io::Error {
+    let message = message(a);
+    // SAFETY: Reads the error number of a live handle.
+    let errno = unsafe { archive_errno(a.as_ptr()) };
+    let kind = if IO_ERRNOS.contains(&errno) {
+        io::Error::from_raw_os_error(errno).kind()
+    } else if message.starts_with("Truncated") {
+        io::ErrorKind::UnexpectedEof
+    } else {
+        io::ErrorKind::InvalidData
     };
-    io::Error::other(message)
+    io::Error::new(kind, message)
 }
 
 fn status(a: NonNull<Archive>, code: c_int) -> io::Result<()> {
     if code == 0 { Ok(()) } else { Err(failure(a)) }
+}
+
+fn read_status(a: NonNull<Archive>, code: c_int) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(read_failure(a))
+    }
 }
 
 unsafe fn path(ptr: *const c_char) -> Option<PathBuf> {
@@ -207,7 +260,7 @@ impl Read for EntryData<'_> {
         // SAFETY: The reader is borrowed for this entry and buf is writable for its stated size.
         let n = unsafe { archive_read_data(self.0.0.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
-            Err(failure(self.0.0))
+            Err(read_failure(self.0.0))
         } else {
             Ok(n as usize)
         }
@@ -234,7 +287,7 @@ pub fn visit(
                 status(a, archive_read_support_format_rar5(a.as_ptr()))?;
             }
         }
-        status(
+        read_status(
             a,
             archive_read_open_fd(a.as_ptr(), file.as_raw_fd(), 64 * 1024),
         )?;
@@ -248,16 +301,25 @@ pub fn visit(
             if result == 1 {
                 break;
             } // ARCHIVE_EOF
-            status(a, result)?;
+            read_status(a, result)?;
             let name = path(archive_entry_pathname_utf8(raw))
                 .or_else(|| path(archive_entry_pathname(raw)))
-                .context("missing archive member name")?;
-            ensure!(!name.as_os_str().is_empty(), "empty archive member name");
-            ensure!(
-                archive_entry_is_encrypted(raw) == 0,
-                "encrypted archive member {} is not supported",
-                name.display()
-            );
+                .ok_or_else(|| Error::corrupt("missing archive member name"))?;
+            if name.as_os_str().is_empty() {
+                return Err(Error::corrupt("empty archive member name"));
+            }
+            if archive_entry_is_encrypted(raw) != 0 {
+                return Err(Error::new(
+                    ErrorKind::UnsupportedMethod {
+                        method: "encryption".into(),
+                    },
+                    format!(
+                        "encrypted archive member {} is not supported",
+                        name.display()
+                    ),
+                )
+                .at_member(&name));
+            }
             let kind = if let Some(target) =
                 path(archive_entry_hardlink_utf8(raw)).or_else(|| path(archive_entry_hardlink(raw)))
             {
@@ -269,7 +331,7 @@ pub fn visit(
                     libc::S_IFLNK => Kind::Symlink(
                         path(archive_entry_symlink_utf8(raw))
                             .or_else(|| path(archive_entry_symlink(raw)))
-                            .context("missing symlink target")?,
+                            .ok_or_else(|| Error::corrupt("missing symlink target"))?,
                     ),
                     _ => Kind::Unsupported,
                 }
@@ -279,7 +341,7 @@ pub fn visit(
                 kind,
                 size: archive_entry_size(raw)
                     .try_into()
-                    .context("negative entry size")?,
+                    .map_err(|_| Error::corrupt("negative entry size"))?,
                 mode: archive_entry_perm(raw) as _,
                 mtime: (archive_entry_mtime_is_set(raw) != 0).then(|| {
                     FileTime::from_unix_time(
@@ -298,7 +360,7 @@ pub fn visit(
         }
     }
     // SAFETY: This live handle is finished reading, and the file descriptor is still valid.
-    status(a, unsafe { archive_read_close(a.as_ptr()) })?;
+    read_status(a, unsafe { archive_read_close(a.as_ptr()) })?;
     Ok(())
 }
 
@@ -397,10 +459,17 @@ fn write_archive(
                     ),
                 )?;
             }
-            Format::Rar => bail!("RAR creation requires the external rar command"),
+            Format::Rar => fail!(
+                ErrorKind::HelperMissing { helper: "rar" },
+                "RAR creation requires the external rar command"
+            ),
         }
         if let Some(level) = level {
-            ensure!(level <= 9, "compression level must be between 0 and 9");
+            require!(
+                level <= 9,
+                ErrorKind::InvalidRequest,
+                "compression level must be between 0 and 9"
+            );
             let level = CString::new(level.to_string())?;
             status(
                 a,
@@ -456,7 +525,11 @@ fn write_archive(
                     }
                     libc::S_IFLNK
                 }
-                _ => bail!("unsupported archive source {}", source.disk.display()),
+                _ => fail!(
+                    ErrorKind::UnsupportedFormat,
+                    "unsupported archive source {}",
+                    source.disk.display()
+                ),
             };
             archive_entry_set_filetype(e, kind as c_uint);
             archive_entry_set_perm(e, source.entry.mode as mode_t);
@@ -478,8 +551,9 @@ fn write_archive(
             let mut file = source.open()?;
             let mut input = progress.reader((&mut file).take(source.entry.size));
             let copied = crate::copy(&mut input, &mut EntryOutput(&mut writer))?;
-            ensure!(
+            require!(
                 copied == source.entry.size,
+                ErrorKind::SourceChanged,
                 "{} shrank while archiving",
                 source.disk.display()
             );
@@ -502,8 +576,9 @@ pub fn rar_create(
     sources: &[Source],
     progress: &Progress,
 ) -> Result<()> {
-    ensure!(
+    require!(
         level.is_none_or(|n| n <= 5),
+        ErrorKind::InvalidRequest,
         "RAR compression level must be between 0 and 5"
     );
     let program = rar_executable()?;
@@ -535,8 +610,9 @@ pub fn rar_create(
                     .write(true)
                     .open(&path)?;
                 let count = crate::copy(&mut (&mut input).take(source.entry.size), &mut output)?;
-                ensure!(
+                require!(
                     count == source.entry.size,
+                    ErrorKind::SourceChanged,
                     "{} shrank while archiving",
                     source.disk.display()
                 );
@@ -545,8 +621,15 @@ pub fn rar_create(
                 output.set_permissions(fs::Permissions::from_mode(source.entry.mode & 0o777))?;
                 filetime::set_file_handle_times(&output, None, source.entry.mtime)?;
             }
-            Kind::Symlink(_) => bail!("RAR creation does not currently accept symbolic links"),
-            _ => bail!("unsupported RAR input: {}", source.disk.display()),
+            Kind::Symlink(_) => fail!(
+                ErrorKind::UnsupportedFormat,
+                "RAR creation does not currently accept symbolic links"
+            ),
+            _ => fail!(
+                ErrorKind::UnsupportedFormat,
+                "unsupported RAR input: {}",
+                source.disk.display()
+            ),
         }
     }
     for (path, source) in directories.into_iter().rev() {
@@ -589,7 +672,10 @@ fn rar_executable() -> Result<PathBuf> {
             }
         }
     }
-    bail!("RARLAB rar not found (install rar and put it on PATH to create RAR archives)")
+    fail!(
+        ErrorKind::HelperMissing { helper: "rar" },
+        "RARLAB rar not found (install rar and put it on PATH to create RAR archives)"
+    )
 }
 
 #[cfg(feature = "rar-create")]
@@ -599,7 +685,8 @@ fn run_rar(mut command: Command) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("starting RARLAB rar (install rar and put it on PATH to create RAR archives)")?;
+        .context("starting RARLAB rar (install rar and put it on PATH to create RAR archives)")
+        .map_err(|error| error.with_kind(ErrorKind::HelperMissing { helper: "rar" }))?;
     loop {
         if let Err(error) = crate::check_interrupt() {
             let _ = child.kill();
@@ -608,7 +695,11 @@ fn run_rar(mut command: Command) -> Result<()> {
         }
         match child.try_wait() {
             Ok(Some(exit)) => {
-                ensure!(exit.success(), "rar failed with {exit}");
+                require!(
+                    exit.success(),
+                    ErrorKind::HelperFailed { helper: "rar" },
+                    "rar failed with {exit}"
+                );
                 return Ok(());
             }
             Ok(None) => {}

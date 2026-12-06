@@ -1,6 +1,6 @@
 //! GNU tar's command-line controls for PAX keyword records and header names.
 use super::{Pax, metadata};
-use anyhow::{Result, bail, ensure};
+use crate::error::{Result, bail, ensure};
 use filetime::FileTime;
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;

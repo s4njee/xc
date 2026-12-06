@@ -104,15 +104,10 @@ impl std::fmt::Display for Unaligned {
 impl std::error::Error for Unaligned {}
 
 pub(super) fn read_error(error: anyhow::Error) -> anyhow::Error {
-    for cause in error.chain() {
-        if let Some(unaligned) = cause.downcast_ref::<Unaligned>().or_else(|| {
-            cause
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .and_then(|inner| inner.downcast_ref::<Unaligned>())
-        }) {
-            return super::fatal(unaligned);
-        }
+    if let Some(unaligned) =
+        xc_core::error::causes(&error).find_map(|cause| cause.downcast_ref::<Unaligned>())
+    {
+        return super::fatal(unaligned);
     }
     error
 }
@@ -357,7 +352,9 @@ impl<W: Write> Write for Writer<W> {
 pub(super) fn decode<'a>(filter: Filter, input: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
     let member = match filter {
         // XZ defines its own zero padding and validates it natively.
-        Filter::None | Filter::Bzip3 | Filter::Xz => return filter.reader(input),
+        Filter::None | Filter::Bzip3 | Filter::Xz => {
+            return filter.reader(input).map_err(xc_core::Error::into_anyhow);
+        }
         Filter::Gzip => MemberCodec::Gzip,
         Filter::Bzip2 => MemberCodec::Bzip2,
         Filter::Zstd => MemberCodec::Zstd,

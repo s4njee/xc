@@ -780,7 +780,7 @@ enum RestoreStep {
 
 fn restore_name(root: &Destination, name: &Path, strip: usize) -> Result<Option<PathBuf>> {
     match root {
-        Destination::Confined(_) => stripped(name, strip),
+        Destination::Confined(_) => stripped(name, strip).map_err(xc_core::Error::into_anyhow),
         Destination::Ambient(_) => Ok(Some(name.to_owned())),
     }
 }

@@ -6,11 +6,12 @@
 use crate::Sink;
 use crate::codec::Filter;
 use crate::entry::{self, Entry, EntryContent, Source, WalkDecision, WalkSettings};
+use crate::error::{Context, Result, require};
 #[cfg(feature = "libarchive")]
 use crate::native;
 use crate::progress::Progress;
 use crate::tarball::{self, Style};
-use anyhow::{Context, Result, ensure};
+use crate::{Error, ErrorKind};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -188,7 +189,7 @@ impl Format {
             .iter()
             .try_fold(0u64, |sum, source| {
                 sum.checked_add(source.entry.size)
-                    .context("input size overflow")
+                    .ok_or_else(crate::error::input_size_overflow)
             })
             .map(Some)
     }
@@ -220,7 +221,11 @@ impl Format {
             |_| Ok(WalkDecision::Include),
             |_, _, _| true,
         )?;
-        ensure!(!sources.is_empty(), "no archive inputs");
+        require!(
+            !sources.is_empty(),
+            ErrorKind::InvalidRequest,
+            "no archive inputs"
+        );
         progress.start(self.payload_total(&sources)?);
         crate::write_output(destination, overwrite, |output| {
             self.encode(&mut progress.writer(output), level, &sources, progress)
@@ -248,11 +253,13 @@ impl Format {
             #[cfg(feature = "libarchive")]
             Self::SevenZip => native::create(output, Container::SevenZip, level, sources, progress),
             #[cfg(not(feature = "libarchive"))]
-            Self::Zip | Self::SevenZip => anyhow::bail!(NO_LIBARCHIVE),
+            Self::Zip | Self::SevenZip => {
+                crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_LIBARCHIVE}")
+            }
             #[cfg(feature = "rar-create")]
             Self::Rar => native::rar_create(output, level, sources, progress),
             #[cfg(not(feature = "rar-create"))]
-            Self::Rar => anyhow::bail!(NO_RAR_CREATE),
+            Self::Rar => crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_RAR_CREATE}"),
         }
     }
 }
@@ -265,10 +272,13 @@ pub fn visit(
 ) -> Result<()> {
     if path == Path::new("-") {
         let (prefix, input) = crate::probe(crate::open_input(path)?)?;
-        ensure!(!prefix.is_empty(), "empty archive input");
+        if prefix.is_empty() {
+            return Err(Error::new(ErrorKind::NotAnArchive, "empty archive input"));
+        }
         let format = Format::detect(&prefix);
-        ensure!(
+        require!(
             format.capabilities().read == ReadAccess::Stream,
+            ErrorKind::InvalidRequest,
             "ZIP, 7z and RAR input needs an archive file"
         );
         let Format::Tar(filter) = format else {
@@ -282,7 +292,9 @@ pub fn visit(
     // A named path can be a FIFO. A single read can return fewer bytes
     // than the file signature, so fill the probe before selecting a reader.
     let (prefix, _) = crate::probe(&mut input)?;
-    ensure!(!prefix.is_empty(), "empty archive input");
+    if prefix.is_empty() {
+        return Err(Error::new(ErrorKind::NotAnArchive, "empty archive input"));
+    }
     let native = match Format::detect(&prefix) {
         Format::Tar(filter) => return visit_tar(filter, Cursor::new(prefix).chain(input), visitor),
         Format::Zip => Container::Zip,
@@ -291,7 +303,8 @@ pub fn visit(
     };
     let mut file = input.into_inner();
     file.rewind()
-        .context("archive format needs a seekable file")?;
+        .context("archive format needs a seekable file")
+        .map_err(|error| error.with_kind(ErrorKind::InvalidRequest))?;
     #[cfg(feature = "libarchive")]
     {
         let mut visitor = visitor;
@@ -300,7 +313,7 @@ pub fn visit(
     #[cfg(not(feature = "libarchive"))]
     {
         let _ = (file, native);
-        anyhow::bail!(NO_LIBARCHIVE)
+        crate::error::fail!(ErrorKind::UnsupportedFormat, "{NO_LIBARCHIVE}")
     }
 }
 
@@ -314,6 +327,18 @@ fn visit_tar(
             return Ok(());
         }
         visitor(entry, data)
+    })
+    .map_err(|error| {
+        // A recognized compressed stream that decodes to something other
+        // than tar is more likely damaged than something else.
+        if filter != Filter::None && *error.kind() == ErrorKind::NotAnArchive {
+            error.with_kind(ErrorKind::Corrupt {
+                entry: None,
+                offset: None,
+            })
+        } else {
+            error
+        }
     })
 }
 

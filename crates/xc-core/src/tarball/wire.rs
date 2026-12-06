@@ -1,6 +1,6 @@
 //! Preserve the wire bytes of a selected tar member without buffering its body.
 use super::input::Input;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
 
@@ -187,7 +187,9 @@ impl<'a> Tape<'a> {
     }
 
     pub fn finish(mut self) -> Result<bool> {
-        ensure!(self.remaining == 0, "truncated tar member");
+        if self.remaining != 0 {
+            return Err(crate::Error::truncated("truncated tar member"));
+        }
         self.event(FilterEvent::FinishInput)?;
         if self.rewriting {
             self.write_records(&[0; 1024])?;

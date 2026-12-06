@@ -1,5 +1,6 @@
 use super::{Account, NameKind, local_id};
-use anyhow::{Result, anyhow, bail};
+use crate::error::{Result, bail};
+use anyhow::anyhow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};

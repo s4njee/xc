@@ -91,15 +91,10 @@ impl fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// Whether `error` reports a cancellation. The marker can sit directly in
-/// the chain or inside an `io::Error` passed along by a codec or libarchive.
+/// the chain, inside an engine [`Error`](crate::Error), or inside an
+/// `io::Error` passed along by a codec or libarchive.
 pub fn is_cancelled(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<Cancelled>()
-            || cause
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<Cancelled>())
-    })
+    crate::error::causes(error).any(|cause| cause.is::<Cancelled>())
 }
 
 #[cfg(test)]

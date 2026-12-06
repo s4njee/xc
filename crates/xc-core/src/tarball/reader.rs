@@ -1,7 +1,8 @@
 //! Streaming tar reader. PAX record lengths, not newlines, delimit metadata.
 use super::{PaxOptions, ReadOptions, Style, input::Input, volume, wire};
 use crate::entry::{Entry, EntryContent, Kind};
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure, require};
+use crate::{Error, ErrorKind};
 use filetime::FileTime;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -61,7 +62,14 @@ impl Pax {
                 .iter()
                 .position(|&b| b == b'=')
                 .context("missing PAX key separator")?;
-            ensure!(equals != 0 && !kv[..equals].contains(&0), "invalid PAX key");
+            require!(
+                equals != 0 && !kv[..equals].contains(&0),
+                ErrorKind::Corrupt {
+                    entry: None,
+                    offset: None
+                },
+                "invalid PAX key"
+            );
             records.push((kv[..equals].to_vec(), kv[equals + 1..].to_vec()));
             data = tail;
         }
@@ -145,17 +153,41 @@ fn metadata_body(input: &mut dyn Read, size: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// An error reading the first header: input that does not even start like a
+/// tar archive is not one; a damaged tar header is still corrupt.
+fn first_header_error(header: &Header, error: Error) -> Error {
+    let tar_magic = header.as_bytes()[257..262] == *b"ustar";
+    if tar_magic
+        || !matches!(
+            error.kind(),
+            ErrorKind::Corrupt { .. } | ErrorKind::Truncated
+        )
+    {
+        error
+    } else {
+        error.with_kind(ErrorKind::NotAnArchive)
+    }
+}
+
+/// A header field the `tar` crate could not parse: the header is damaged.
+pub(super) fn corrupt_field(error: io::Error) -> Error {
+    Error::from(error).with_kind(ErrorKind::Corrupt {
+        entry: None,
+        offset: None,
+    })
+}
+
 pub(super) fn header_checksum(header: &Header) -> Result<()> {
     let data = header.as_bytes();
     let fields = || data[..148].iter().chain(&data[156..]);
     let signed = fields().map(|byte| i64::from(*byte as i8)).sum::<i64>() + 8 * 32;
     let unsigned = fields().map(|byte| u64::from(*byte)).sum::<u64>() + 8 * 32;
-    let expected = u64::from(header.cksum()?);
-    ensure!(
-        expected == unsigned || signed >= 0 && expected == signed as u64,
-        "archive header checksum mismatch"
-    );
-    Ok(())
+    let expected = u64::from(header.cksum().map_err(corrupt_field)?);
+    if expected == unsigned || signed >= 0 && expected == signed as u64 {
+        Ok(())
+    } else {
+        Err(Error::corrupt("archive header checksum mismatch"))
+    }
 }
 
 pub(super) fn visit_metadata(
@@ -181,7 +213,9 @@ pub(super) fn visit_metadata(
                 .checked_sub(skipped)
                 .context("seek exceeded member size")?;
             let copied = crate::copy(&mut input.take(rest), &mut io::sink())?;
-            ensure!(copied == rest, "truncated tar member");
+            if copied != rest {
+                return Err(Error::truncated("truncated tar member"));
+            }
             Ok(())
         },
         |entry, header, pax, data, _| visitor(entry, header, pax, data),
@@ -268,7 +302,9 @@ pub fn filter_records(
                 .checked_sub(skipped)
                 .context("invalid record skip")?;
             let copied = crate::copy(&mut input.take(rest), &mut io::sink())?;
-            ensure!(copied == rest, "truncated tar member");
+            if copied != rest {
+                return Err(Error::truncated("truncated tar member"));
+            }
             Ok(())
         },
         |entry, header, pax, _, span| {
@@ -313,7 +349,9 @@ pub fn index_file<R: Read + Seek>(
                 .position
                 .checked_add(remaining)
                 .context("archive offset overflow")?;
-            ensure!(end <= length, "truncated tar member");
+            if end > length {
+                return Err(Error::truncated("truncated tar member"));
+            }
             input.inner.seek(SeekFrom::Start(end))?;
             input.position = end;
             Ok(())
@@ -551,7 +589,15 @@ fn walk<T: Read>(
     };
     loop {
         crate::check_interrupt()?;
-        if !exact_or_eof(&mut input, header.as_mut_bytes())? {
+        let read = exact_or_eof(&mut input, header.as_mut_bytes());
+        // Only the input ending early, not an error from a decoder below.
+        let read = match read {
+            Err(error) if first_block && error.get_ref().is_none() => {
+                return Err(first_header_error(&header, error.into()));
+            }
+            read => read?,
+        };
+        if !read {
             if let Some(report) = events {
                 report(ReadEvent::Eof(block_at(input.position)))?;
             }
@@ -597,6 +643,9 @@ fn walk<T: Read>(
         }
         if let Err(error) = header_checksum(&header) {
             let Some(report) = events.filter(|_| recover_headers) else {
+                if first_block {
+                    return Err(first_header_error(&header, error));
+                }
                 return Err(error);
             };
             if first_block {
@@ -633,7 +682,11 @@ fn walk<T: Read>(
         );
         // Old GNU label blocks only initialize the name, type, and mtime.
         let label = ty.as_byte() == b'V';
-        let header_size = if label { 0 } else { header.entry_size()? };
+        let header_size = if label {
+            0
+        } else {
+            header.entry_size().map_err(corrupt_field)?
+        };
         match ty {
             EntryType::XGlobalHeader => {
                 let mut update =
@@ -1018,7 +1071,7 @@ pub fn header_timestamp(header: &Header) -> Result<FileTime> {
         );
         i64::from_be_bytes(bytes)
     } else {
-        i64::try_from(header.mtime()?)?
+        i64::try_from(header.mtime().map_err(corrupt_field)?)?
     };
     Ok(FileTime::from_unix_time(seconds, 0))
 }

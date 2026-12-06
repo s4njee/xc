@@ -5,8 +5,10 @@ pub(crate) mod selinux;
 pub use extract::{Destination, DestinationError, Existing};
 pub use extract::{ExtractPolicy, Extractor, Restore};
 
+use crate::Error;
+use crate::ErrorKind;
 use crate::diagnostics::{self, Warning};
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, ensure, fail, require};
 use filetime::FileTime;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
@@ -67,18 +69,16 @@ pub enum SourceFailure {
 }
 
 impl SourceFailure {
-    pub(crate) fn strict_error(self, source: &Source) -> anyhow::Error {
+    pub(crate) fn strict_error(self, source: &Source) -> Error {
         let name = source.disk.display();
         match self {
-            Self::Open(error) => anyhow::Error::new(error).context(format!("opening {name}")),
-            Self::Stat(error) => anyhow::Error::new(error).context(format!("checking {name}")),
-            Self::Read { error, .. } => {
-                anyhow::Error::new(error).context(format!("reading {name}"))
-            }
-            Self::Shrunk(_) => anyhow::anyhow!("{name} shrank while archiving"),
-            Self::Changed => anyhow::anyhow!("{name} changed while archiving"),
+            Self::Open(error) => Error::from(error).context(format!("opening {name}")),
+            Self::Stat(error) => Error::from(error).context(format!("checking {name}")),
+            Self::Read { error, .. } => Error::from(error).context(format!("reading {name}")),
+            Self::Shrunk(_) => Error::source_changed(format!("{name} shrank while archiving")),
+            Self::Changed => Error::source_changed(format!("{name} changed while archiving")),
             Self::RestoreAtime(error) => {
-                anyhow::Error::new(error).context(format!("{name}: Cannot utime"))
+                Error::from(error).context(format!("{name}: Cannot utime"))
             }
         }
     }
@@ -135,8 +135,9 @@ impl Source {
 
     pub fn check_file(&self, file: &File) -> Result<()> {
         let current = file.metadata()?;
-        ensure!(
+        require!(
             unchanged_file(&self.metadata, &current),
+            ErrorKind::SourceChanged,
             "{} changed while archiving",
             self.disk.display()
         );
@@ -169,7 +170,11 @@ pub fn member_name(path: &Path) -> Result<PathBuf> {
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => clean.push(name),
             Component::ParentDir | Component::Prefix(_) => {
-                bail!("cannot archive {} with a parent component", path.display())
+                fail!(
+                    ErrorKind::InvalidRequest,
+                    "cannot archive {} with a parent component",
+                    path.display()
+                )
             }
         }
     }
@@ -453,7 +458,11 @@ pub fn source_walk<'a>(
                 }
                 Kind::Directory
             } else {
-                bail!("unsupported file type: {}", disk.display());
+                fail!(
+                    ErrorKind::UnsupportedFormat,
+                    "unsupported file type: {}",
+                    disk.display()
+                );
             };
             let size = if matches!(kind, Kind::File) {
                 metadata.len()
@@ -484,7 +493,13 @@ pub fn stripped(path: &Path, strip: usize) -> Result<Option<PathBuf>> {
         match component {
             Component::CurDir => {}
             Component::Normal(name) => parts.push(name),
-            _ => bail!("refusing unsafe archive path {}", path.display()),
+            _ => fail!(
+                ErrorKind::UnsafePath {
+                    entry: path.to_owned()
+                },
+                "refusing unsafe archive path {}",
+                path.display()
+            ),
         }
     }
     if strip > 0 && strip >= parts.len() {

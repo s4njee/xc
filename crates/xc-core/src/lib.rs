@@ -13,13 +13,16 @@ pub mod cancel;
 pub mod codec;
 pub mod diagnostics;
 pub mod entry;
+pub mod error;
 pub mod mutation;
 #[cfg(feature = "libarchive")]
 mod native;
 pub mod progress;
 pub mod tarball;
 
-use anyhow::{Context, Result, bail};
+pub use error::{Error, ErrorKind, Result};
+
+use crate::error::{Context, fail};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::BorrowedFd;
@@ -114,7 +117,8 @@ pub fn write_output(
         Sink::File(dest) => dest,
     };
     if !overwrite && fs::symlink_metadata(dest).is_ok() {
-        bail!(
+        fail!(
+            ErrorKind::Conflict,
             "{} already exists (use --overwrite to replace it)",
             dest.display()
         );
@@ -149,7 +153,9 @@ pub fn canonical_output(dest: &Path) -> Result<Option<PathBuf>> {
     if dest == Path::new("-") {
         Ok(None)
     } else {
-        let name = dest.file_name().context("archive must be a file")?;
+        let name = dest
+            .file_name()
+            .ok_or_else(|| Error::invalid_request("archive must be a file"))?;
         Ok(Some(fs::canonicalize(parent_of(dest))?.join(name)))
     }
 }

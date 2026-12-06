@@ -1,7 +1,9 @@
 //! Extraction with frontend-selected restore policies and a confined default.
 
 use super::{Entry, EntryContent, Kind, backup, selinux, stripped};
-use anyhow::{Context, Result, bail, ensure};
+use crate::Error;
+use crate::ErrorKind;
+use crate::error::{Context, Result, fail, require};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use filetime::{FileTime, set_file_handle_times};
@@ -23,7 +25,10 @@ fn check_symlink(path: &Path, target: &Path) -> Result<()> {
             Component::CurDir => {}
             Component::Normal(_) => depth += 1,
             Component::ParentDir if depth > 0 => depth -= 1,
-            _ => bail!(
+            _ => fail!(
+                ErrorKind::UnsafePath {
+                    entry: path.to_owned()
+                },
                 "refusing symlink {} -> {} outside extraction root",
                 path.display(),
                 target.display()
@@ -272,11 +277,11 @@ impl std::error::Error for DestinationError {
 
 fn at_destination<T>(result: io::Result<T>, path: &Path, operation: &'static str) -> Result<T> {
     result.map_err(|source| {
-        DestinationError {
+        anyhow::Error::new(DestinationError {
             path: path.to_owned(),
             operation,
             source,
-        }
+        })
         .into()
     })
 }
@@ -495,10 +500,9 @@ impl Extractor {
         };
         let empty = path.as_os_str().is_empty();
         if empty && self.policy.top_level.is_none() {
-            ensure!(
-                matches!(entry.kind, Kind::Directory),
-                "empty archive file name"
-            );
+            if !matches!(entry.kind, Kind::Directory) {
+                return Err(Error::corrupt("empty archive file name"));
+            }
             return Ok(ExtractOutcome::default());
         }
         let path = if empty { PathBuf::from(".") } else { path };
@@ -524,14 +528,20 @@ impl Extractor {
                 let stripped = self.member_path(target)?.with_context(|| {
                     format!("hardlink target {} was stripped", target.display())
                 })?;
-                ensure!(
-                    !stripped.as_os_str().is_empty() && stripped != path,
-                    "invalid hardlink target for {}",
-                    entry.path.display()
-                );
+                if stripped.as_os_str().is_empty() || stripped == path {
+                    return Err(Error::corrupt(format!(
+                        "invalid hardlink target for {}",
+                        entry.path.display()
+                    ))
+                    .at_member(&entry.path));
+                }
                 Some(stripped)
             }
-            Kind::Unsupported => bail!("unsupported entry type: {}", entry.path.display()),
+            Kind::Unsupported => fail!(
+                ErrorKind::UnsupportedFormat,
+                "unsupported entry type: {}",
+                entry.path.display()
+            ),
             _ => None,
         };
         if !self.policy.delay_directories {
@@ -540,6 +550,7 @@ impl Extractor {
         let saved = if let Some(backup) = &self.policy.backup {
             let before = self.root.backup(backup, &path).map_err(|error| {
                 error
+                    .into_anyhow()
                     .downcast::<io::Error>()
                     .unwrap_or_else(io::Error::other)
             });
@@ -729,11 +740,13 @@ impl Extractor {
                 }
                 let result = (|| -> Result<()> {
                     let count = data.write_file(&mut file)?;
-                    ensure!(
-                        count == entry.size,
-                        "incorrect uncompressed size for {}",
-                        entry.path.display()
-                    );
+                    if count != entry.size {
+                        return Err(Error::corrupt(format!(
+                            "incorrect uncompressed size for {}",
+                            entry.path.display()
+                        ))
+                        .at_member(&entry.path));
+                    }
                     self.metadata(file, entry, restore, visible)
                 })();
                 if result.is_err() && !in_place {
@@ -837,8 +850,9 @@ impl Extractor {
                 }
             };
             let meta = file.metadata()?;
-            ensure!(
+            require!(
                 (meta.dev(), meta.ino()) == (queued.device, queued.inode),
+                ErrorKind::Conflict,
                 "directory {} changed before restoring its metadata",
                 self.display_path(&queued.path).display()
             );
@@ -854,8 +868,12 @@ impl Extractor {
 
     fn try_hardlink(&self, path: &Path, target: &Path) -> Result<bool> {
         match self.root.symlink_metadata(target) {
-            Ok(metadata) => ensure!(
+            Ok(metadata) => require!(
                 self.policy.absolute_names || metadata.is_file(),
+                ErrorKind::Corrupt {
+                    entry: Some(path.to_owned()),
+                    offset: None
+                },
                 "hardlink target is not a file: {}",
                 target.display()
             ),
@@ -929,7 +947,9 @@ impl Extractor {
             return Ok(());
         }
         let parent = self.root.open_dir(crate::parent_of(path))?;
-        let leaf = path.file_name().context("missing symlink name")?;
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| Error::corrupt("missing symlink name"))?;
         let name = CString::new(leaf.as_encoded_bytes())?;
         // SAFETY: parent and name live for each call, and AT_SYMLINK_NOFOLLOW
         // ensures these calls cannot change a symlink target.
@@ -1004,8 +1024,12 @@ impl Extractor {
                     pending.push((dest, target));
                 }
             }
-            ensure!(
+            require!(
                 progress,
+                ErrorKind::Corrupt {
+                    entry: None,
+                    offset: None
+                },
                 "missing hardlink target {}",
                 pending[0].1.display()
             );

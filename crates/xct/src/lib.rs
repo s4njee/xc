@@ -1092,6 +1092,7 @@ impl Options {
                     .add(value.as_deref().unwrap(), |date| {
                         self.dates
                             .resolve("--pax-option", date, FileTime::zero(), self.utc)
+                            .map_err(Into::into)
                     })
                     .map_err(|error| usage(2, error.to_string()))?;
                 for _ in 0..errors {
@@ -1354,7 +1355,7 @@ impl Options {
                         }
                     }
                 }
-                filter.visit(event)
+                filter.visit(event).map_err(Into::into)
             },
             move |path, depth, metadata| {
                 if (self.incremental.is_none() || depth == 0)
@@ -1384,21 +1385,26 @@ impl Options {
                     return Ok(true);
                 };
                 if depth == 0 {
-                    confirm.ask("add", without_trailing_slash(&operand.name))
+                    confirm
+                        .ask("add", without_trailing_slash(&operand.name))
+                        .map_err(Into::into)
                 } else if operand.name.is_absolute() {
-                    confirm.ask("add", &Path::new("/").join(path))
+                    confirm
+                        .ask("add", &Path::new("/").join(path))
+                        .map_err(Into::into)
                 } else {
-                    confirm.ask("add", path)
+                    confirm.ask("add", path).map_err(Into::into)
                 }
             },
         )
+        .map(|source| source.map_err(xc_core::Error::into_anyhow))
     }
 
     fn archive_member(&self, path: &Path) -> Result<PathBuf> {
         if self.absolute_names.is_some() {
             Ok(without_trailing_slash(path).to_path_buf())
         } else {
-            member_name(path)
+            member_name(path).map_err(xc_core::Error::into_anyhow)
         }
     }
 
@@ -2176,7 +2182,11 @@ fn create(options: &Options, archive: &Path, listing: &Listing) -> Result<i32> {
         .archive_tail
         .iter()
         .filter(|path| remote::target(options, path).is_none())
-        .filter_map(|path| xc_core::canonical_output(path).transpose())
+        .filter_map(|path| {
+            xc_core::canonical_output(path)
+                .map_err(xc_core::Error::into_anyhow)
+                .transpose()
+        })
         .collect::<Result<Vec<_>>>()?;
     let volume_number_path = volumes::number_file_destination(&options.volumes);
     let outputs = canonical
@@ -2285,16 +2295,20 @@ fn create(options: &Options, archive: &Path, listing: &Listing) -> Result<i32> {
         show_initial_label()?;
     }
     let mut announce = |entry: &Entry, header: &Header, pax: &Pax, block| {
-        display(listing, entry, header, pax, options, block)
+        display(listing, entry, header, pax, options, block).map_err(Into::into)
     };
-    let map = |path: &Path, kind| write_name(options, path, kind);
+    let map = |path: &Path, kind| write_name(options, path, kind).map_err(Into::into);
     let mut metadata_error = |error: &AccountRange| {
         eprintln!("xct: {error}");
         errors = true;
         scan_failed = true;
     };
     let mut read_issues = WriteReadIssues::default();
-    let mut read_failure = |source: &Source, error| read_issues.report(options, source, error);
+    let mut read_failure = |source: &Source, error| {
+        read_issues
+            .report(options, source, error)
+            .map_err(Into::into)
+    };
     let mut write_archive = |out: &mut dyn Write, tracking: Option<&tarball::volume::Tracking>| {
         if backup.is_some() {
             options.check_unused_directories()?;
@@ -2336,7 +2350,8 @@ fn create(options: &Options, archive: &Path, listing: &Listing) -> Result<i32> {
                     if let Ok(source) = source {
                         streamed.borrow_mut().record(source);
                     }
-                });
+                })
+                .map(|source| source.map_err(xc_core::Error::from));
             tarball::create_streaming(
                 out,
                 sources,
@@ -2361,7 +2376,7 @@ fn create(options: &Options, archive: &Path, listing: &Listing) -> Result<i32> {
                         streamed.borrow_mut().record(source);
                         Some(Ok(source))
                     }
-                    Err(error) => Some(Err(error)),
+                    Err(error) => Some(Err(error.into())),
                 }
             });
             tarball::create_streaming(
@@ -2407,7 +2422,7 @@ fn create(options: &Options, archive: &Path, listing: &Listing) -> Result<i32> {
                 records.flush()?;
                 Ok(())
             } else {
-                write_archive(out, None)
+                write_archive(out, None).map_err(xc_core::Error::into_anyhow)
             }
         };
         if remote {
@@ -2586,6 +2601,7 @@ fn mutation_index<R: Read + Seek + tarball::input::MediaLength>(
             index(&mut tarball::input::Stream(file))
         }
     })
+    .map_err(xc_core::Error::into_anyhow)
 }
 
 fn mutate(options: &Options, action: Action, archive: &Path, listing: &Listing) -> Result<i32> {
@@ -2720,6 +2736,7 @@ fn mutate(options: &Options, action: Action, archive: &Path, listing: &Listing) 
                         options,
                         checkpoint.as_ref(),
                     )
+                    .map_err(Into::into)
                 })
             })
             .transpose()?
@@ -3067,15 +3084,18 @@ fn mutate(options: &Options, action: Action, archive: &Path, listing: &Listing) 
             }
             let mut announce = |entry: &Entry, header: &Header, pax: &Pax, block: u64| {
                 let block = (block_base + block).saturating_sub(last_long_fields);
-                display(listing, entry, header, pax, options, block)
+                display(listing, entry, header, pax, options, block).map_err(Into::into)
             };
-            let map = |path: &Path, kind| write_name(options, path, kind);
+            let map = |path: &Path, kind| write_name(options, path, kind).map_err(Into::into);
             let mut metadata_error = |error: &AccountRange| {
                 eprintln!("xct: {error}");
                 errors = true;
             };
-            let mut read_failure =
-                |source: &Source, error| read_issues.report(options, source, error);
+            let mut read_failure = |source: &Source, error| {
+                read_issues
+                    .report(options, source, error)
+                    .map_err(Into::into)
+            };
             let verbose =
                 (options.verbose > 0).then_some(&mut announce as &mut tarball::HeaderVisitor<'_>);
             let settings = CreateSettings {
@@ -3097,7 +3117,7 @@ fn mutate(options: &Options, action: Action, archive: &Path, listing: &Listing) 
             if let Some(inputs) = interactive_inputs.take() {
                 tarball::create_streaming(
                     out,
-                    inputs,
+                    inputs.map(|source| source.map_err(xc_core::Error::from)),
                     &Progress::default(),
                     verbose,
                     settings,
@@ -3129,6 +3149,7 @@ fn mutate(options: &Options, action: Action, archive: &Path, listing: &Listing) 
             let blocks = out.blocks_written();
             write_members(&mut out, blocks, None)?;
             out.pad_record_from(options.record_size, origin)
+                .map_err(xc_core::Error::into_anyhow)
         };
         if let Some(run) = &checkpoint {
             let size = options.record_size as u64;
@@ -3367,7 +3388,7 @@ fn source_diagnostic(error: &anyhow::Error, options: &Options) {
     }
     let message = format!("{error:#}");
     let mut message = message.trim_start_matches("./").to_owned();
-    if let Some(errno) = error.chain().find_map(|cause| {
+    if let Some(errno) = xc_core::error::causes(error).find_map(|cause| {
         cause
             .downcast_ref::<io::Error>()
             .and_then(io::Error::raw_os_error)
@@ -3604,7 +3625,7 @@ impl std::fmt::Display for ReadDirectoryError {
 impl std::error::Error for ReadDirectoryError {}
 
 fn unwrap_read_directory_error(error: anyhow::Error) -> anyhow::Error {
-    error
+    xc_core::error::unwrapped(error)
         .downcast::<ReadDirectoryError>()
         .map_or_else(|other| other, |directory| directory.0)
 }
@@ -3640,7 +3661,7 @@ fn read_archive(
         .then(tarball::volume::Tracking::default);
     let stop = std::cell::Cell::new(false);
     let bad_headers = std::cell::Cell::new(false);
-    let report = |event: tarball::ReadEvent| -> Result<()> {
+    let report = |event: tarball::ReadEvent| -> xc_core::Result<()> {
         use tarball::ReadEvent;
         let line = |text: &str| -> io::Result<()> {
             let mut listing = listing;
@@ -3725,7 +3746,8 @@ fn read_archive(
             directory.filter(|directory| !checked_directories.contains(*directory))
         {
             let name = directory.strip_prefix(".").unwrap_or(directory);
-            let open_error = |error| ReadDirectoryError(listing::open_error(name, error));
+            let open_error =
+                |error| anyhow::Error::new(ReadDirectoryError(listing::open_error(name, error)));
             let meta = fs::metadata(directory).map_err(open_error)?;
             if !meta.is_dir() {
                 return Err(open_error(io::Error::from_raw_os_error(libc::ENOTDIR)).into());
@@ -4021,7 +4043,7 @@ fn read_archive(
             || {},
             visit,
         )
-        .map_err(unwrap_read_directory_error)?;
+        .map_err(|error| unwrap_read_directory_error(error.into_anyhow()))?;
         reader.finish_read()?;
     } else {
         let seek = options.seek.then_some(options.record_size as u64);
@@ -4042,6 +4064,7 @@ fn read_archive(
                 } else {
                     tarball::visit_options(input, settings, || {}, visit)
                 }
+                .map_err(xc_core::Error::into_anyhow)
             })
         })
         .map_err(unwrap_read_directory_error)?;
@@ -4428,13 +4451,13 @@ fn verify_input(
     let mut out = listing;
     let mut different = false;
     let mut pending_pax_label = None;
-    let events = |event: tarball::ReadEvent<'_>| -> Result<()> {
+    let events = |event: tarball::ReadEvent<'_>| -> xc_core::Result<()> {
         match event {
             tarball::ReadEvent::Eof(_) => {
-                bail!("VERIFY FAILURE: archive ended before its end markers")
+                Err(anyhow::anyhow!("VERIFY FAILURE: archive ended before its end markers").into())
             }
             tarball::ReadEvent::LoneZero(_) => {
-                bail!("VERIFY FAILURE: missing second end-of-archive block")
+                Err(anyhow::anyhow!("VERIFY FAILURE: missing second end-of-archive block").into())
             }
             _ => Ok(()),
         }

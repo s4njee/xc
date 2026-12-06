@@ -18,9 +18,10 @@ pub use sparse::{HoleDetection, SparseOptions};
 pub use volume::Label as ArchiveLabel;
 pub use wire::{FilterEvent, FilterIo};
 
+use crate::ErrorKind;
 use crate::entry::{Entry, Kind, Source, SourceFailure};
+use crate::error::{Context, Result, ensure, require};
 use crate::progress::Progress;
-use anyhow::{Context, Result, ensure};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -74,7 +75,7 @@ pub fn total(sources: &[Source]) -> Result<u64> {
         .filter(|source| inode(source).is_none_or(|key| linked.insert(key)))
         .try_fold(0u64, |sum, source| {
             sum.checked_add(source.entry.size)
-                .context("input size overflow")
+                .ok_or_else(crate::error::input_size_overflow)
         })
 }
 
@@ -228,7 +229,7 @@ pub fn create_streaming<S: Borrow<Source>>(
             Ok(listing) => listing,
             Err(error) => {
                 let Some(report) = metadata_error.as_deref_mut() else {
-                    return Err(error.into());
+                    return Err(anyhow::Error::new(error).into());
                 };
                 report(&error);
                 continue;
@@ -275,8 +276,11 @@ pub fn create_streaming<S: Borrow<Source>>(
             .filter(|_| directory)
             .and_then(|map| map.get(&entry.path));
         let gnu_dumpdir = dumpdir.filter(|_| style == Style::Gnu);
-        ensure!(
+        require!(
             gnu_dumpdir.is_none_or(|data| data.len() as u64 <= reader::MAX_EXTENSION),
+            ErrorKind::LimitExceeded {
+                limit: "GNU dumpdir size".into()
+            },
             "GNU dumpdir exceeds 16 MiB"
         );
         let archive_path = names.map(&entry.path, ArchiveName::Member)?;
@@ -314,6 +318,7 @@ pub fn create_streaming<S: Borrow<Source>>(
                         }
                         crate::check_interrupt()?;
                         let io_error = error
+                            .into_anyhow()
                             .downcast::<io::Error>()
                             .unwrap_or_else(io::Error::other);
                         report_source_failure(
@@ -343,7 +348,10 @@ pub fn create_streaming<S: Borrow<Source>>(
             }
         }
         let name_result = if style == Style::Pax && (path.len() > 100 || !path.is_ascii()) {
-            Err(io::Error::other("archive member name needs a PAX record"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "archive member name needs a PAX record",
+            ))
         } else {
             set_name(&mut header, path_value, style)
         };
@@ -359,7 +367,10 @@ pub fn create_streaming<S: Borrow<Source>>(
         if let Some(link) = link {
             let bytes = link.as_encoded_bytes();
             let link_result = if style == Style::Pax && (bytes.len() > 100 || !bytes.is_ascii()) {
-                Err(io::Error::other("archive link name needs a PAX record"))
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "archive link name needs a PAX record",
+                ))
             } else {
                 header.set_link_name_literal(bytes)
             };
@@ -609,13 +620,21 @@ fn set_name(header: &mut Header, path: &Path, style: Style) -> io::Result<()> {
         let split = (1..bytes.len().min(ustar.prefix.len() + 1))
             .rev()
             .find(|&i| bytes[i] == b'/' && (1..=ustar.name.len()).contains(&(bytes.len() - i - 1)))
-            .ok_or_else(|| io::Error::other("archive member name is too long"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "archive member name is too long",
+                )
+            })?;
         ustar.prefix[..split].copy_from_slice(&bytes[..split]);
         let name = &bytes[split + 1..];
         ustar.name[..name.len()].copy_from_slice(name);
         Ok(())
     } else {
-        Err(io::Error::other("archive member name is too long"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "archive member name is too long",
+        ))
     }
 }
 

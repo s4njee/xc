@@ -1,6 +1,6 @@
 //! On-wire continuation records for GNU and POSIX multi-volume tar.
 use super::{Pax, Style, pax_bytes, reader};
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::io::{self, Read};

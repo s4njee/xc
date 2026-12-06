@@ -7,7 +7,7 @@ pub use mode::Mode;
 
 use super::Pax;
 use crate::entry::{Entry, Kind, Restore, Source, selinux};
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use filetime::FileTime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};

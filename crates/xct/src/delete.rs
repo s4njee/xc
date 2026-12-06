@@ -392,7 +392,7 @@ impl<'a, 'run> Deletion<'a, 'run> {
         let end = &self.end;
         let run = self.run;
         let strict = self.require_end && !options.ignore_zeros;
-        let report = |event: ReadEvent<'_>| -> Result<()> {
+        let report = |event: ReadEvent<'_>| -> xc_core::Result<()> {
             match event {
                 ReadEvent::Zero(block) if !options.ignore_zeros => {
                     end.set(Some(
@@ -403,7 +403,7 @@ impl<'a, 'run> Deletion<'a, 'run> {
                     }
                 }
                 ReadEvent::Eof(_) | ReadEvent::LoneZero(_) if strict => {
-                    anyhow::bail!("archive is missing end-of-archive blocks");
+                    return Err(anyhow::anyhow!("archive is missing end-of-archive blocks").into());
                 }
                 ReadEvent::UnknownKeyword(keyword)
                     if options.warnings.enabled(Warning::UnknownKeyword) =>
@@ -438,6 +438,7 @@ impl<'a, 'run> Deletion<'a, 'run> {
                 })
             },
         )
+        .map_err(xc_core::Error::into_anyhow)
     }
 
     fn filter_named<R: Read + Seek + MediaLength>(

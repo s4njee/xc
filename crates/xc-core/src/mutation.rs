@@ -1,7 +1,7 @@
 //! Index and copy whole tar record ranges, keeping extension and metadata bytes intact.
 use crate::codec::Filter;
+use crate::error::{Context, Result, ensure};
 use crate::tarball::IndexedMember;
-use anyhow::{Context, Result, ensure};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;

@@ -4,7 +4,7 @@ use super::{
     Action, Compression, Listing, Options, Warning, checkpoint, filters, hooks, listing, record,
     remote, tape,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -169,7 +169,7 @@ impl std::fmt::Display for OpenVolume {
 impl std::error::Error for OpenVolume {}
 
 fn volume_io_error(error: anyhow::Error) -> io::Error {
-    match error.downcast::<PromptAbort>() {
+    match xc_core::error::unwrapped(error).downcast::<PromptAbort>() {
         Ok(abort) => io::Error::other(abort),
         Err(error) => io::Error::other(error),
     }
@@ -178,14 +178,10 @@ fn volume_io_error(error: anyhow::Error) -> io::Error {
 pub(super) fn prompt_error(error: anyhow::Error) -> anyhow::Error {
     // An interrupted volume prompt is not a member-specific data error,
     // even if the reader came to the boundary in the middle of a payload.
-    for cause in error.chain() {
-        let abort = cause
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-            .and_then(|inner| inner.downcast_ref::<PromptAbort>());
-        if let Some(&abort) = abort {
-            return abort.into();
-        }
+    let abort =
+        xc_core::error::causes(&error).find_map(|cause| cause.downcast_ref::<PromptAbort>());
+    if let Some(&abort) = abort {
+        return abort.into();
     }
     error
 }
@@ -246,6 +242,7 @@ impl<'a> Sequence<'a> {
                     return Ok(volume);
                 }
                 Err(error) => {
+                    let error = xc_core::error::unwrapped(error);
                     let open_error = error
                         .downcast_ref::<OpenVolume>()
                         .map(|local| &local.0)
@@ -453,7 +450,7 @@ impl<'a, 'run> Reader<'a, 'run> {
                 PrefixPosition::First
             };
             volume::prefix(&mut file, None, tracking, position, |label| {
-                super::labels::check(options, label)
+                super::labels::check(options, label).map_err(Into::into)
             })?
         };
         let (replay, style, detached) = match prefix {
@@ -518,7 +515,7 @@ impl<'a, 'run> Reader<'a, 'run> {
             expected.as_ref(),
             self.tracking,
             PrefixPosition::Next,
-            |label| super::labels::check(self.seq.options, label),
+            |label| super::labels::check(self.seq.options, label).map_err(Into::into),
         )
         .with_context(|| {
             format!(
@@ -579,6 +576,7 @@ impl<'a, 'run> Reader<'a, 'run> {
                 }
             },
         )
+        .map_err(xc_core::Error::into_anyhow)
     }
 
     pub fn local_ids(&self) -> &HashSet<Id> {
@@ -1624,11 +1622,13 @@ fn open_with_backup(
             .make_checked(&dir, leaf, true, |name, replaces| {
                 let backup = sibling(name);
                 let location = local_leaf(&backup).context("resolving backup destination")?;
-                ensure!(
-                    !output.named.contains(&location) && !output.preserved.contains(&location),
-                    "backup {} would overwrite another archive volume or its backup",
-                    backup.display()
-                );
+                if output.named.contains(&location) || output.preserved.contains(&location) {
+                    return Err(anyhow!(
+                        "backup {} would overwrite another archive volume or its backup",
+                        backup.display()
+                    )
+                    .into());
+                }
                 guard_state_files(options, action, &backup)?;
                 if replaces {
                     if let Some(meta) = symlink_metadata(&dir, name)? {
@@ -1641,14 +1641,16 @@ fn open_with_backup(
                     }
                 }
                 let current = dir.symlink_metadata(leaf)?;
-                ensure!(
-                    (current.dev(), current.ino()) == (original.dev(), original.ino()),
-                    "archive volume {} changed before it could be backed up",
-                    path.display()
-                );
+                if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+                    return Err(anyhow!(
+                        "archive volume {} changed before it could be backed up",
+                        path.display()
+                    )
+                    .into());
+                }
                 Ok(())
             })
-            .map_err(|error| match error.downcast::<io::Error>() {
+            .map_err(|error| match error.into_anyhow().downcast::<io::Error>() {
                 Ok(error) => OpenVolume(error).into(),
                 Err(error) => error,
             })?

@@ -1,12 +1,12 @@
 //! Standard output for archive data and listings, and the interrupt handler.
 
-use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::OnceLock;
-use xc_core::Sink;
 use xc_core::cancel::CancelToken;
+use xc_core::error::Context;
+use xc_core::{Error, Result, Sink};
 
 /// Marks an `io::Error` raised because the reader of standard output went
 /// away, as in `xc list archive | head`. Only writes through [`Stdout`] carry
@@ -51,14 +51,8 @@ impl Write for Stdout {
 /// Whether `error` comes from standard output's reader closing the pipe.
 /// The marker can sit inside an `io::Error` that encoders and libarchive
 /// pass along unchanged, so each cause is checked for both forms.
-pub fn is_stdout_closed(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<StdoutClosed>()
-            || cause
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<StdoutClosed>())
-    })
+pub fn is_stdout_closed(error: &Error) -> bool {
+    error.is::<StdoutClosed>()
 }
 
 /// Run `f` with the sink for `dest`: standard output for `-`, otherwise the

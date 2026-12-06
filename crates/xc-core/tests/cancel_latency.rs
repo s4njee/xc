@@ -1,19 +1,18 @@
 //! Cancellation stops a job within 250 ms in every format and phase, reports
 //! a cancellation rather than a failure, and publishes no partial archive.
 
-use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use xc_core::Sink;
 use xc_core::archive::{self, Format};
 use xc_core::cancel::{self, CancelToken};
 use xc_core::codec::Filter;
 use xc_core::entry::{Extractor, Restore};
 use xc_core::progress::{Event, Observer, Progress};
+use xc_core::{Result, Sink};
 
 const BUDGET: Duration = Duration::from_millis(250);
 
@@ -207,10 +206,7 @@ fn create_stops_within_budget_in_every_phase_and_keeps_the_old_archive() {
             let latency = returned - cancelled_at;
             worst = worst.max(latency);
             let error = result.expect_err("a cancelled create must fail");
-            assert!(
-                cancel::is_cancelled(&error),
-                "{format:?} at {point:?}: {error:#}"
-            );
+            assert!(error.is_cancelled(), "{format:?} at {point:?}: {error:#}");
             assert!(
                 latency <= BUDGET,
                 "{format:?} took {latency:?} to stop after {point:?}"
@@ -262,7 +258,7 @@ fn extract_cancelled_after(
     canceller.join().unwrap();
     match result {
         Err(error) => {
-            assert!(cancel::is_cancelled(&error), "{error:#}");
+            assert!(error.is_cancelled(), "{error:#}");
             let cancelled_at = cancelled_at.lock().unwrap().expect("cancel happened");
             Some(returned - cancelled_at)
         }
@@ -330,7 +326,7 @@ fn cancelling_one_job_leaves_a_concurrent_job_running() {
         &scratch.path().join("cancelled.tar.gz"),
         Some(Point::File(1)),
     );
-    assert!(cancel::is_cancelled(&result.unwrap_err()));
+    assert!(result.unwrap_err().is_cancelled());
     let survivor = survivor.join().unwrap().unwrap();
     let mut names = Vec::new();
     archive::visit(&survivor, |entry, _| {

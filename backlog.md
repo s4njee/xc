@@ -377,6 +377,29 @@ and an optional suggested action. Non-fatal per-entry problems become
   panic.
 - The CLI's messages are unchanged except where they improve.
 
+**Progress (2026-12-06).** Every public engine function returns
+`xc_core::Result`. `xc_core::Error` carries an `ErrorKind` with a stable
+`code()`, an optional `suggestion()`, the archive and member it concerns, and
+the engine's English message chain, unchanged: the CLI prints the same words.
+Beyond the kinds listed above, `SourceChanged`, `InvalidRequest`,
+`HelperFailed` and `Other` (a bug when seen) exist. The kind comes from the
+most specific cause: cancellation, then a kind the engine assigned, then the
+operating-system error underneath. Decoders now tell errors reading their
+input from errors about the data, and libarchive's own read failures from
+problems with the archive, so damage is never reported as an I/O error. The
+`xc` CLI runs on the engine's error type; `xct` keeps `anyhow` and reaches
+its own error types through `xc_core::error::causes` and `unwrapped`. A
+table test in `crates/xc-cli/src/main.rs` pins the kind and message of each
+failure the `xc` commands report; `crates/xc-core/tests/malformed_input.rs`
+truncates and corrupts tar, gz, bz2, xz, zst, ZIP and 7z archives and raw
+streams and gets `Corrupt` or `Truncated` every time, and `NotAnArchive` for
+empty, text and random input. [docs/errors.md](docs/errors.md) is the
+consumer contract. Remaining: per-entry `Diagnostic`s in the result arrive
+with API-1's job results (warnings are already typed events);
+`PasswordRequired` and `WrongPassword` with API-6; offsets in `Corrupt` are
+not filled in yet; errors raised inside `xct`'s own callbacks classify as
+`Other`, which only `xct` sees.
+
 ### API-6 — Questions the engine asks the caller · P0 · M
 
 **Why:** conflicts, passwords and risky actions need an answer from the user.

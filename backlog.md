@@ -76,11 +76,13 @@ Constraints found in the audit that shape several stories:
   locale (`native.rs`). A desktop app cannot rely on either.
 - Only x86-64 GNU/Linux is packaged and tested. The xsync GUI targets macOS
   and Linux.
-- `~/Projects/xc` is not a git repository. The xsyncv4 submodule
-  `third_party/xc` (github.com/s4njee/xc) holds a different, older xc
-  codebase with its own [backlogv2](../xsyncv4/third_party/xc/backlogv2.md).
-  Ideas from that backlog are reused below where they still apply; its "Done"
-  marks do not carry over to this code.
+- Until 2026-12-06 the GitHub repository held a different, older xc
+  codebase, which xsyncv4 still pins as `third_party/xc`. It now lives on the
+  [`legacy`](https://github.com/s4njee/xc/tree/legacy) branch and the
+  `legacy-final` tag, with its own
+  [backlogv2](https://github.com/s4njee/xc/blob/legacy/backlogv2.md). Ideas
+  from that backlog are reused below where they still apply; its "Done" marks
+  do not carry over to this code.
 
 ## What "GUI-ready" means
 
@@ -110,8 +112,8 @@ GUI development can start when every P0 story is done and:
 
 ### FND-1 — Put xc under version control and pick the canonical repository · P0 · S
 
-**Why:** this directory is not a git repository, and GitHub's `s4njee/xc`
-holds the older codebase that xsyncv4 pins. GUI work needs one history, CI and
+**Why:** this tree was not under version control, and GitHub's `s4njee/xc`
+held the older codebase that xsyncv4 pins. GUI work needs one history, CI and
 tags to depend on.
 
 **Done when:**
@@ -121,6 +123,13 @@ tags to depend on.
   tag) or it gets a new repository.
 - The old `backlogv2.md` is archived with a pointer to this backlog.
 - CI runs on every push and pull request.
+
+**Progress (2026-12-06).** This tree is now `main` of `s4njee/xc`. The old
+codebase, including `backlogv2.md`, is preserved on the `legacy` branch and
+the `legacy-final` tag (the commit xsyncv4 pins). The existing `Rust CI`
+workflow runs on every push and pull request. Remaining: point xsyncv4 at
+the new history (INT-4) and decide what happens to the old feature branches
+(`muse`, `u1-progress`, `xcalibur`).
 
 ### FND-2 — Record the architecture decisions the GUI depends on · P0 · S
 
